@@ -4242,6 +4242,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	spread := spreadsSessions(mode, p.Routing)
 	leadScope := scope // where the lead of a subagent is kept
 	if isGroup {
+		if restricted := strictMembers(g, hit, ms); len(restricted) == 0 && len(ms) > 0 {
+			call.Status, call.Error = 503, "strict rule: no eligible member"
+			writeError(w, from, call.Status, call.Error)
+			turnedAway()
+			return
+		} else {
+			ms = restricted
+		}
 		// a routing group: every member's keys or accounts weighed together
 		cands, pl = s.planGroup(g, ms, from)
 		group = groupRef(g, ms)

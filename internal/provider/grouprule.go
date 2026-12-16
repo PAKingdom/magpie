@@ -44,7 +44,8 @@ var Efforts = []string{"low", "medium", "high", "xhigh", "max"}
 // and then to the others it names, in order. Every condition set must
 // hold; a rule sets at least one.
 type Rule struct {
-	Use string `json:"use"` // the member, as the group names it: "provider/model"
+	Strict bool   `json:"strict,omitempty"` // limit failover to Use and More
+	Use    string `json:"use"`              // the member, as the group names it: "provider/model"
 	// More: the members the rule sends to after Use, in order, each tried
 	// when the ones before it can't take the request (monkeyin_92 on X: one
 	// rule for several models, not a rule each). They go before the

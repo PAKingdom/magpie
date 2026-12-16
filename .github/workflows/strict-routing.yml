@@ -1,0 +1,52 @@
+name: Strict routing candidate
+on:
+  push:
+    branches: [feat/strict-routing]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'PAKingdom/magpie' && github.ref == 'refs/heads/feat/strict-routing'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: node --check internal/gui/assets/plugins/routing/client.js
+      - run: go test -tags nogui,grpcnotrace ./internal/provider ./internal/gateway -run '^Test(Strict|Rule|Group|Intent|Fallback)' -count=1
+      - run: docker build --build-arg VERSION=0.1.6584-strict.1 -t strict-local .
+      - name: No external network or production data
+        run: |
+          for scenario in success simple simpleFail unknown unavailable repeat efforts allowed; do
+            docker run --rm --network none -i -e CASE="$scenario" --entrypoint node strict-local - < scripts/strict-case.cjs
+          done
+      - run: docker save strict-local | gzip > strict-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strict-linux-amd64
+          path: strict-image.tar.gz
+          retention-days: 7
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: strict-linux-amd64
+      - name: Publish only the tested candidate, never latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker load -i strict-image.tar.gz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tag="ghcr.io/pakingdom/magpie:0.1.6584-strict.1-${GITHUB_SHA:0:12}"
+          docker tag strict-local "$tag"
+          docker push "$tag"

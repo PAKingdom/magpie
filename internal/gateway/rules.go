@@ -368,7 +368,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 			// costs a tenth of its input price, while the rule's member
 			// writes all of it afresh. A summary every later turn
 			// reads is then the stronger model's for nothing more
-			if keep, cost := compactStays(g, ms, ctx, tr, hit, q.Tokens, now); keep {
+			if keep, cost := compactStays(g, ms, ctx, tr, hit, q.Tokens, now); keep && !hasStrictRule(g) {
 				hit.Stay = &RuleStay{N: hit.N, Use: hit.Use, Tokens: max(tr.input, tr.size), Cost: cost}
 				r := g.Rules[tr.n-1]
 				hit.N, hit.Use, hit.More, hit.When = tr.n, r.Use, r.More, r.Conditions()
@@ -561,7 +561,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 				c.EffortError = err.Error()
 			} else if err != nil {
 				c.Error = err.Error()
-				if c.After != "" {
+				if c.After != "" && !hasStrictRule(g) {
 					// timed out, failed or resting: the intent the turn
 					// before had, still one of this turn's, is a better
 					// guess than none, which sends the turn to the
@@ -591,7 +591,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 	if !keep && cost != nil {
 		hit.Left = cost // the cache would have kept it, but moving costs less
 	}
-	if keep {
+	if keep && !hasStrictRule(g) {
 		// the classifier's answer alone would move a conversation whose
 		// cache is warm where it is, to a member no step up: it stays
 		hit.Stay = &RuleStay{N: hit.N, Use: hit.Use, Tokens: max(tr.input, tr.size), Cost: cost}
@@ -645,6 +645,10 @@ func compactFit(rules []provider.Rule, ctx map[string]int, q provider.RuleReques
 			fit = append(fit, u)
 		}
 		if len(fit) == 0 {
+			if r.Strict {
+				hit.N, hit.Use = i+1, r.Use
+				return
+			}
 			continue
 		}
 		hit.N, hit.Use, hit.When = i+1, fit[0], r.Conditions()
@@ -1690,4 +1694,7 @@ func classifierHeld(g provider.Group, ms []provider.Member, cl string) access.Id
 		pinned = append(pinned, m.Account)
 	}
 	return who.HeldToGroup(name, pinned)
+}
+func hasStrictRule(g provider.Group) bool {
+	return slices.ContainsFunc(g.Rules, func(r provider.Rule) bool { return r.Strict && !r.Pause })
 }

@@ -14453,6 +14453,7 @@ function routingPage(part) {
           // it pauses the rule's first model alone
           if (r.pause) {
             delete r.more;
+            delete r.strict;
             Object.assign(r, { tokens: 0, images: false, effort: "", intent: "", compact: false, useEffort: "" });
             r.where = (r.where || []).filter((c) => c.field === "agent");
             for (const [k, , p] of COND_KINDS) if (!p) openedOf(r).delete(k);
@@ -14476,6 +14477,16 @@ function routingPage(part) {
           { value: "", label: t("As the agent asks"), note: t("the rule sets none") },
           ...EFFORTS.map((v) => ({ value: v, label: fixedWords(v), note: t("whatever the agent asks") })),
         ], (v) => { r.useEffort = v; drawRules(); }, r.useEffort || "");
+        if (!r.pause) {
+          const strict = el("label", "rt-cond" + (r.strict ? " on" : ""));
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.checked = !!r.strict;
+          box.onchange = () => { if (box.checked) r.strict = true; else delete r.strict; drawRules(); };
+          strict.title = "Only try this rule's targets. If unavailable, return an error. Applies to direct group requests.";
+          strict.append(box, document.documentElement.lang.startsWith("zh") ? "仅限本规则" : "Strict");
+          then.append(strict);
+        }
         if (!r.pause && r.useEffort) {
           const eb = el("button", "rt-cond on rt-useeffort", fixedWords(r.useEffort));
           eb.title = t("The rule asks the model for {level} reasoning whatever the agent asks, at the model's nearest level; a model whose levels aren't known is asked as the agent asked", { level: r.useEffort });
