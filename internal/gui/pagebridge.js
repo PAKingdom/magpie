@@ -222,6 +222,7 @@
       get: () => call("options.get"),
       set: (options) => call("options.set", { options }),
     },
+    ovQuality: (params) => call("ov.quality", params),
     read: (name, params) => call("read", { name, params }),
     openPlugin: (name) => call("plugin.open", { name }),
     copy: (text) => call("text.copy", { text }),

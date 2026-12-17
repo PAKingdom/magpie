@@ -489,6 +489,7 @@ func apiFramed(r *http.Request) bool {
 // service served through this server (servePageService), since only there
 // can 127.0.0.1 be another computer than this one.
 func pluginPageRoutes(mux *http.ServeMux, web bool) {
+	mux.HandleFunc("POST /api/plugin-pages/ov-quality", ovQuality)
 	mux.HandleFunc(pluginPagePrefix, func(rw http.ResponseWriter, r *http.Request) { servePluginPage(rw, r, web) })
 	// a picture a page drew, to the clipboard or to Downloads (pageimage.go)
 	pageImageRoutes(mux)

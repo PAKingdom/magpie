@@ -162,6 +162,9 @@
         return { ...theme(), context: p.context || {}, service: (!p.context && e.service) || "", visible: p.shown ?? true };
       case "theme":
         return theme();
+      case "ov.quality":
+        if (!p.hello || p.shown !== true || p.context || !p.frame?.isConnected || e.service) throw new Error("Review unavailable");
+        return api("plugin-pages/ov-quality", { spec: e.spec, params: m.params });
       case "options.get":
         return api("plugin-pages/options", { spec: e.spec });
       case "options.set": {
