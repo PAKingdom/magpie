@@ -34,6 +34,14 @@ Thanks to [Kimi](https://usemagpie.ai/go/kimi/readme) for supporting magpie and 
 
 <br>
 
+## Fork changes — Strict routing
+
+For direct requests to a group, select **Strict** on a routing rule or set `"strict": true`. When the rule matches, retries and failover stay within `use` and the optional `more` list. If only `A` is allowed and it hits a quota limit, the gateway returns an error even when `B` is healthy. Add `B` to `more` to permit that fallback. If filtering removes all otherwise eligible members, the gateway returns HTTP 503 (`strict rule: no eligible member`).
+
+If every enabled rule is strict and the decision is unresolved, only the first configured group member is eligible. Manual routing keeps the explicit selection. This option does not inspect the assistant’s reply for refusal language.
+
+[Routing implementation](internal/gateway/strict_rule.go) · [Regression scenarios](scripts/strict-case.cjs) · [Original change](https://github.com/PAKingdom/magpie/commit/005d9ae03a08fc0f0b342ce98f49378fd54a8c86)
+
 ## Is magpie for you?
 
 Each agent keeps its model in its own file, in its own format, with its own keys and base URLs. A subscription you pay for works in one agent and nowhere else. magpie puts all of that behind one app and one local gateway:

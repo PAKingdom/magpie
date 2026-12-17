@@ -34,6 +34,14 @@ Thanks to [Kimi](https://usemagpie.ai/go/kimi-cn/readme) for supporting magpie a
 
 <br>
 
+## 本分支改动 · 严格路由，禁止跨规则回退
+
+直接请求模型组时，可在路由规则中勾选 **仅限本规则**，或设置 `"strict": true`。命中后，重试和故障转移只允许使用 `use` 和 `more` 明确列出的成员。假设规则只允许 A，A 额度耗尽时，即使 B 可用，网关也会返回错误。需要允许 B 接替时，把 B 加入同一规则的 `more`。如果原有候选经过严格筛选后全部被排除，网关返回 HTTP 503（`strict rule: no eligible member`）。
+
+当所有启用的规则都为严格模式且尚未得出路由决定时，只允许组内配置顺序的第一个成员。手动模式保留用户选择。该开关不检测模型回复中的拒答措辞。
+
+[路由实现](internal/gateway/strict_rule.go) · [回归场景](scripts/strict-case.cjs) · [原始改动](https://github.com/PAKingdom/magpie/commit/005d9ae03a08fc0f0b342ce98f49378fd54a8c86)
+
 ## magpie 适合你吗？
 
 每个 Agent 都把模型写在自己的配置文件里，格式各不相同，key 和 base URL 各管各的。花钱买的订阅只能在一个 Agent 里用。magpie 把这些收进一个应用和一个本地网关：
