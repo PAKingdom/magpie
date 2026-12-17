@@ -42,6 +42,12 @@ Thanks to [Kimi](https://usemagpie.ai/go/kimi-cn/readme) for supporting magpie a
 
 [路由实现](internal/gateway/strict_rule.go) · [回归场景](scripts/strict-case.cjs) · [原始改动](https://github.com/PAKingdom/magpie/commit/005d9ae03a08fc0f0b342ce98f49378fd54a8c86)
 
+## 本分支改动 · OpenViking 记忆审核
+
+[管理接口](https://github.com/PAKingdom/magpie/commit/edc104c4e61e25f29e732000cce6ab6a8d271eef)通过 Magpie 插件页面接入[配套插件](https://github.com/PAKingdom/OpenViking/blob/feat/ov-memory-quality/examples/magpie-memory-quality/README.md)，保留原生 Memory。管理员可以查看候选、编辑、批准、驳回和核对发布。批准与发布是两个独立操作。拒答过滤由记忆插件处理，不影响模型路由。
+
+接口默认关闭。仅在所有后台用户都有审核权限时，按插件文档指定可信安装目录、Node 路径和加密库配置。页面出现不代表已接管客户端。隔离测试覆盖了审核、进程重启和策略保存。升级前冷备配置卷、凭据及旧镜像；回退时关闭增强入口，使用配套旧镜像和卷副本。不要让新旧 Hook 同时采集。
+
 ## magpie 适合你吗？
 
 每个 Agent 都把模型写在自己的配置文件里，格式各不相同，key 和 base URL 各管各的。花钱买的订阅只能在一个 Agent 里用。magpie 把这些收进一个应用和一个本地网关：
