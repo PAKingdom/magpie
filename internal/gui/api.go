@@ -246,11 +246,14 @@ type chosenInJSON struct {
 }
 
 type agentJSON struct {
-	ID     string      `json:"id"`
-	Name   string      `json:"name"`
-	Icon   string      `json:"icon"`
-	Path   string      `json:"path"`
-	Fields []fieldJSON `json:"fields"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Icon         string            `json:"icon"`
+	Path         string            `json:"path"`
+	Website      string            `json:"website,omitempty"`
+	Description  string            `json:"description,omitempty"`
+	Descriptions map[string]string `json:"descriptions,omitempty"`
+	Fields       []fieldJSON       `json:"fields"`
 	// Own: the user's own settings of the agent's (agent.Field.Own,
 	// Claude Code's permission mode), apart from Fields so no picker on
 	// its row draws them: agentcompact.js folds them under Advanced
@@ -577,6 +580,11 @@ type settingsJSON struct {
 	// PanelKeys is whether the quick panel's shortcut can be set here
 	// (panelkey.go)
 	PanelKeys panelKeysJSON `json:"panelKeys"`
+	// UseForHidden are the sidebar's pages the user's picks leave out
+	// (usefor.go), and UseForBack those in use the picks leave out, kept
+	// and told once
+	UseForHidden []string `json:"useForHidden"`
+	UseForBack   []string `json:"useForBack"`
 	// PublicURL is MAGPIE_PUBLIC_URL while other machines are let in
 	// (shared, or MAGPIE_ADDR on the network): where they reach the
 	// gateway, shown beside the local address agents here are pointed at
@@ -1094,6 +1102,7 @@ func settingsState() settingsJSON {
 	s.NameEnv = settings.EnvName()
 	s.Log = tilde(applog.Current())
 	s.Builtins = builtinsState()
+	s.UseForHidden, s.UseForBack = useForHidden(s.Settings, s.Builtins)
 	s.PanelKeys = panelKeysState()
 	s.OnNetwork = gateway.OnNetwork()
 	s.InContainer = s.OnNetwork && gateway.InContainer()
@@ -1553,10 +1562,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if s.NoGroupTokens {
 			boot["noGroupTokens"] = true
 		}
-		// and Providers' Add provider at the list's foot, there at the
-		// first paint
-		if s.ProvidersFootAdd {
-			boot["providersFootAdd"] = true
+		// and Routing's names left plain words, so the first drawing has
+		// no underline to take back (routing/client.js nameLinks)
+		if s.NoNameLinks {
+			boot["noNameLinks"] = true
 		}
 		// and the sidebar's groups folded, Plugins' among them, so their
 		// pages are away from the first paint (layout.js)
@@ -1603,6 +1612,13 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		// before the first paint rather than after the settings come
 		list := builtinsState()
 		boot["featuresOff"] = builtinsOff(list)
+		// and the pages the user's picks leave out of the sidebar
+		// (usefor.go), gone before the first paint too, and whether to ask
+		// what the user does with magpie (a test's page, with its own
+		// boot.js, is never asked)
+		us := settings.Load()
+		boot["useForHidden"], boot["useForBack"] = useForHidden(us, list)
+		boot["useForAsk"] = !us.UseForChosen && !us.UseForHintOff
 		// and where the gateway listens, so the sidebar's line at its foot
 		// is drawn from the start, not held back until providers has come
 		// in (#1519's read waits for the agents); only this process's own,
@@ -2155,6 +2171,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	libraryRoutes(mux, w)
 	updateRoutes(mux, w)
 	whatsNewRoutes(mux)
+	useForRoutes(mux)
 	cliBehindRoutes(mux)
 	configRepairRoutes(mux, !isWeb(w))
 	gatewayFixRoutes(mux)
@@ -2616,10 +2633,9 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
-	// whether Providers' list has an Add provider at its foot as well as
-	// at its head (ProvidersFootAdd, chen on Discord, 12-16): Settings ›
-	// General › Advanced's Add button under the provider list
-	mux.HandleFunc("POST /api/settings/providers-foot-add", func(rw http.ResponseWriter, r *http.Request) {
+	// whether the names on Routing and Routing groups open their settings
+	// (NoNameLinks; chen on Discord, 12-15): Settings › General › Advanced
+	mux.HandleFunc("POST /api/settings/name-links", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ On *bool }
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -2634,7 +2650,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			fail(rw, err)
 			return
 		}
-		s.ProvidersFootAdd = *in.On
+		s.NoNameLinks = !*in.On
 		if err := settings.Save(s); err != nil {
 			fail(rw, err)
 			return
@@ -3112,6 +3128,19 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		writeJSON(rw, map[string]any{"results": rs})
+	})
+	// a Claude account's own daily warm-up time, the same (DD on Discord)
+	mux.HandleFunc("POST /api/settings/claude-warm-at", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ User, At, Zone string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetClaudeWarmAt(in.User, in.At, in.Zone); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
 	})
 	// whether a Codex account spends one of its resets by itself once its
 	// week is used up, the Usage card's toggle, set on its own
@@ -4299,6 +4328,14 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			} else {
 				w.Quit()
 			}
+		case "askupdate":
+			// the panel's Update on Before updating: the window asks
+			// (updateask.go); a page with no window to open restarts
+			if a, ok := w.(updateAsker); ok {
+				go a.AskUpdate()
+				writeJSON(rw, map[string]bool{"asked": true})
+				return
+			}
 		case "fit":
 			if h, g, ok := parseFit(r.URL.Query()); ok {
 				w.FitPanel(h, g)
@@ -4474,7 +4511,12 @@ func state() stateJSON {
 		}
 		vals := a.Values()
 		now[a.ID] = vals
-		aj := agentJSON{ID: a.ID, Name: a.Name, Icon: a.Icon, Path: tilde(a.Path), Fields: agentFields(a, vals), Own: ownFields(a, vals)}
+		ab := a.About()
+		aj := agentJSON{
+			ID: a.ID, Name: a.Name, Icon: a.Icon, Path: tilde(a.Path),
+			Website: ab.Website, Description: ab.Description, Descriptions: ab.Descriptions,
+			Fields: agentFields(a, vals), Own: ownFields(a, vals),
+		}
 		aj.Models = agentModelCount(a, aj.Fields)
 		aj.Menu = a.ListsModels
 		aj.NoNames = a.NoNames

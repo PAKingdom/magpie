@@ -110,6 +110,11 @@ type candidate struct {
 	// what a member listed after it stands in for (standsInFor)
 	member string
 	place  int
+	// caps are the caps on requests at once (Group.Caps) of the members
+	// it is of, the group asked for's first and a group in it's after:
+	// each a lane of its own, taken before its key's or account's
+	// (memberLanes)
+	caps []memberCap
 	// redact is what the groups the member is in say of masking
 	// (Member.Masking): "" for one that is in none, or none says
 	redact string
@@ -779,7 +784,7 @@ func planFallbackGroup(g provider.Group, ms []provider.Member, from provider.Pro
 	at, leftAt, unlistedAt := len(pl.order), len(pl.left), len(pl.unlistedW)
 	var asides []candidate
 	var wAsides []Weighed
-	out := planLevel(g, ms, 0, from, pl, &asides, &wAsides, []provider.Group{g})
+	out := planLevel(g, g, ms, 0, from, pl, &asides, &wAsides, []provider.Group{g})
 	if peaks(g.Routing) {
 		var order []Weighed
 		out, order = peakBehind(out, pl.order[at:], peakClock(), 0)
@@ -832,7 +837,7 @@ func planGroupAs(g provider.Group, ms []provider.Member, from provider.Protocol,
 	if dry && len(g.Accounts) > 0 {
 		hold = []provider.Group{g}
 	}
-	out := planLevel(g, ms, 0, from, &pl, &asides, &wAsides, hold)
+	out := planLevel(g, g, ms, 0, from, &pl, &asides, &wAsides, hold)
 	// a member never another's stand-in goes only where the group's
 	// first, or those before it, are so set too
 	var other bool
@@ -892,11 +897,12 @@ func innerPatience(m provider.Member) int {
 }
 
 // planLevel orders the models ms of g, a group depth groups down from the
-// one asked for, adding to pl's order as it goes: those set aside and
+// one asked for (root), adding to pl's order as it goes: those set aside and
 // those unlisted it gathers for planGroup to put last.
-func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.Protocol, pl *planned, asides *[]candidate, wAsides *[]Weighed, hold []provider.Group) []candidate {
+func planLevel(root, g provider.Group, ms []provider.Member, depth int, from provider.Protocol, pl *planned, asides *[]candidate, wAsides *[]Weighed, hold []provider.Group) []candidate {
 	keys := func(m provider.Member) []candidate {
 		cs, aside, left, barred := perKeyBarred(m.Provider, m.Model, from)
+		caps := memberCaps(root, m)
 		// a group the member is reached through that is held to some
 		// accounts (Group.Accounts) holds it to them: one it leaves out
 		// is said on the plan's left, held, as a gateway key's are
@@ -926,6 +932,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 				l[i].firstToken = innerFirstToken(m)
 				l[i].redact = m.Masking()
 				l[i].patience = innerPatience(m)
+				l[i].caps = caps
 				if len(m.Path) > 0 {
 					l[i].member = m.Path[0]
 				}
@@ -981,7 +988,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 					j++
 				}
 				sub := planned{dry: pl.dry}
-				cs := planLevel(m.Via[depth], ms[i:j], depth+1, from, &sub, asides, wAsides, hold)
+				cs := planLevel(root, m.Via[depth], ms[i:j], depth+1, from, &sub, asides, wAsides, hold)
 				cs, sub.order = sinkOwn(m.Via[depth], cs, sub.order, depth+1)
 				pl.left = append(pl.left, sub.left...)
 				pl.capped = append(pl.capped, sub.capped...)
@@ -1094,7 +1101,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 				j++
 			}
 			at := len(pl.order)
-			cs := planLevel(m.Via[depth], ms[i:j], depth+1, from, pl, asides, wAsides, hold)
+			cs := planLevel(root, m.Via[depth], ms[i:j], depth+1, from, pl, asides, wAsides, hold)
 			var order []Weighed
 			cs, order = sinkOwn(m.Via[depth], cs, pl.order[at:], depth+1)
 			pl.order = append(pl.order[:at], order...)
@@ -1640,7 +1647,8 @@ func asideOf(cs []candidate, q provider.Provider, fallback bool, from provider.P
 
 // restLast moves those resting after a recent failure behind the rest,
 // and a Codex account set to spend its credits last that has gone onto
-// them (creditsLast) behind both, those in their own order. Ahead of the
+// them (creditsLast) behind both, and one known to lack its model
+// (lacking) behind all, those in their own order. Ahead of the
 // resting, a model its plugin says is busier than the user's
 // settings.BusyLoad (busyOf) goes behind the ready ones: it answers, only
 // after a wait in its vendor's queue (axelburks on Discord).
@@ -1654,8 +1662,8 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 	}
 	now := time.Now()
 	over := settings.Shared().BusyLoad
-	var ready, busy, resting, last []candidate
-	var wReady, wBusy, wResting, wLast []Weighed
+	var ready, busy, resting, last, lack, lackResting []candidate
+	var wReady, wBusy, wResting, wLast, wLack, wLackResting []Weighed
 	for i, c := range out {
 		r, isResting := restingOf(c)
 		if isResting {
@@ -1663,6 +1671,13 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 		}
 		load, isBusy := busyOf(c, over, now)
 		switch {
+		case lacksModel(c, now) && isResting:
+			// of those, the resting go last too: when every candidate
+			// lacks the model, each is asked (and rested) in turn, not
+			// the same last one every time (#1235)
+			lackResting, wLackResting = append(lackResting, c), append(wLackResting, pl.order[i])
+		case lacksModel(c, now):
+			lack, wLack = append(lack, c), append(wLack, pl.order[i])
 		case c.creditsLast(now):
 			pl.order[i].CreditsLast = true
 			last, wLast = append(last, c), append(wLast, pl.order[i])
@@ -1675,8 +1690,8 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 			ready, wReady = append(ready, c), append(wReady, pl.order[i])
 		}
 	}
-	pl.order = append(append(append(wReady, wBusy...), wResting...), wLast...)
-	return append(append(append(ready, busy...), resting...), last...), pl
+	pl.order = slices.Concat(wReady, wBusy, wResting, wLast, wLack, wLackResting)
+	return slices.Concat(ready, busy, resting, last, lack, lackResting), pl
 }
 
 // busyOf is the load c's plugin last reported for its model on c's own
@@ -1719,6 +1734,14 @@ func probeOne(cs []candidate) []candidate {
 func probeLeft(cs []candidate) (asked, left []candidate) {
 	if len(cs) < 2 {
 		return cs, nil
+	}
+	// one known to lack its model isn't asked while one that may have it
+	// is there, resting or not (lacking): its 404 told the agent, and the
+	// one that has the model never asked, was DD's on Discord
+	cs, lack := lackersApart(cs, time.Now())
+	if len(lack) > 0 {
+		asked, left = probeLeft(cs)
+		return asked, append(left, lack...)
 	}
 	soonest := -1
 	var until time.Time
@@ -1775,10 +1798,11 @@ func briefLeftOf(left []candidate) []candidate {
 		if !ok && c.restID() != c.restKey() {
 			r, ok = restOf(c.restID())
 		}
-		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || vendorTimed(r) || overloadRested(r) {
+		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || vendorTimed(r) || overloadRested(r) || lacksModel(c, time.Now()) {
 			// (nor one its vendor said is overloaded: asked through its
 			// rest, a ChatGPT account answering 529 was asked again on
-			// every request, 希莉綾 on Discord; restOverload)
+			// every request, 希莉綾 on Discord; restOverload; nor one that
+			// lacks the model, lacking)
 			continue
 		}
 		hs = append(hs, held{c, r.Until})
@@ -3120,7 +3144,9 @@ func passing(status int, header http.Header, body []byte, again int) (time.Durat
 		return 0, false
 	}
 	wait := retryPause << again
-	if d := retryAfter(header, time.Now()); d > 0 {
+	// a wait the body carries too (withCarriedWait): an overloaded
+	// ChatGPT seat that says "371s" isn't asked again in a second (#9332)
+	if d := retryAfter(withCarriedWait(header, body), time.Now()); d > 0 {
 		wait = d
 	}
 	switch {
@@ -3460,6 +3486,10 @@ type holdWriter struct {
 	failure    int       // the status the stream's error stands for
 	failMsg    string
 	sharedPool bool // an OpenRouter upstream pool rejected this attempt
+
+	// the user's retry rules for p (retryRules), read once
+	rules     retryRules
+	rulesOnce sync.Once
 
 	// turnedAway: the account is asked with the system prompt Antigravity
 	// answers with a 429 whatever quota it has left — Claude Code's, its
@@ -4650,12 +4680,36 @@ func (h *holdWriter) settleLegal() {
 	}
 }
 
-// failed reports a held error another provider could answer instead.
+// failed reports a held error another provider could answer instead:
+// not one at a status the user has go to the agent at once (PassCodes),
+// and one at a status they listed to retry (RetryCodes) that is no
+// refusal of the request or the account (userMayRetry, #10287).
 func (h *holdWriter) failed() bool {
-	if h.refused {
-		return !h.passing
+	if h.passing {
+		return false
 	}
-	return !h.passing && h.code() >= 400 && (retryable(h.code(), h.errBody()) || h.modelState || wbModelState(h.p, h.code(), h.errBody()))
+	if code := h.code(); code >= 400 && h.retryRules().passes(code) {
+		return false
+	}
+	if h.refused {
+		return true
+	}
+	return h.code() >= 400 && (retryable(h.code(), h.errBody()) || h.modelState || wbModelState(h.p, h.code(), h.errBody()) || h.listedOnly())
+}
+
+// listedOnly says a held error is asked again only at the user's word:
+// its status is one they listed to retry, magpie's own would hand it to
+// the agent, and it is no refusal a second ask can't change. Nobody
+// rests for it: it says nothing of the account.
+func (h *holdWriter) listedOnly() bool {
+	code, body := h.code(), h.errBody()
+	return code >= 400 && h.retryRules().listed(code) && !retryable(code, body) && userMayRetry(code, body)
+}
+
+// retryRules are h's provider's (rulesOf), read once a try.
+func (h *holdWriter) retryRules() retryRules {
+	h.rulesOnce.Do(func() { h.rules = rulesOf(h.p) })
+	return h.rules
 }
 
 // mayAskAgain tells whether a failure now is still held, for the request
@@ -5300,6 +5354,7 @@ func eventOf(name string, data []byte) (kind, status int, msg string) {
 		Error    json.RawMessage `json:"error"`
 		Message  json.RawMessage `json:"message"` // a Responses error's; an Anthropic start's is the message
 		Code     json.RawMessage `json:"code"`    // a Responses error event's own
+		Headers  json.RawMessage `json:"headers"` // an error event's, its wait among them (withCarriedWait)
 		Response struct {
 			Error             json.RawMessage `json:"error"`
 			Status            string          `json:"status"`
@@ -5338,7 +5393,7 @@ func eventOf(name string, data []byte) (kind, status int, msg string) {
 		typ = name
 	}
 	errOf := func(raw json.RawMessage) (int, int, string) {
-		msg := string(raw)
+		msg := string(withEventHeaders(raw, v.Headers))
 		var m string
 		if json.Unmarshal(v.Message, &m) == nil && m != "" {
 			msg += " " + m
@@ -6194,6 +6249,26 @@ func magpieSaid(msg string) bool {
 	return loopGuardMessage(msg) || strings.Contains(msg, emptyReply) || strings.Contains(msg, reloopedError)
 }
 
+// withEventHeaders is an error event's error with the headers the event
+// says beside it, {"type":"error","error":{…},"headers":{"retry-after":…}}
+// as Codex reads them (codex-rs sse/responses.rs, parse_error_event), for
+// the wait among them to be read from the failure's body
+// (withCarriedWait). raw as it is when it has headers of its own, isn't
+// an object, or the event says none.
+func withEventHeaders(raw, headers json.RawMessage) json.RawMessage {
+	h := bytes.TrimSpace(headers)
+	r := bytes.TrimSpace(raw)
+	if len(h) == 0 || h[0] != '{' || len(r) < 2 || r[0] != '{' || r[len(r)-1] != '}' || gjson.GetBytes(r, "headers").Exists() {
+		return raw
+	}
+	inner := bytes.TrimSpace(r[1 : len(r)-1])
+	out := append([]byte(`{"headers":`), h...)
+	if len(inner) > 0 {
+		out = append(append(out, ','), inner...)
+	}
+	return append(out, '}')
+}
+
 // streamStatus is the status an error in a stream stands for, as a vendor
 // would have answered it before streaming.
 func streamStatus(msg string) int {
@@ -6210,6 +6285,12 @@ func streamStatus(msg string) int {
 		// "context_length_exceeded", whose "exceeded" read as a rate
 		// limit, and the same request was sent again and again (#1944)
 		return 400
+	case originGuess.MatchString(msg):
+		// a CDN's page for the server behind it failing (Cloudflare's
+		// "This typically indicates the origin is overloaded or
+		// misconfigured", #10287): its bad gateway, not a vendor
+		// overloaded, nor its "invalid … response" a request at fault
+		return http.StatusBadGateway
 	case strings.Contains(l, "overloaded"):
 		return 529
 	case demanded(wordsOf([]byte(msg))):

@@ -62,6 +62,13 @@ func (p Provider) Available() []catalog.Model {
 var availableBuilt atomic.Int64
 
 func (p Provider) available() []catalog.Model {
+	// with the model ids the user added to an account or key beyond the
+	// list (account_added.go)
+	return p.withAdded(p.availableUnadded())
+}
+
+// availableUnadded is available without the ids accounts added.
+func (p Provider) availableUnadded() []catalog.Model {
 	// an OpenCode Go key's list with Zen's free models, which OpenCode
 	// shows beside it (opencode_go_zen.go)
 	return p.withZenFree(p.withoutOpenCodeDeprecated(p.listed()))
@@ -2112,6 +2119,31 @@ func (p Provider) ExposedOf(avail []catalog.Model) []catalog.Model {
 	if p.ServesNone() || p.waitsForPicks() {
 		return nil
 	}
+	// a model id the user added to an account is served whatever the
+	// picks, Best in family or the first 24 leave out: they added it to
+	// be asked for (account_added.go)
+	return p.exposeAdded(p.exposedOf(avail), avail)
+}
+
+// exposeAdded is out with each model accounts added (AccountAdded) that
+// avail has and out lacks, after them.
+func (p Provider) exposeAdded(out, avail []catalog.Model) []catalog.Model {
+	if len(p.AccountAdded) == 0 {
+		return out
+	}
+	for _, id := range p.addedIDs() {
+		if slices.ContainsFunc(out, func(m catalog.Model) bool { return m.ID == id }) {
+			continue
+		}
+		if i := slices.IndexFunc(avail, func(m catalog.Model) bool { return m.ID == id }); i >= 0 {
+			out = append(slices.Clip(out), avail[i])
+		}
+	}
+	return out
+}
+
+// exposedOf is ExposedOf without the models accounts added.
+func (p Provider) exposedOf(avail []catalog.Model) []catalog.Model {
 	// where each id's model is: its place in avail, or past avail's end
 	// its place in what pick adds. A map of the models themselves copied
 	// each one (a catalog.Model is several hundred bytes) and grew with
@@ -4938,9 +4970,34 @@ func resolveInRef(entries []Entry, id string) (p *Provider, model string, own, o
 			return nil, "", false, false
 		}
 	}
+	if p, model, ok := resolveServed(entries, id); ok {
+		return p, model, false, true
+	}
+	// a Gemini API's list names its models as models/<id> (AI Studio's,
+	// and a relay's in its shape), which Google answers by the bare id
+	// too: an agent's bare gemini-3.5-flash is that model (xjdata on X).
+	// Only when no provider lists the bare id itself, and only by what
+	// entries and lists name: "models" is no provider's id.
+	if id != "" && !strings.Contains(id, "/") {
+		listed := geminiAPIPrefix + id
+		for i := range entries {
+			if e := &entries[i]; e.ID == listed {
+				return e.Provider, e.Model, false, true
+			}
+		}
+		if p, model, ok := resolveServed(entries, listed); ok {
+			return p, model, false, true
+		}
+	}
+	return nil, "", false, false
+}
+
+// resolveServed is the provider serving model id: the first entry of that
+// model, else the one provider whose list names it.
+func resolveServed(entries []Entry, id string) (*Provider, string, bool) {
 	for i := range entries {
 		if e := &entries[i]; e.Model == id {
-			return e.Provider, e.Model, false, true // the first that serves it
+			return e.Provider, e.Model, true // the first that serves it
 		}
 	}
 	// not exposed, but some provider lists it
@@ -4955,10 +5012,14 @@ func resolveInRef(entries []Entry, id string) (p *Provider, model string, own, o
 		}
 	}
 	if n == 1 {
-		return found, id, false, true
+		return found, id, true
 	}
-	return nil, "", false, false
+	return nil, "", false
 }
+
+// geminiAPIPrefix is what a Gemini API's model list puts before each
+// model's id (models/gemini-3.5-flash), which its requests take or leave.
+const geminiAPIPrefix = "models/"
 
 // ClaudeUnlisted is the Claude subscription for a bare claude-* id no
 // provider lists: Anthropic is asked whether the account has it, not
