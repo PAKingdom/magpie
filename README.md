@@ -44,6 +44,10 @@ If every enabled rule is strict and the decision is unresolved, only the first c
 
 ## Fork changes — OpenViking review
 
+**[Install or migrate the companion plugin](https://github.com/PAKingdom/OpenViking/blob/feat/ov-memory-quality/examples/magpie-memory-quality/deploy/README.md)** · [Compose template](https://github.com/PAKingdom/OpenViking/blob/feat/ov-memory-quality/examples/magpie-memory-quality/deploy/compose.yaml)
+
+Use `feat/strict-routing` with `ov-quality 0.6.0-dev`. Mode B organizes evidence before human review. Back up the existing volume before migration. Retire only the unused standalone plugin after verification. Keep the dependency bundled with the new installation.
+
 The [review bridge](https://github.com/PAKingdom/magpie/commit/edc104c4e61e25f29e732000cce6ab6a8d271eef) hosts the [companion plugin](https://github.com/PAKingdom/OpenViking/blob/feat/ov-memory-quality/examples/magpie-memory-quality/README.md) alongside native Memory. Operators can edit, approve, dismiss and reconcile candidates. Approval does not publish. The plugin filters refusals for memory capture, not routing.
 
 The bridge defaults to off. Configure the trusted local installation, Node path and encrypted store only where every GUI user may review private content. Seeing the page does not confirm client capture. Isolated checks covered review, process restart and policy persistence. Before upgrading, retain the old image, credentials and a cold volume backup. To roll back, disable the new intake and restore the matching image and volume copy. Never run both capture hooks for the same source.
