@@ -87,6 +87,11 @@ func host(dir string) error {
 		return e
 	}
 	defer l.Close()
+	release, err := hostGuard()
+	if err != nil {
+		return err
+	}
+	defer release()
 	fmt.Fprintln(os.Stderr, "ready")
 	return acceptSessions(l.(*net.TCPListener), dir, cfg, defaultIdle, func() (engine, error) { return loadEngine(exe, model) })
 }

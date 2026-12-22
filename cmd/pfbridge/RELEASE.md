@@ -5,7 +5,7 @@
 For Magpie users running Linux containers on Windows Docker Desktop (WSL 2) where Vulkan inside the container cannot see the GPU. PFBridge runs Magpie's pf-v5 OpenAI Privacy Filter Q8 helper on the Windows GPU. Docker retains its local CPU path. This optional add-on leaves the gateway image unchanged.
 
 1. Verify the Windows x64 Setup executable against `SHA256SUMS`. Run it as your normal Windows user. The model and official helper are separate downloads or verified local copies. Allow about 1.7 GB for the Windows copy plus staging space.
-2. Run `pfbridge.exe test` and `pfbridge.exe benchmark`. Review the generated Compose override before applying it. Applying or removing the mounts recreates the Magpie container and briefly interrupts service. Do this from an independent session.
+2. Run `& "$env:LOCALAPPDATA\MagpiePFBridge\PFBridge.exe" test` and `& "$env:LOCALAPPDATA\MagpiePFBridge\PFBridge.exe" benchmark`. Review the generated Compose override before applying it. Applying or removing the mounts recreates the Magpie container and briefly interrupts service. Do this from an independent session.
 3. Verify the GPU in Privacy settings and try a synthetic masking preview. The GPU worker exits after 60 seconds without requests. The next uncached inference reloads it. The first request can be slower.
 
 Tested with Magpie 0.1.6651-strict.1, pf-v5 and GeForce RTX 2070. The Windows host sees plaintext in memory. Traffic uses TLS 1.3 with mutual certificate authentication over Docker Desktop's host connection. Keep the keys private. No Windows code-signing certificate is bundled. Other helper versions and GPU configurations need validation.

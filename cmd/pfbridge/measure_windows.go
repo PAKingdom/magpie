@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/yetone/magpie/internal/proc"
 	"golang.org/x/sys/windows"
 )
 
@@ -50,9 +51,7 @@ func measure(dir string, benchmark bool) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, model)
-	cmd.Dir = filepath.Dir(exe)
-	hideChild(cmd)
+	cmd := workerCommand(ctx, exe, model)
 	return runMeasurement(ctx, cmd, benchmark, os.Stdout, systemVRAM)
 }
 
@@ -180,7 +179,7 @@ func systemVRAM(parent context.Context) string {
 	}
 	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, filepath.Join(dir, "nvidia-smi.exe"), "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
+	cmd := proc.CommandContext(ctx, filepath.Join(dir, "nvidia-smi.exe"), "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
 	hideChild(cmd)
 	b, err := cmd.Output()
 	if err != nil {

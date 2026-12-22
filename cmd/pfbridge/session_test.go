@@ -2,22 +2,35 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
 type fakeEngine struct {
-	closed chan struct{}
-	delay  time.Duration
+	closed  chan struct{}
+	delay   time.Duration
+	entered chan struct{}
+	release chan struct{}
 }
 
 func (f *fakeEngine) close()        { close(f.closed) }
 func (f *fakeEngine) hello() []byte { return []byte("ready\n") }
 func (f *fakeEngine) infer(dst io.Writer, n uint32, data []byte) error {
+	if f.entered != nil {
+		close(f.entered)
+		<-f.release
+	}
 	time.Sleep(f.delay)
+	select {
+	case <-f.closed:
+		return io.ErrClosedPipe
+	default:
+	}
 	_, e := dst.Write([]byte("ok"))
 	return e
 }
@@ -32,7 +45,7 @@ func TestIdleReload(t *testing.T) {
 	go func() {
 		defer a.Close()
 		session(a, 80*time.Millisecond, func() (engine, error) {
-			w := &fakeEngine{make(chan struct{}), 160 * time.Millisecond}
+			w := &fakeEngine{closed: make(chan struct{}), delay: 160 * time.Millisecond}
 			workers <- w
 			return w, nil
 		})
@@ -52,11 +65,6 @@ func TestIdleReload(t *testing.T) {
 		expect("ok")
 		if i > 0 {
 			w = <-workers
-		}
-		select {
-		case <-w.closed:
-			t.Fatal("expired while busy")
-		default:
 		}
 		select {
 		case <-w.closed:
@@ -80,5 +88,13 @@ func TestResponseBoundaries(t *testing.T) {
 	b.WriteString("next")
 	if e := relayReply(io.Discard, &b, 2); e != nil || b.String() != "next" {
 		t.Fatal(e, b.String())
+	}
+}
+func TestWorkerModelPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "中文 profile")
+	exe := filepath.Join(dir, "win", "pf-serve-vulkan.exe")
+	cmd := workerCommand(context.Background(), exe, filepath.Join(dir, "model.gguf"))
+	if cmd.Dir != dir || len(cmd.Args) != 2 || cmd.Args[1] != "model.gguf" || cmd.Path != exe {
+		t.Fatalf("wrong working directory or argv: %q %q", cmd.Dir, cmd.Args)
 	}
 }

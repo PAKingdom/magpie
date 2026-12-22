@@ -14,9 +14,10 @@ import (
 	"math/big"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"time"
+
+	"github.com/yetone/magpie/internal/proc"
 )
 
 const modelURL = "https://huggingface.co/LocalAI-io/privacy-filter-GGUF/resolve/935d86882f4b5dc6e0eef05aae48ae5ba0a82a7a/privacy-filter-q8.gguf"
@@ -152,7 +153,7 @@ func copyCached(dir, dst string) bool {
 	}
 	tmp.Close()
 	defer os.Remove(tmp.Name())
-	cmd := exec.CommandContext(ctx, "docker", "cp", "magpie:/config/cache/magpie/privacy-filter/privacy-filter-q8-"+modelHash[:12]+".gguf", tmp.Name())
+	cmd := proc.CommandContext(ctx, "docker", "cp", "magpie:/config/cache/magpie/privacy-filter/privacy-filter-q8-"+modelHash[:12]+".gguf", tmp.Name())
 	hideChild(cmd)
 	return cmd.Run() == nil && checked(tmp.Name(), modelHash) && os.Rename(tmp.Name(), dst) == nil
 }

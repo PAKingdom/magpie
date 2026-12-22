@@ -14,15 +14,26 @@ name = "pf-lab-" + secrets.token_hex(4)
 os.environ["MAGPIE_WEB_KEY"] = secrets.token_hex(24)
 
 
-def docker(*args, stdin=None):
-    return sp.check_output(["docker", *args], input=stdin, timeout=100).decode().strip()
+def docker(*args, stdin=None, timeout=100):
+    return (
+        sp.check_output(["docker", *args], input=stdin, timeout=timeout)
+        .decode()
+        .strip()
+    )
 
 
 def req(path="privacy-model", data=None):
     js = 'const base="http://127.0.0.1:3430"; (async()=>{let a=await fetch(base+"/?k="+encodeURIComponent(process.env.MAGPIE_WEB_KEY),{redirect:"manual"});let cookie=a.headers.get("set-cookie").split(";")[0];let req=async(path,body)=>{let r=await fetch(base+path,{headers:{cookie,origin:base,"Content-Type":"application/json"},...(body?{method:"POST",body:JSON.stringify(body)}:{})});console.log(r.status,(await r.text()))};await req("/api/privacy-model",BODY)})().catch(e=>console.error(e.name))'.replace(
         "privacy-model", path
     ).replace("BODY", json.dumps(data, ensure_ascii=False))
-    result = docker("exec", "-i", name, "node", stdin=js.encode())
+    result = docker(
+        "exec",
+        "-i",
+        name,
+        "node",
+        stdin=js.encode(),
+        timeout=360 if path == "masking/preview" else 100,
+    )
     print(result[:500], flush=True)
     assert result.startswith("200 ")
     return json.loads(result[4:])
@@ -44,6 +55,7 @@ def check(text, gpu):
             "-i",
             name,
             "node",
+            timeout=14 * 360,
             stdin='const base="http://127.0.0.1:3430"; (async()=>{let a=await fetch(base+"/?k="+encodeURIComponent(process.env.MAGPIE_WEB_KEY),{redirect:"manual"});let cookie=a.headers.get("set-cookie").split(";")[0];let req=async(path,body)=>{let r=await fetch(base+path,{headers:{cookie,origin:base,"Content-Type":"application/json"},...(body?{method:"POST",body:JSON.stringify(body)}:{})});let x=await r.json(); if(!r.ok || !x.hits.some(h=>h.by===\'model\'))throw Error(\'no model hit\')};for(let n of [1,16]){let ms=[];for(let i=0;i<7;i++){let text=Array.from({length:n},(_,j)=>`联系人张小明，地址是北京市海淀区测试路${OFFSET+i*20+j}号。Please confirm the delivery date. `).join(\'\');let t=performance.now();await req(\'/api/masking/preview\',{text});ms.push(Math.round(performance.now()-t))}console.log(n,ms.slice(1).join(\',\'))}})().catch(()=>process.exit(1))'.replace(
                 "OFFSET", "100" if gpu else "500"
             ).encode(),

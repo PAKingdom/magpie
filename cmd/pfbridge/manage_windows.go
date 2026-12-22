@@ -6,21 +6,21 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 
+	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/proc"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 const bridgeMarker = ".pfbridge"
 
-var installTemp = regexp.MustCompile(`^((client/|win/)?\.pf-[0-9]+|\.pf-v5\.zip)$`)
+var installTemp = lazyre.New(`^((client/|win/)?\.pf-[0-9]+|\.pf-v5\.zip)$`)
 
 func bridgeACL() (*windows.SECURITY_DESCRIPTOR, error) {
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -316,14 +316,11 @@ func finishRemoval(dir string, keep bool) error {
 		if !keep {
 			script += `; [IO.Directory]::Delete($env:PF_ROOT)`
 		}
-		cleanup := exec.Command(filepath.Join(sys, `WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script)
+		cleanup := proc.Command(filepath.Join(sys, `WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script)
 		cleanup.Dir = sys
 		cleanup.Env = append(os.Environ(), fmt.Sprintf("PF_PARENT=%d", os.Getpid()), "PF_IMAGE="+exe, "PF_MARKER="+filepath.Join(dir, bridgeMarker), "PF_ROOT="+dir)
 		hideChild(cleanup)
-		if err = cleanup.Start(); err != nil {
-			return err
-		}
-		return cleanup.Process.Release()
+		return proc.StartReaped(cleanup)
 	}
 	if err := os.Remove(exe); err != nil && !os.IsNotExist(err) {
 		return err
@@ -421,6 +418,10 @@ func bridgeProcess(pid, extraAccess uint32) (windows.Handle, int64, error) {
 		windows.CloseHandle(h)
 		return 0, 0, err
 	}
+	if exit != (windows.Filetime{}) {
+		windows.CloseHandle(h)
+		return 0, 0, windows.ERROR_INVALID_PARAMETER
+	}
 	return h, created.Nanoseconds(), nil
 }
 
@@ -441,33 +442,51 @@ func openRecordedHost(pid uint32, stamp int64, exe string, extraAccess uint32) (
 		windows.CloseHandle(h)
 		return 0, nil
 	}
-	buf := make([]uint16, 32768)
-	n := uint32(len(buf))
-	if err = windows.QueryFullProcessImageName(h, 0, &buf[0], &n); err != nil {
+	match, err := processImageMatches(h, exe)
+	if err != nil {
 		windows.CloseHandle(h)
 		if staleAccessDenied(extraAccess, err) {
 			return 0, nil
 		}
 		return 0, err
 	}
-	if !strings.EqualFold(windows.UTF16ToString(buf[:n]), exe) {
+	if !match {
 		windows.CloseHandle(h)
 		return 0, errors.New("host executable mismatch")
 	}
 	return h, nil
 }
 
+func processImageMatches(h windows.Handle, exe string) (bool, error) {
+	buf := make([]uint16, 32768)
+	n := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &n); err != nil {
+		return false, err
+	}
+	return strings.EqualFold(windows.UTF16ToString(buf[:n]), exe), nil
+}
+
 func bridgeControl(dir, cmd string) error {
+	unlock, err := lockControl(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	pidfile := filepath.Join(dir, "host.pid")
 	exe := filepath.Join(dir, bridgeExe)
 	data, err := os.ReadFile(pidfile)
 	if err == nil {
 		var pid uint32
 		var stamp int64
-		if _, err = fmt.Sscan(string(data), &pid, &stamp); err != nil || pid == 0 || stamp <= 0 {
+		if _, err = fmt.Sscan(string(data), &pid, &stamp); err != nil || pid == 0 || stamp <= 0 || strings.TrimSpace(string(data)) != fmt.Sprint(pid, " ", stamp) {
 			return errors.New("invalid host.pid")
 		}
-		h, err := openRecordedHost(pid, stamp, exe, 0)
+		// A denied stop must leave the record intact for a retry.
+		var access uint32
+		if cmd == "stop" {
+			access = windows.SYNCHRONIZE
+		}
+		h, err := openRecordedHost(pid, stamp, exe, access)
 		if err != nil {
 			return err
 		}
@@ -479,18 +498,15 @@ func bridgeControl(dir, cmd string) error {
 				}
 				return nil
 			}
-			// Recheck both identity fields on the handle used for termination.
-			stop, err := openRecordedHost(pid, stamp, exe, windows.SYNCHRONIZE|windows.PROCESS_TERMINATE)
+			// Recheck both identity fields before checking job membership.
+			stop, err := openRecordedHost(pid, stamp, exe, windows.SYNCHRONIZE|windows.PROCESS_QUERY_INFORMATION)
 			if err != nil {
 				return err
 			}
 			if stop != 0 {
 				defer windows.CloseHandle(stop)
-				if err = windows.TerminateProcess(stop, 0); err != nil {
+				if err = stopHost(stop, pid, stamp, exe); err != nil {
 					return err
-				}
-				if state, err := windows.WaitForSingleObject(stop, 5000); err != nil || state != windows.WAIT_OBJECT_0 {
-					return errors.New("host did not stop")
 				}
 			}
 		}
@@ -512,14 +528,13 @@ func bridgeControl(dir, cmd string) error {
 		return err
 	}
 	defer log.Close()
-	child := exec.Command(exe, "host", dir)
+	child := proc.Command(exe, "host", dir)
 	hideChild(child)
 	child.Dir = dir
 	child.Stderr = log
-	if err = child.Start(); err != nil {
+	if err = proc.StartReaped(child); err != nil {
 		return err
 	}
-	defer child.Process.Release()
 	h, created, err := bridgeProcess(uint32(child.Process.Pid), windows.SYNCHRONIZE)
 	if err != nil {
 		child.Process.Kill()

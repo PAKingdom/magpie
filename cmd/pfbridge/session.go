@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"time"
+
+	"github.com/yetone/magpie/internal/proc"
 )
 
 const defaultIdle = 60 * time.Second
@@ -162,10 +165,15 @@ type child struct {
 	banner []byte
 }
 
-func loadEngine(exe, model string) (engine, error) {
-	cmd := exec.Command(exe, model)
-	cmd.Dir = filepath.Dir(exe)
+func workerCommand(ctx context.Context, exe, model string) *exec.Cmd {
+	// pf-v5 reads argv as ANSI on Windows. Pass only the ASCII model basename.
+	cmd := proc.CommandContext(ctx, exe, filepath.Base(model))
+	cmd.Dir = filepath.Dir(model)
 	hideChild(cmd)
+	return cmd
+}
+func loadEngine(exe, model string) (engine, error) {
+	cmd := workerCommand(context.Background(), exe, model)
 	in, e := cmd.StdinPipe()
 	if e != nil {
 		return nil, e

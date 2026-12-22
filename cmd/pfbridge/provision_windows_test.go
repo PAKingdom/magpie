@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -72,8 +74,16 @@ func TestConcurrentBridgeTLS(t *testing.T) {
 	}
 	defer l.Close()
 	workers := make(chan *fakeEngine, 4)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var attempts atomic.Int32
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	go acceptSessions(l, dir, server, 500*time.Millisecond, func() (engine, error) {
 		w := &fakeEngine{closed: make(chan struct{})}
+		if attempts.Add(1) == 2 {
+			w.entered = entered
+			w.release = release
+		}
 		workers <- w
 		return w, nil
 	})
@@ -103,11 +113,21 @@ func TestConcurrentBridgeTLS(t *testing.T) {
 	}
 	second := dial()
 	expect(second, "ready\n")
+	if _, err := second.Write(make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second inference did not start")
+	}
 	busy := dial()
 	busy.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := busy.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("busy session should close immediately, got %v", err)
 	}
+	unblock()
+	expect(second, "ok")
 	second.Close()
 	select {
 	case <-(<-workers).closed:

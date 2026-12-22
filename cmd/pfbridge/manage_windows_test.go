@@ -1,14 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/yetone/magpie/internal/proc"
 	"golang.org/x/sys/windows"
 )
 
@@ -152,7 +154,10 @@ func TestRejectUnsafeInstallTemps(t *testing.T) {
 func TestStaleHostPID(t *testing.T) {
 	for _, pid := range []int{4, os.Getpid()} {
 		t.Run(fmt.Sprint(pid), func(t *testing.T) {
-			dir := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "pf")
+			if err := createBridgeDir(dir, true); err != nil {
+				t.Fatal(err)
+			}
 			pidfile := filepath.Join(dir, "host.pid")
 			// A positive timestamp outside Windows' 100 ns clock resolution can never match.
 			if err := os.WriteFile(pidfile, []byte(fmt.Sprintf("%d 1", pid)), 0600); err != nil {
@@ -199,7 +204,50 @@ func init() {
 		return
 	}
 	switch os.Args[1] {
+	case "blocked-helper":
+		time.Sleep(15 * time.Second)
+		os.Exit(0)
+	case "legacy-worker":
+		var b [1]byte
+		os.Stdin.Read(b[:])
+		time.Sleep(250 * time.Millisecond)
+		os.Exit(0)
 	case "host":
+		if path := os.Getenv("PFBRIDGE_TEST_LEGACY"); path != "" {
+			child := proc.Command(filepath.Join(os.Args[2], "win", "pf-serve-vulkan.exe"), "legacy-worker", os.Args[2])
+			in, err := child.StdinPipe()
+			if err != nil {
+				panic(err)
+			}
+			defer in.Close()
+			if err := proc.StartReaped(child); err != nil {
+				panic(err)
+			}
+			if err := os.WriteFile(path, []byte(fmt.Sprint(child.Process.Pid)), 0600); err != nil {
+				panic(err)
+			}
+			os.Stderr.WriteString("ready\n")
+			time.Sleep(15 * time.Second)
+			os.Exit(0)
+		}
+		release, err := hostGuard()
+		if err != nil {
+			panic(err)
+		}
+		defer release()
+		if path := os.Getenv("PFBRIDGE_TEST_CHILDREN"); path != "" {
+			child := proc.Command(os.Args[0], "blocked-helper", os.Args[2])
+			if err := proc.StartReaped(child); err != nil {
+				panic(err)
+			}
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			if err != nil {
+				panic(err)
+			}
+			fmt.Fprintln(f, child.Process.Pid)
+			f.Close()
+			time.Sleep(350 * time.Millisecond)
+		}
 		os.Stderr.WriteString("ready\n")
 		time.Sleep(15 * time.Second)
 		os.Exit(0)
@@ -210,6 +258,98 @@ func init() {
 		os.Exit(0)
 	}
 }
+func TestRepairRunningLegacyHost(t *testing.T) {
+	root := t.TempDir()
+	dir, path := filepath.Join(root, "pf"), filepath.Join(root, "worker.pid")
+	t.Setenv("PFBRIDGE_TEST_ROOT", dir)
+	t.Setenv("PFBRIDGE_TEST_LEGACY", path)
+	a := bridgeManager{control: bridgeControl, provision: func(dir string) error {
+		if err := os.MkdirAll(filepath.Join(dir, "win"), 0700); err != nil {
+			return err
+		}
+		image, err := os.ReadFile(filepath.Join(dir, bridgeExe))
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "win", "pf-serve-vulkan.exe"), image, 0700)
+	}}
+	for _, cmd := range []string{"install", "start"} {
+		if err := a.run([]string{cmd, "--portable", dir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pidfile := filepath.Join(dir, "host.pid")
+	data, err := os.ReadFile(pidfile)
+	var pid uint32
+	var stamp int64
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Sscan(string(data), &pid, &stamp); err != nil {
+		t.Fatal(err)
+	}
+	host, err := openRecordedHost(pid, stamp, filepath.Join(dir, bridgeExe), windows.SYNCHRONIZE|windows.PROCESS_TERMINATE)
+	if err != nil || host == 0 {
+		t.Fatal("missing host", err)
+	}
+	defer windows.CloseHandle(host)
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workerPID uint32
+	if _, err := fmt.Sscan(string(data), &workerPID); err != nil {
+		t.Fatal(err)
+	}
+	worker, err := windows.OpenProcess(windows.SYNCHRONIZE, false, workerPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(worker)
+	defer func() {
+		windows.TerminateProcess(host, 0)
+		windows.WaitForSingleObject(worker, 2000)
+	}()
+	// A conflicting job must block fallback even with a valid host record.
+	for _, name := range []string{"mismatch", "denied"} {
+		t.Run(name, func(t *testing.T) {
+			var sa windows.SecurityAttributes
+			sa.Length = uint32(unsafe.Sizeof(sa))
+			if name == "denied" {
+				sd, err := windows.SecurityDescriptorFromString("D:P(D;;GA;;;WD)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				sa.SecurityDescriptor = sd
+			}
+			job, err := windows.CreateJobObject(&sa, jobName(pid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(job)
+			err = bridgeControl(dir, "stop")
+			if name == "denied" && !errors.Is(err, windows.ERROR_ACCESS_DENIED) || name == "mismatch" && fmt.Sprint(err) != "host job mismatch" {
+				t.Fatalf("unexpected stop result: %v", err)
+			}
+			if state, err := windows.WaitForSingleObject(host, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+				t.Fatal("host stopped", state, err)
+			}
+			if b, err := os.ReadFile(pidfile); err != nil || string(b) != fmt.Sprint(pid, " ", stamp) {
+				t.Fatal("host record changed", err)
+			}
+		})
+	}
+	if err := a.run([]string{"repair", "--portable", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := windows.WaitForSingleObject(worker, 0); err != nil || state != windows.WAIT_OBJECT_0 {
+		t.Fatal("worker still running after repair", state, err)
+	}
+	if _, err := os.Stat(pidfile); !os.IsNotExist(err) {
+		t.Fatal("legacy PID record remains", err)
+	}
+}
+
 func TestPortableSelfRemoval(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "test $' PF")
 	t.Setenv("PFBRIDGE_TEST_ROOT", dir)
@@ -219,7 +359,7 @@ func TestPortableSelfRemoval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if out, err := exec.Command(filepath.Join(dir, bridgeExe), "remove-test", dir).CombinedOutput(); err != nil {
+	if out, err := proc.Command(filepath.Join(dir, bridgeExe), "remove-test", dir).CombinedOutput(); err != nil {
 		t.Fatalf("%s: %v", out, err)
 	}
 	for range 100 {
@@ -256,5 +396,71 @@ func TestRegisteredReinstallWithModel(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatal("root remains")
+	}
+}
+func TestConcurrentStartAndStopBlockedHelper(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "pf")
+	path := filepath.Join(root, "children")
+	t.Setenv("PFBRIDGE_TEST_ROOT", dir)
+	t.Setenv("PFBRIDGE_TEST_CHILDREN", path)
+	a := bridgeManager{provision: func(string) error { return nil }, control: bridgeControl}
+	if err := a.run([]string{"install", "--portable", dir}); err != nil {
+		t.Fatal(err)
+	}
+	defer bridgeControl(dir, "stop")
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- bridgeControl(dir, "start") }()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(strings.Fields(string(b))) != 1 {
+		t.Errorf("expected one helper, got %s", b)
+	}
+	var pid uint32
+	if _, err := fmt.Sscan(string(b), &pid); err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if err := bridgeControl(dir, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := windows.WaitForSingleObject(h, 0); err != nil || state != windows.WAIT_OBJECT_0 {
+		t.Fatalf("helper still running after stop: %d %v", state, err)
+	}
+}
+func TestStopRejectsBadIdentity(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pf")
+	if err := createBridgeDir(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	h, stamp, err := bridgeProcess(uint32(os.Getpid()), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	path := filepath.Join(dir, "host.pid")
+	for _, record := range []string{"1 1 junk", fmt.Sprint(os.Getpid(), " ", stamp)} {
+		if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := bridgeControl(dir, "stop"); err == nil {
+			t.Errorf("accepted %q", record)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != record {
+			t.Errorf("lost pid record %q: %v", record, err)
+		}
 	}
 }
