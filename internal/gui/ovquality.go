@@ -8,9 +8,10 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"time"
+
+	"github.com/yetone/magpie/internal/proc"
 )
 
 // Only a pinned local install in an administrator-controlled directory can run.
@@ -128,7 +129,7 @@ func ovQuality(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, node, filepath.Join(dir, "admin.mjs"))
+	cmd := proc.CommandContext(ctx, node, filepath.Join(dir, "admin.mjs"))
 	cmd.Dir = dir
 	cmd.Stdin = bytes.NewReader(in.Params)
 	cmd.Env = []string{}
