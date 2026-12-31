@@ -1,0 +1,42 @@
+name: Magpie PFBridge beta
+on:
+  push:
+    tags: ['pfbridge-v*-beta.*']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and test the two platforms
+        run: ./cmd/pfbridge/package.ps1 -Tag $env:GITHUB_REF_NAME
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PFBridge
+          path: dist/pfbridge/*
+          if-no-files-found: error
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PFBridge
+          path: package
+      - name: Publish Windows prerelease without changing Latest
+        working-directory: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "Magpie PFBridge ${GITHUB_REF_NAME#pfbridge-} · Windows x64" --notes-file RELEASE.md ./*

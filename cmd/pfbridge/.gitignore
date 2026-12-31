@@ -1,0 +1,3 @@
+client.bin
+*.exe
+__pycache__/
