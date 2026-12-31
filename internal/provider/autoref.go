@@ -105,15 +105,20 @@ func canonicalRef(ref string, enabled bool) string {
 
 // canonicalRefs spells every model or group g names as magpie keeps it
 // (CanonicalRef): a found group a picker listed as auto/<model> is stored
-// as group/auto-<slug>, so its members, off and fast lists, weights, rules
+// as group/auto-<slug>, so its members, off, fast and blocklists, weights, rules
 // and classifier name it by one id. g's lists are its own (Group.own).
 func (g *Group) canonicalRefs() {
-	for _, l := range [][]string{g.Members, g.Off, g.Fast, g.Ultra, g.Standard} {
+	for _, l := range [][]string{g.Members, g.Off, g.RuleOnly, g.Fast, g.Ultra, g.Standard} {
 		for i, v := range l {
 			l[i] = CanonicalRef(v)
 		}
 	}
-	for _, m := range []map[string]int{g.Weights, g.Caps} {
+	for i, x := range g.Exclude {
+		if !IsPattern(x) {
+			g.Exclude[i] = CanonicalRef(x)
+		}
+	}
+	for _, m := range []map[string]int{g.Weights, g.WeightTenths, g.Caps} {
 		for k, v := range m {
 			if c := CanonicalRef(k); c != k {
 				delete(m, k)
@@ -122,6 +127,7 @@ func (g *Group) canonicalRefs() {
 		}
 	}
 	g.EffortMaps = renamedEffortMaps(g.EffortMaps, CanonicalRef)
+	g.GroupEfforts = renamedGroupEfforts(g.GroupEfforts, CanonicalRef)
 	for i := range g.Rules {
 		g.Rules[i].MapUses(CanonicalRef)
 	}
@@ -250,6 +256,10 @@ func spelledIn(g Group, same map[string]string) string {
 			own = append(own, lastPart(windowless(m)))
 		} else if v := unprefixedOf(pid, m); v != "" && "auto-"+Slug(mergeName(v)) == g.ID {
 			alike = append(alike, v) // Kimi Code's k3.1-pro: kimi-k3.1-pro
+		} else if v := releaseOf(pid, m); v != "" && "auto-"+Slug(mergeName(v)) == g.ID {
+			alike = append(alike, v) // Ark's deepseek-v4-1-flash-261214: deepseek-v4.1-flash-1214
+		} else if v := foundAsOf(pid, m); v != "" && "auto-"+Slug(mergeName(v)) == g.ID {
+			alike = append(alike, v) // AutoClaw's zai_glm-5.3-flash, Qoder's gmodel
 		}
 	}
 	// an id a relay lists as its display name ("GPT-6 Sol") is no id to

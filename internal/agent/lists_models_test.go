@@ -61,9 +61,23 @@ func TestEveryPickerOfMagpiesModelsCanBeNarrowed(t *testing.T) {
 	if len(bare) > 0 {
 		t.Errorf("magpie's models are put in these agents' pickers with no way to pick which: %v", bare)
 	}
-	for _, id := range []string{"zcode", "pencil", "openpencil", "openbot", "newmax", "popagent", "tinycast", "wox", "juggler", "pi-desktop", "copilot-app", "liveagent", "t3code", "openmausbot", "avibe", "workbuddy", "workbuddy-ai", copilotJBID, CursorLocalID} {
+	for _, id := range []string{"zcode", "pencil", "openpencil", "openbot", "newmax", "popagent", "tinycast", "wox", "juggler", "pi-desktop", "pi-roam", "copilot-app", "liveagent", "t3code", "openmausbot", "avibe", "workbuddy", "workbuddy-ai", copilotJBID, CursorLocalID} {
 		if !slices.Contains(menus, id) {
 			t.Errorf("%s's row has no model list to pick in (ListsModels): %v", id, menus)
+		}
+	}
+}
+
+// Ante writes the provider a session starts on. Gemini's provider is its
+// sign-in. The other provider fields repeat the connection switch (#11659).
+func TestAgentWireFields(t *testing.T) {
+	home, cfg := listsSandbox(t)
+	for _, a := range builtins(home, cfg) {
+		for _, f := range a.Fields {
+			want := f.Key == "provider" && a.ID != "ante" && a.ID != "gemini"
+			if f.Wire != want {
+				t.Errorf("%s.%s: Wire = %v, want %v", a.ID, f.Key, f.Wire, want)
+			}
 		}
 	}
 }

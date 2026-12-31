@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/urlmemo"
 )
 
 // A relay added by hand, with no Balance URL, is asked where relays tell a
@@ -180,7 +182,7 @@ func TakesBalanceQuery(p Provider) bool {
 		return true
 	}
 	p.NoBalanceProbe = false
-	return probesBalance(p)
+	return probesBalance(p) || fireworksBalanceKey(p)
 }
 
 // noProbeHosts are relays whose keys are told their balance some other
@@ -193,7 +195,12 @@ var noProbeHosts = []string{"opencode.ai", "api.cline.bot", "api.synthetic.new"}
 func probeOrigins(p Provider) []string {
 	var out []string
 	for _, raw := range []string{p.Chat, p.Responses, p.Anthropic} {
-		u, err := url.Parse(strings.TrimSpace(raw))
+		// an empty base has no host: not parsed, as minimaxHost
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := urlmemo.Parse(raw)
 		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 			continue
 		}
@@ -201,11 +208,25 @@ func probeOrigins(p Provider) []string {
 			continue
 		}
 		o := u.Scheme + "://" + strings.ToLower(u.Host)
+		if panel, ok := relayPanels[strings.ToLower(u.Hostname())]; ok {
+			o = panel
+		}
 		if !contains(out, o) {
 			out = append(out, o)
 		}
 	}
 	return out
+}
+
+// relayPanels are relays whose API host serves the API alone: their
+// queries (balance, a key's group rate) are asked at the panel's origin.
+// PackyAPI's cf.api.fan and slb-v1.api.fan answer /api/usage/token with
+// 404 (or an empty 200), its console www.packyapi.ai with the key's
+// new-api usage, the origin its docs' CC Switch usage page names. A
+// provider added by hand on those hosts is asked there too.
+var relayPanels = map[string]string{
+	"cf.api.fan":     "https://www.packyapi.ai",
+	"slb-v1.api.fan": "https://www.packyapi.ai",
 }
 
 // notProbed is a host never asked a relay's query: this computer, or a
@@ -313,6 +334,9 @@ func BalanceProbeState(p Provider) (eligible, undetected bool) {
 	p = keyQueryOf(p)
 	off := p.NoBalanceProbe
 	p.NoBalanceProbe = false
+	if fireworksBalanceKey(p) {
+		return true, false // its wallet is read, or it is on a plan
+	}
 	if !probesBalance(p) {
 		return false, false
 	}

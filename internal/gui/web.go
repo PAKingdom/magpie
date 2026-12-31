@@ -24,6 +24,7 @@ import (
 	"github.com/klauspost/compress/gzhttp"
 	"github.com/klauspost/compress/gzip"
 
+	"github.com/yetone/magpie/internal/duplex"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
@@ -104,11 +105,7 @@ func StartWeb(addr, version string) (*Web, error) {
 	if err != nil {
 		return nil, err
 	}
-	// where a browser turned away finds the key
-	where := "the k= in the link magpie printed when it started (docker logs shows it for a container, magpie daemon web for the service)"
-	if fixed {
-		where += ", or MAGPIE_WEB_KEY"
-	}
+	where := webKeyWhere(fixed)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		if proc.PortReserved(err) {
@@ -142,6 +139,7 @@ func StartWeb(addr, version string) (*Web, error) {
 	if box != nil {
 		w.BoxLink = gateway.LazyCatURL() + "/"
 	}
+	rotateWallpaperDir()
 	w.srv = &http.Server{
 		Handler:           webServed(port, key, where, box, Handler(webHost{quit}, startBackend())),
 		ReadHeaderTimeout: 30 * time.Second,
@@ -157,6 +155,7 @@ func StartWeb(addr, version string) (*Web, error) {
 	}
 	updates.start()
 	news.start()
+	keepReaching(keepSettingsFollowed)
 	return w, nil
 }
 
@@ -181,8 +180,8 @@ func (w *Web) Wait() error {
 		return err
 	}
 	// End and reap plugin hosts before replacing this process (#3285).
-	plugin.EndHosts()
-	return update.Reexec(exe, os.Args[1:], append(os.Environ(), webRunKey+"="+w.key))
+	log.Printf("magpie web: restarting into %s", exe)
+	return update.Restart(exe, os.Args[1:], append(os.Environ(), webRunKey+"="+w.key), plugin.EndHosts)
 }
 
 // Close stops the web page and waits for this process's gateway to save its sessions.
@@ -266,6 +265,16 @@ func CheckWebKey(k string) error {
 		return errors.New("MAGPIE_WEB_KEY takes letters, digits and - . _ ~ only (openssl rand -hex 16 makes one)")
 	}
 	return nil
+}
+
+// webKeyWhere is where a browser turned away finds the key: a fixed one
+// (MAGPIE_WEB_KEY) is left out of the log, so `magpie web link` has it; one
+// made for this run is only in what the run printed.
+func webKeyWhere(fixed bool) string {
+	if fixed {
+		return "MAGPIE_WEB_KEY, or the k= in the link `magpie web link` prints where magpie runs (docker exec <container> magpie web link for a container, magpie daemon web for the service)"
+	}
+	return "the k= in the link magpie printed when it started (docker logs shows it for a container, magpie daemon web for the service)"
 }
 
 // webGuard lets through requests with the key: in the link's k, which it
@@ -836,7 +845,7 @@ func onePort(signedIn func(*http.Request) bool, page http.Handler) http.Handler 
 			gw.Front().ServeHTTP(rw, r)
 			return
 		}
-		toGateway.ServeHTTP(rw, r)
+		duplex.Serve(toGateway, rw, r)
 	})
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/yetone/magpie/internal/access"
@@ -130,6 +131,28 @@ func keyedAgentURL(gw, id string) string {
 	return gateway.AgentURL(gw+keyPathAt(gw), id)
 }
 
+// namedAtPath are the agents keyedAgentURL is called for: magpie writes
+// each of them the address that names it, <gateway>/agent/<id>/v1
+// (TestNamedAtPathListsEveryAgentURL keeps the list to the calls).
+var namedAtPath = []string{"cindy", "craft-agents", "infinitary", "obsidian", "openbot", "popagent", "tinycast"}
+
+// V1 is the /v1 address magpie writes for a, with no key in it: at the
+// gateway as a reaches it (Gateway: a WSL distro's way to it), gw when it
+// has no way of its own, and at the address that names it for an agent
+// magpie gives one (namedAtPath). `magpie models <agent>` prints it: it
+// printed gw's /v1 for every agent, where Infinitary's connection file
+// says /agent/infinitary/v1 (Arobotmaster, #10853).
+func (a *Agent) V1(gw string) string {
+	if a.Gateway != nil {
+		gw = a.Gateway()
+	}
+	gw = strings.TrimRight(gw, "/")
+	if kind, _, _ := strings.Cut(a.ID, "@"); slices.Contains(namedAtPath, kind) {
+		return gateway.AgentURL(gw, kind) + "/v1"
+	}
+	return gw + "/v1"
+}
+
 // sameAddress says u, an address read from an agent's config, is want, one
 // magpie writes, with or without a local key in its path: written before a
 // key was asked here, or since.
@@ -154,6 +177,41 @@ func agentKeyAt(agent, gw string) string {
 		return k
 	}
 	return gateway.TokenFor(agent)
+}
+
+// oldKeyNotice and unreadKeyNotice are what Chosen.Say has to say: replies
+// with the old key in them are refused whole by the app (#11235), and there
+// is no key to give.
+var (
+	oldKeyNotice    = newNotice("Still on its old key {key}: {agent} rejects any reply with that word in it. Edit the magpie connection there and paste the new key.")
+	unreadKeyNotice = newNotice("{agent}'s key can't be read: {error}. Disconnect and connect again for a new one.")
+)
+
+// chosenIn is Agent.ChosenIn for the agent id, name to the user, that takes
+// its key pasted at where.
+func chosenIn(id, name, where string) Chosen {
+	k, err := pastedKey(id)
+	c := Chosen{Where: where, Key: k, Err: err}
+	if err != nil {
+		// Windows ends its own errors with a full stop
+		c.Say = unreadKeyNotice.say("agent", name, "error", strings.TrimSuffix(err.Error(), "."))
+	} else if old := gateway.AppKeyOld(id); old != "" {
+		c.Old = true
+		c.Say = oldKeyNotice.say("key", old, "agent", name)
+	}
+	return c
+}
+
+// pastedKey is the key the user types into an app that takes it in its own
+// form (Agent.ChosenIn): one made for the app alone (gateway.AppKey),
+// whether or not a key is asked here, so turning that on or off doesn't end
+// the one pasted; the sharing key where MAGPIE_ADDR pins the gateway beyond
+// loopback, as agentKeyAt.
+func pastedKey(agent string) (string, error) {
+	if k := agentKey(agent); !namedKey(k, agent) {
+		return k, nil
+	}
+	return gateway.AppKey(agent)
 }
 
 // hereKey is keyAt for the gateway's own address, gateway.URL(): an agent

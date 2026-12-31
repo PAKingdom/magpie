@@ -40,13 +40,17 @@ func NoteCodexLimits(agent, user string, heard []CodexLimit) {
 	if agent == "codex" && slices.ContainsFunc(heard, func(h CodexLimit) bool { return h.Used >= 100 }) {
 		CodexMayBeUsedUp(user)
 	}
-	key := agent + "/" + strings.ToLower(user)
+	now := time.Now()
+	key, card := agent+"/"+strings.ToLower(user), agent
 	c := &loginUsageCache
 	c.Lock()
 	if e, ok := c.m[key]; ok {
-		e.q.Windows = heardWindows(e.q.Windows, heard)
+		if e.q.Provider != "" {
+			card = e.q.Provider
+		}
+		e.q.Windows = heardWindows(e.q.Windows, heard, now)
 		if e.read.Error == "" {
-			e.read.Windows = heardWindows(e.read.Windows, heard)
+			e.read.Windows = heardWindows(e.read.Windows, heard, now)
 		}
 		c.m[key] = e
 	}
@@ -68,7 +72,7 @@ func NoteCodexLimits(agent, user string, heard []CodexLimit) {
 		if !strings.EqualFold(name, user) {
 			continue
 		}
-		a = heardAllowance(a, heard)
+		a = heardAllowance(a, heard, paceWho(card, user), now)
 		if h, ok := u.heard[key]; ok {
 			u.heard[key] = heardOnly{h.user, a}
 		}
@@ -114,9 +118,26 @@ func toldAllowance(heard []CodexLimit) Allowance {
 	return a
 }
 
+// turnBegunFor is how long after a window started again a reply may still
+// tell the one before it: longer than the gateway keeps a socket.
+const turnBegunFor = time.Hour
+
+// before says whether h, heard at now, is the window that ran before the
+// one known, which is used so much and resets then: started within
+// turnBegunFor, it resets later than h by more than resetDrift, and less of it
+// is used. A turn begun before the reset tells it so, and put in the new
+// window's place it brought last week's share back (zyh6036 on X). A plan
+// changed also ends a window sooner; that one is known by its next
+// reading, or by what replies tell once turnBegunFor is past.
+func (h CodexLimit) before(used float64, resets, now time.Time) bool {
+	return !h.Resets.IsZero() && resets.Sub(h.Resets) > resetDrift && h.Used > used &&
+		resets.After(now) && now.Sub(resets.Add(-h.Span)) < turnBegunFor
+}
+
 // heardWindows is ws, copied, with each window that counts every model
-// and runs as long as one heard taking what was heard.
-func heardWindows(ws []QuotaWindow, heard []CodexLimit) []QuotaWindow {
+// and runs as long as one heard taking what was
+// heard at now, but for the window before it (before).
+func heardWindows(ws []QuotaWindow, heard []CodexLimit, now time.Time) []QuotaWindow {
 	out := make([]QuotaWindow, len(ws))
 	copy(out, ws)
 	for i, w := range out {
@@ -124,13 +145,14 @@ func heardWindows(ws []QuotaWindow, heard []CodexLimit) []QuotaWindow {
 			continue
 		}
 		for _, h := range heard {
-			if h.Span != w.Span {
+			if h.Span != w.Span || w.ResetsAt != nil && h.before(w.Used, *w.ResetsAt, now) {
 				continue
 			}
 			w.Used = h.Used
 			if !h.Resets.IsZero() {
 				t := h.Resets
 				w.ResetsAt, w.ResetSecs = &t, 0
+				soundTimes(&w.ResetsAt)
 			}
 			out[i] = w
 		}
@@ -138,8 +160,10 @@ func heardWindows(ws []QuotaWindow, heard []CodexLimit) []QuotaWindow {
 	return out
 }
 
-// heardAllowance is heardWindows for an allowance as routing keeps it.
-func heardAllowance(a Allowance, heard []CodexLimit) Allowance {
+// heardAllowance is heardWindows for an allowance as routing keeps it,
+// who's (paceWho), told at now: each window that changed is judged again
+// by its pace.
+func heardAllowance(a Allowance, heard []CodexLimit, who string, now time.Time) Allowance {
 	out := make(Allowance, len(a))
 	copy(out, a)
 	for i, l := range out {
@@ -147,14 +171,14 @@ func heardAllowance(a Allowance, heard []CodexLimit) Allowance {
 			continue
 		}
 		for _, h := range heard {
-			if h.Span != l.Span {
+			if h.Span != l.Span || h.before(l.Used, l.Resets, now) {
 				continue
 			}
 			l.Used = h.Used
 			if !h.Resets.IsZero() {
 				l.Resets = h.Resets
 			}
-			out[i] = l
+			out[i] = l.aheadHeard(who, now)
 		}
 	}
 	return out

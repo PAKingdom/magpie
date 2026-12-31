@@ -31,7 +31,8 @@ const (
 	quotaMissHeld = 10 * time.Minute
 	// the same reason again within this goes on the stretch before
 	quotaMissJoin = time.Hour
-	// a stretch's end moved this far is written down; a new one at once
+	// a stretch's end moved this far is written down, a new one with the
+	// next write of the history (quotaHistFlushAfter)
 	quotaMissSave = 5 * time.Minute
 	quotaMissMax  = 400
 	quotaMissWhy  = 300 // runes of a failed read's words kept
@@ -69,9 +70,20 @@ func heldQuotaMisses() map[string][]QuotaMiss {
 		if c.m == nil {
 			c.m = map[string][]QuotaMiss{}
 		}
+		// a vendor says the same few things again and again: each is kept
+		// once, and not once for every stretch it was said in
+		whys, room := map[string]string{}, keptTimes{}
 		for key, ms := range c.m {
 			if n := len(ms); n > 0 {
 				c.saved[key] = ms[n-1].To
+			}
+			for i := range ms {
+				why, ok := whys[ms[i].Why]
+				if !ok {
+					why = ms[i].Why
+					whys[why] = why
+				}
+				ms[i].Why, ms[i].Held = why, room.keep(ms[i].Held, nil)
 			}
 		}
 	}
@@ -141,9 +153,16 @@ func noteQuotaMisses(qs []SubscriptionQuota, now time.Time) {
 		m[key] = append(ms, QuotaMiss{From: now, To: now, Why: why, Held: held})
 		save = true
 	}
-	if save {
-		writeQuotaMisses(now)
+	if !save {
+		return
 	}
+	// written with the history, within quotaHistFlushAfter: WithQuotaMisses
+	// reads these in memory meanwhile
+	if quotaHistFlushAfter > 0 {
+		quotaHistLater(quotaHistPath()).misses = true
+		return
+	}
+	writeQuotaMisses(now)
 }
 
 func sameMissAt(a, b *time.Time) bool {

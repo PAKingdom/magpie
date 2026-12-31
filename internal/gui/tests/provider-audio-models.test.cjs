@@ -5,8 +5,10 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 const { fixture } = require("./fixtures/caller-keys.cjs");
 const { I18N } = require("./strings.cjs").strings();
+const { clickUnset } = require("./fixtures/key-badge.cjs");
 const say = (lang, key) => lang === "en" ? key : I18N[lang][key];
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 
@@ -45,7 +47,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, events));
         await page.goto("http://magpie.test/?view=providers");
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         await page.locator("#addSheet .row-head .custom").click();
         const add = page.locator(".editor.new");
         await add.locator(".add-models").waitFor();
@@ -66,6 +68,9 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
         await discard.waitFor({ state: "visible" });
         await discard.locator("button").last().click();
         await add.waitFor({ state: "detached" });
+        // the discarded form goes back to the catalog it was opened from
+        // (1b08870280); Back to added shows the list again
+        await page.locator("#pvBack").click();
         await page.locator(".row.provider", { hasText: "Audio relay" }).first().click();
         for (const [label, name, id, api] of [["Speech to text", "whisper-1", "whisper-1", "/v1/audio/transcriptions"], ["Text to speech", "My voice", "read-aloud", "/v1/audio/speech"]]) {
           const row = page.locator(".editor label", { hasText: say(lang, label) });
@@ -83,9 +88,9 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
         await page.locator(".editor:not(.new) > .bar .ed-cancel").click();
         await page.locator(".editor:not(.new)").waitFor({ state: "detached" });
         await page.locator('#nav button[data-view="gateway"]').click();
-        await page.locator("#gatewayKeys .acc[data-key=\"work\"] .key-models").waitFor();
         const badge = page.locator('#gatewayKeys .acc[data-key="work"] .key-models');
-        await badge.click().catch((e) => assert.fail(e.message + "\nPage errors: " + JSON.stringify(errors)));
+        await badge.waitFor({ state: "attached" });
+        await clickUnset(page.locator('#gatewayKeys .acc[data-key="work"]'), badge).catch((e) => assert.fail(e.message + "\nPage errors: " + JSON.stringify(errors)));
         const menu = page.locator(".proto-menu");
         const search = menu.locator("input");
         await search.fill("read-aloud");

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -115,7 +116,7 @@ func ovQuality(w http.ResponseWriter, r *http.Request) {
 		reject(400)
 		return
 	}
-	dir, node := os.Getenv("OVQ_ADMIN_DIR"), os.Getenv("OVQ_ADMIN_NODE")
+	dir, node := appdir.Getenv("OVQ_ADMIN_DIR"), os.Getenv("OVQ_ADMIN_NODE")
 	if !filepath.IsAbs(node) || !ovTrusted(in.Spec, dir) {
 		reject(403)
 		return

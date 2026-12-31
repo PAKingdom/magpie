@@ -172,25 +172,20 @@
   -v magpie-config:/config \
   ghcr.io/yetone/magpie:latest web --addr 0.0.0.0:3430 --no-open
 
-docker logs magpie</pre>
+docker exec magpie magpie web link</pre>
     </div>
-    <p>The log names the page with its key:</p>
+    <p>The last command prints the page’s link with its key. <code>docker logs magpie</code> names the page and the container’s addresses without the key, so a log can be kept or shared:</p>
     <div class="code">
       <span class="lang">Output</span>
-      <pre>● magpie web on http://127.0.0.1:3430/?k=0f3c9a1e…
-  on the network http://172.17.0.2:3430/?k=0f3c9a1e…
-  these are the container's own addresses: other machines use the host's, and MAGPIE_PUBLIC_URL=http://&lt;host&gt;:&lt;port&gt; puts it here
-  other containers on this host http://172.17.0.1:3425
-! anyone with the link can change magpie and see its keys, and the network carries it unencrypted
-  the link carries MAGPIE_WEB_KEY · gateway http://127.0.0.1:3425 · Ctrl-C to stop</pre>
+      <pre>  page    http://127.0.0.1:3430/?k=0f3c9a1e…</pre>
     </div>
     <div class="callout"><b>Agents outside the container need a gateway key.</b> In the container any key works. A request from the host or another machine is answered only with an enabled gateway key, and gets 401 without one: make one as in <a href="#share">Gateway keys</a>. <code>127.0.0.1:</code> in <code>-p</code> keeps a port on the host; leave it out, or name the host’s LAN or VPN address, for other machines to reach it.</div>
     <p>Without <code>web --addr 0.0.0.0:3430 --no-open</code> the container runs the gateway alone, which you then set up from a terminal in it (<code>docker exec -it magpie magpie provider add …</code>). A folder bind-mounted at <code>/config</code> works in place of the named volume, if uid 65532 can write it: <code>sudo chown -R 65532:65532 /volume1/docker/magpie/config</code>.</p>
 
     <h2 id="web"><a class="anchor" href="#web">The browser UI</a></h2>
-    <p>Open the link from the log. The key in it is traded for a cookie and taken out of the address; a page opened without it is turned away (401). With <code>MAGPIE_WEB_KEY</code> set (16 or more letters, digits or <code>- . _ ~</code>; <code>openssl rand -hex 16</code> makes one) the key stays the same across restarts, and a browser stays signed in for 400 days. Without it, every start makes a new key: a browser stays signed in, closed and opened again too, until magpie starts again, and then needs the new link.</p>
+    <p>Open the link <code>docker exec magpie magpie web link</code> prints. The key in it is traded for a cookie and taken out of the address; a page opened without it is turned away (401). With <code>MAGPIE_WEB_KEY</code> set (16 or more letters, digits or <code>- . _ ~</code>; <code>openssl rand -hex 16</code> makes one) the key stays the same across restarts, and a browser stays signed in for 400 days. Without it, every start makes a new key: a browser stays signed in, closed and opened again too, until magpie starts again, and then needs the new link, which is in <code>docker logs magpie</code> alone.</p>
     <p>The page is in <b>gateway mode</b>: <span class="ui">Providers</span>, <span class="ui">Gateway</span>, <span class="ui">Routing</span>, <span class="ui">Usage</span>, <span class="ui">Sessions</span>, <span class="ui">Plugins</span> and <span class="ui">Settings</span>, with no Agents, since there are no agents in the container. <span class="ui">Library</span> has its MCP servers, with the MCP router: other computers’ apps connect at the router’s address with a gateway key. Beside them are its <span class="ui">Skills</span> and <span class="ui">Instructions</span>: a magpie on another computer that adds this one as an <span class="ui">Another computer’s magpie</span> provider, with <span class="ui">Use its skills and prompts</span> on, takes them and gives them to its own agents, since a skill is a folder on the agent’s computer. An agent on a computer with no magpie gets them as in <a href="#skills">Skills on other computers</a>. <span class="ui">Memory</span> lists what agents saved through Magpie Memory: an agent on another computer reaches it through the MCP router with a gateway key let use it (the key’s <span class="ui">···</span> → <span class="ui">Magpie Memory</span> on the <span class="ui">Gateway</span> page), and here you search, edit, keep or delete what they saved. <span class="ui">Sessions</span> lists only the sessions of agents on other computers that came through this gateway, never this machine’s agents’ files. <span class="ui">Settings</span> → <span class="ui">General</span> → <span class="ui">Gateway mode</span> turns it off.</p>
-    <p>On a NAS or a server you reach over SSH, open the page through a tunnel rather than publishing 3430: <code>ssh -L 3430:127.0.0.1:3430 you@nas</code>, then the log’s link on your own computer.</p>
+    <p>On a NAS or a server you reach over SSH, open the page through a tunnel rather than publishing 3430: <code>ssh -L 3430:127.0.0.1:3430 you@nas</code>, then that link on your own computer.</p>
     <div class="callout"><b>Anyone with the link can change magpie and see its keys.</b> Keep 3430 on loopback or a VPN. Across the network, serve it over HTTPS: give magpie a certificate with <code>MAGPIE_TLS_CERT</code> and <code>MAGPIE_TLS_KEY</code>, or put it behind a reverse proxy with TLS, such as Caddy.</div>
 
     <h2 id="signin"><a class="anchor" href="#signin">Sign in to subscriptions</a></h2>
@@ -242,6 +237,7 @@ curl -fsSL -H "Authorization: Bearer $MAGPIE_KEY" http://192.168.1.20:3425/v1/ma
       <tr><td><code>/config/data</code>, <code>/config/state</code></td><td>the rest of what magpie keeps</td></tr>
     </table></div>
     <p>A volume made by an older image keeps working: magpie adds the folders it lacks when it starts. Only sign-ins made with that older image, which lived outside the volume, have to be made again.</p>
+    <p id="block-storage"><b>Block storage, not NFS.</b> Keep <code>/config</code> on a local disk or block storage (a cloud disk; in Kubernetes a ReadWriteOnce volume), never on NFS, SMB or another network filesystem: magpie keeps SQLite databases there (Artifacts’ <code>data.db</code> under <code>/config/magpie/artifacts</code>, the Sessions search index <code>/config/cache/magpie/said-v3.db</code>), and a network filesystem’s locks can’t keep them whole, so they can be corrupted. On one, magpie says so when it starts, in its log and on the page.</p>
 
     <h2 id="env"><a class="anchor" href="#env">Environment</a></h2>
     <div class="table-wrap"><table>
@@ -365,7 +361,7 @@ spec:
     </div>
     <p><b>Readiness.</b> Probe with <code>exec</code> and <code>magpie healthcheck</code>, as above: it asks from inside the container, so it needs no key. An <code>httpGet</code> probe comes from outside the container and would need a gateway key.</p>
     <p><b>Longer turns.</b> An agent’s turn can stream for minutes. Raise <code>MAGPIE_DRAIN</code> and <code>terminationGracePeriodSeconds</code> together, the second 10 seconds above the first: <code>MAGPIE_DRAIN: "300"</code> with <code>terminationGracePeriodSeconds: 310</code>.</p>
-    <p><b>Rolling updates.</b> The new pod serves beside the old one on the same <code>/config</code>, and the Service sends it requests once it is ready; the old pod then drains as above, so no request is dropped. Each sign-in renewal and each saved file is locked across the pods. What only one magpie may do (renewing the saved sign-ins in the background, check-ins, plugin updates) the old pod keeps doing until it ends, and the new pod takes it over within a second. A ReadWriteOnce volume mounts on one node only, so the <code>podAffinity</code> above starts the new pod on the old one's node; with a ReadWriteMany volume, leave it out.</p>
+    <p><b>Rolling updates.</b> The new pod serves beside the old one on the same <code>/config</code>, and the Service sends it requests once it is ready; the old pod then drains as above, so no request is dropped. Each sign-in renewal and each saved file is locked across the pods. What only one magpie may do (renewing the saved sign-ins in the background, check-ins, plugin updates) the old pod keeps doing until it ends, and the new pod takes it over within a second. A ReadWriteOnce volume mounts on one node only, so the <code>podAffinity</code> above starts the new pod on the old one's node. Keep the volume ReadWriteOnce: a ReadWriteMany one is NFS or SMB underneath in most clusters (EFS, Filestore, Azure Files, an NFS provisioner), where magpie’s databases can be corrupted (see <a href="#block-storage">Block storage, not NFS</a>).</p>
     <p><b>Updating from a version before v0.1.4526.</b> The old pod doesn't take part in that handover, so the two would both renew sign-ins for the length of the update. Make that one update with <code>strategy: Recreate</code>, then switch to the rolling update above.</p>
 
     <p style="margin-top:48px">Questions or a setup worth sharing? Ask on <a href="https://discord.gg/vGSnD3ZKQF">Discord</a>. The <a href="https://github.com/yetone/magpie/blob/main/docs/reference.md#docker">reference</a> has the details.</p>

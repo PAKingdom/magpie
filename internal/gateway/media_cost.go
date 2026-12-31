@@ -19,7 +19,7 @@ import (
 // then its tokens are priced as before, and a call that counted none is
 // told unpriced in Usage rather than costed at 0.
 func mediaCost(p provider.Provider, model string, at time.Time, use catalog.MediaUse) *float64 {
-	c, ok := p.MediaCost(settings.Load(), model, at, use)
+	c, ok := p.MediaCost(settings.Ref(), model, at, use)
 	if !ok {
 		return nil
 	}
@@ -106,6 +106,41 @@ func filmUse(model string, f filming) catalog.MediaUse {
 	u.Set(catalog.MediaPart("image", "input", catalog.UnitImage), float64(images))
 	if u.Resolution = videoResolution(model, f.Size); u.Resolution == "" {
 		u.Resolution = strings.TrimSpace(f.Size)
+	}
+	u.Sound = f.sound()
+	return u
+}
+
+// sound is whether the caller asked for a video with sound, by the name
+// the vendors give that (Ark's generate_audio, DashScope's audio,
+// WorkBuddy's enable_audio), nil when it left that to the vendor.
+func (f filming) sound() *bool {
+	for _, k := range []string{"generate_audio", "enable_audio", "audio"} {
+		v, ok := f.Extra[k]
+		if ok && f.Form {
+			v = formValue(k, v, nil)
+		}
+		if b, is := v.(bool); is {
+			return &b
+		}
+	}
+	return nil
+}
+
+// filmedAs is what a video was asked of its vendor as, where magpie fills
+// in what the caller left to the model's defaults: the zero filmedAs is a
+// vendor asked in the caller's words alone, which filmUse reads.
+type filmedAs struct {
+	seconds    int
+	resolution string
+	sound      bool
+}
+
+// on is u, a video as the caller asked for it, as its vendor was asked.
+func (a filmedAs) on(u catalog.MediaUse) catalog.MediaUse {
+	if a.seconds > 0 {
+		u.Set(catalog.MediaPart("video", "output", catalog.UnitSecond), float64(a.seconds))
+		u.Resolution, u.Sound = a.resolution, &a.sound
 	}
 	return u
 }

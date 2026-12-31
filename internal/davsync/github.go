@@ -134,6 +134,7 @@ type github struct {
 	// hash a blob's name is made with; empty until a write needs it
 	// (objectFormat).
 	format string
+	sub    sub
 }
 
 // newGitHub accepts github://owner/repo/prefix. Only GitHub's API receives
@@ -816,7 +817,7 @@ func (g *github) list(ctx context.Context) (map[string]string, error) {
 	if err := g.prepare(ctx); err != nil {
 		return nil, err
 	}
-	res, err := g.send(ctx, http.MethodGet, "contents/"+g.at(usageFolder), nil, "application/vnd.github+json", g.branch)
+	res, err := g.send(ctx, http.MethodGet, "contents/"+g.at(g.sub.dir()), nil, "application/vnd.github+json", g.branch)
 	if err != nil {
 		return nil, err
 	}
@@ -831,13 +832,14 @@ func (g *github) list(ctx context.Context) (map[string]string, error) {
 	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&entries); err != nil {
 		return nil, err
 	}
-	if len(entries) >= 1000 {
-		return nil, errors.New("the GitHub usage folder reached the Contents API's 1,000-file listing limit")
+	if len(entries) >= 1000 { // as many as the Contents API lists: there may be more
+		if entries, err = g.tree(ctx); err != nil {
+			return nil, err
+		}
 	}
 	out := map[string]string{}
 	for _, e := range entries {
-		if e.Type == "file" && pathpkg.Base(e.Name) == e.Name &&
-			(strings.HasSuffix(e.Name, usageExt) || strings.HasSuffix(e.Name, quotasExt) || strings.HasSuffix(e.Name, agentsExt)) {
+		if e.Type == "file" && pathpkg.Base(e.Name) == e.Name && g.sub.has(e.Name) {
 			if e.SHA == "" {
 				return nil, errors.New("GitHub returned a usage file without its version")
 			}
@@ -847,19 +849,52 @@ func (g *github) list(ctx context.Context) (map[string]string, error) {
 	return out, nil
 }
 
+// tree is the folder's files as the Git trees API lists them, up to 100,000.
+func (g *github) tree(ctx context.Context) ([]githubContent, error) {
+	res, err := g.send(ctx, http.MethodGet, "git/trees/refs/heads/"+g.branch+":"+g.at(g.sub.dir()), nil, "application/vnd.github+json", "")
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, githubError(res)
+	}
+	var t struct {
+		Tree []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+			SHA  string `json:"sha"`
+		} `json:"tree"`
+		Truncated bool `json:"truncated"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&t); err != nil {
+		return nil, err
+	}
+	if t.Truncated {
+		return nil, fmt.Errorf("the GitHub %s folder has more files than GitHub lists", g.sub.dir())
+	}
+	out := make([]githubContent, 0, len(t.Tree))
+	for _, e := range t.Tree {
+		if e.Type == "blob" {
+			out = append(out, githubContent{Name: e.Path, Type: "file", SHA: e.SHA})
+		}
+	}
+	return out, nil
+}
+
 func (g *github) read(ctx context.Context, name string) ([]byte, error) {
-	c, err := g.content(ctx, pathpkg.Join(usageFolder, name))
+	c, err := g.content(ctx, pathpkg.Join(g.sub.dir(), name))
 	if err != nil {
 		return nil, err
 	}
 	if c == nil {
-		return nil, fmt.Errorf("the GitHub usage file %s is missing", name)
+		return nil, fmt.Errorf("the GitHub %s file %s is missing", g.sub.dir(), name)
 	}
 	return g.bytes(ctx, c)
 }
 
 func (g *github) write(ctx context.Context, name string, data []byte) error {
-	at := pathpkg.Join(usageFolder, name)
+	at := pathpkg.Join(g.sub.dir(), name)
 	c, err := g.content(ctx, at)
 	if err != nil {
 		return err
@@ -873,7 +908,7 @@ func (g *github) write(ctx context.Context, name string, data []byte) error {
 }
 
 func (g *github) remove(ctx context.Context, name string) error {
-	at := pathpkg.Join(usageFolder, name)
+	at := pathpkg.Join(g.sub.dir(), name)
 	c, err := g.content(ctx, at)
 	if err != nil || c == nil {
 		return err

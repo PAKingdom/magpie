@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -30,23 +31,23 @@ var Keys = []string{
 	// Appearance
 	"theme", "contrast", "accent", "colorblind", "reduceMotion", "noBird", "noSavings", "lang", "uiFont", "codeFont", "fallbackFont",
 	// the tray, the Dock and this computer
-	"tray", "dock", "dockWindow", "dockNever", "lightweight", "gpuRendering", "keepAwake", "keepAwakeDisplay",
+	"tray", "trayNoActivity", "dock", "dockWindow", "dockNever", "lightweight", "gpuRendering", "keepAwake", "keepAwakeDisplay",
 	"noWSLAgents", "sessionTerminal", "signInLinkOnly", "quitNoAsk", "restoreOnQuit", "name",
 	// the menu bar's allowance cards
 	"trayUsages", "trayUsage", "trayUsageEvery", "trayNoLogos", "trayAnthropicMark", "trayNoBird", "trayNoNumber", "trayPace", "trayNoCost", "trayWindows",
 	// usage and alerts
-	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "cardHide", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "turnDoneAlert", "maskAlert",
+	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "cardHide", "cardColumns", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "checkinAlertOff", "turnDoneAlert", "maskAlert",
 	// network
 	"proxy", "pluginProxy", "updateProxy", "syncProxy", "updateSource",
 	// privacy
-	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape", "redactImagesOff", "redactImagesStrict",
-	"hideRequestText", "showRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB",
+	"maskingOff", "redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape", "redactImagesOff", "redactImagesStrict", "redactNewGroups",
+	"hideRequestText", "showRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB", "skillCheckOff",
 	// warm-ups and check-ins
-	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts",
+	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts", "codexWarmQuiet", "claudeWarmQuiet",
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
 	// models: replies, vision, images, search
 	"replyModel", "conciseOutput", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap", "keepHeldAfter", "retryCount", "retryCodes", "passCodes",
-	"vision", "visionEffort", "imageGen", "videoGen", "speechToText", "textToSpeech", "imageTimeout", "imageResolution", "classifyTimeout", "translate", "translateOK", "groupDraft",
+	"vision", "visionEffort", "imageGen", "videoGen", "speechToText", "textToSpeech", "imageTimeout", "imageResolution", "classifyTimeout", "translate", "translateOK", "translateSkills", "groupDraft", "groupDraftEffort",
 	// what every routing group does that says nothing of its own, and
 	// where every provider's requests go on to after its own fallbacks
 	"groupSink", "groupFirstToken", "groupPatience", "fallback",
@@ -70,6 +71,7 @@ var Choices = map[string][]string{
 	"codexWarmup":     {"off", "week", "all"},
 	"claudeWarmup":    {"off", "week", "all"},
 	"trayUsageEvery":  ints(settings.TrayEvery),
+	"cardColumns":     {"0", "1", "2", "3", "4"},
 	"dayStart":        {"0", "1", "2", "3", "4", "5", "6"},
 	"updateChannel":   {settings.UpdateStable, settings.UpdateDaily},
 	"whatsNew":        {settings.WhatsNewOff, settings.WhatsNewBefore, settings.WhatsNewAfter},
@@ -247,6 +249,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["updateChannel"]; !sent {
 		in.UpdateChannel = cur.UpdateChannel
 	}
+	// nor whether masking is turned off as a whole
+	if _, sent := fields["maskingOff"]; !sent {
+		in.MaskingOff = cur.MaskingOff
+	}
 	// nor whether the masked words match in any case
 	if _, sent := fields["redactWordsAnyCase"]; !sent {
 		in.RedactWordsAnyCase = cur.RedactWordsAnyCase
@@ -274,6 +280,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["redactImagesStrict"]; !sent {
 		in.RedactImagesStrict = cur.RedactImagesStrict
 	}
+	// nor how a routing group made from now on is masked
+	if _, sent := fields["redactNewGroups"]; !sent {
+		in.RedactNewGroups = cur.RedactNewGroups
+	}
 	// nor how long an image is given to be drawn
 	// nor the video model, picked in its own row
 	if _, sent := fields["videoGen"]; !sent {
@@ -295,10 +305,37 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["translateOK"]; !sent {
 		in.TranslateOK = cur.TranslateOK
 	}
+	// nor the answers about the installed skills' descriptions, given over
+	// their list or in Translation's row, each for one provider: what is
+	// sent is laid over what is kept, so an answer about one is never an
+	// answer about another, nor undoes it. "" takes one back, null all
+	if raw, sent := fields["translateSkills"]; !sent {
+		in.TranslateSkills = cur.TranslateSkills
+	} else if string(raw) != "null" {
+		said := maps.Clone(cur.TranslateSkills)
+		if said == nil {
+			said = map[string]string{}
+		}
+		for id, v := range in.TranslateSkills {
+			if v == "" {
+				delete(said, id)
+			} else {
+				said[id] = v
+			}
+		}
+		if len(said) == 0 {
+			said = nil
+		}
+		in.TranslateSkills = said
+	}
 	// nor the model routing groups are drafted with, picked in its own
 	// row and in Smart create's preview
 	if _, sent := fields["groupDraft"]; !sent {
 		in.GroupDraft = cur.GroupDraft
+	}
+	// nor how hard it thinks, picked beside it
+	if _, sent := fields["groupDraftEffort"]; !sent {
+		in.GroupDraftEffort = cur.GroupDraftEffort
 	}
 	// nor how long a routing group's classifier is given (#2934)
 	if _, sent := fields["classifyTimeout"]; !sent {
@@ -404,6 +441,15 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 		}
 		in.MemberModel = false
 	}
+	// nor whether plugins and skills are checked (gandli on X): a page
+	// from before the switch leaves the user's choice as it is
+	if _, sent := fields["skillCheckOff"]; !sent {
+		in.SkillCheckOff = cur.SkillCheckOff
+	}
+	// nor whether a check-in that keeps failing is told (join_xin on X)
+	if _, sent := fields["checkinAlertOff"]; !sent {
+		in.CheckinAlertOff = cur.CheckinAlertOff
+	}
 	// nor whether a value masked for the first time is told (Must2333)
 	if _, sent := fields["maskAlert"]; !sent {
 		in.MaskAlert = cur.MaskAlert
@@ -416,6 +462,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// nor what the allowance cards leave off (Yi_timeL on X)
 	if _, sent := fields["cardHide"]; !sent {
 		in.CardHide = cur.CardHide
+	}
+	// nor how many of them stand side by side (VIDDsys39 on X)
+	if _, sent := fields["cardColumns"]; !sent {
+		in.CardColumns = cur.CardColumns
 	}
 	in.AgentOrder, in.AgentsHidden, in.AgentsShown, in.AgentsHere = cur.AgentOrder, cur.AgentsHidden, cur.AgentsShown, cur.AgentsHere
 	in.Window, in.WindowMaximised, in.WindowAt = cur.Window, cur.WindowMaximised, cur.WindowAt // the window's own, as it was last resized and moved
@@ -446,16 +496,19 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CheckinAllOff, in.CheckinAllOffBy = cur.CheckinAllOff, cur.CheckinAllOffBy
 	settings.CarryPerModel(&in, &cur)
 	in.Wallpaper, in.WallpaperShow = cur.Wallpaper, cur.WallpaperShow // set on their own (appearance/wallpaper)
+	in.WallpaperDir, in.WallpaperFile, in.WallpaperOff = cur.WallpaperDir, cur.WallpaperFile, cur.WallpaperOff
+	in.WallpaperOrder = cur.WallpaperOrder // set on appearance/folder
 	in.LAN, in.LANKey = cur.LAN, cur.LANKey
 	in.LANKeyID = cur.LANKeyID
 	// Bark has its own route (bark); the page never sees its key
 	in.BarkServer, in.BarkKey, in.BarkDaily = cur.BarkServer, cur.BarkKey, cur.BarkDaily
-	// and Telegram, Discord, Pushover, DingTalk and ServerChan theirs
+	// and Telegram, Discord, Pushover, DingTalk, ServerChan and ntfy theirs
 	// (alert-channels)
 	in.TelegramToken, in.TelegramChat, in.DiscordWebhook = cur.TelegramToken, cur.TelegramChat, cur.DiscordWebhook
 	in.TelegramAPI = cur.TelegramAPI
 	in.PushoverToken, in.PushoverUser = cur.PushoverToken, cur.PushoverUser
 	in.DingTalkWebhook, in.DingTalkSecret, in.ServerChanKey = cur.DingTalkWebhook, cur.DingTalkSecret, cur.ServerChanKey
+	in.NtfyServer, in.NtfyTopic, in.NtfyToken = cur.NtfyServer, cur.NtfyTopic, cur.NtfyToken
 	// and the update webhook its own (update-hook)
 	in.UpdateHook, in.UpdateHookToken = cur.UpdateHook, cur.UpdateHookToken
 
@@ -465,6 +518,8 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.MTLS = cur.MTLS                           // set on its own (mtls)
 	in.Tunnels = cur.Tunnels                     // set on its own (tunnels)
 	in.LocalKey = cur.LocalKey                   // set on its own (local-key)
+	in.Skydive = cur.Skydive                     // set on its own (skydive)
+	in.SkydivePrefs = cur.SkydivePrefs           // set on its own (skydive/prefs)
 	in.HTTPS = cur.HTTPS                         // set on its own (https)
 	in.FetchPrivate = cur.FetchPrivate           // in settings.json only
 	in.RouterNote = cur.RouterNote               // set on its own (the Library's servers/hub-note)
@@ -503,6 +558,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// used or left is the Usage page's toggle as much as Settings', set on its own
 	in.QuotaLeft = cur.QuotaLeft
 	in.QuotaReads = cur.QuotaReads               // set on its own (quota-reads)
+	in.ClaudeReads = cur.ClaudeReads             // and this (quota-reads)
 	in.QuotaEvery = cur.QuotaEvery               // set on its own (quota-every)
 	in.SearchAll = cur.SearchAll                 // set on its own (search-all)
 	in.SearchFetch = cur.SearchFetch             // and this (search-fetch)
@@ -515,6 +571,8 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.ProviderGroups = cur.ProviderGroups       // the Providers page's own groups (providers/groups)
 	// and where its Ungrouped goes among them, folded or not (the same route)
 	in.ProviderUngroupedAt, in.ProviderUngroupedFolded = cur.ProviderUngroupedAt, cur.ProviderUngroupedFolded
+	// and the Gateway page's keys' usage lines hidden, set there (gateway-key-usage)
+	in.GatewayKeysUsageHidden = cur.GatewayKeysUsageHidden
 	// and what the tray panel's Allowances tab leaves out, set there
 	in.PanelUsageHidden = cur.PanelUsageHidden
 	// and the clients the Usage page's Agents list leaves out, set there
@@ -536,6 +594,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// how agents' lists name models, set on its own for the agents to be told
 	in.PlainNames, in.PlainOwnNames, in.IDNames, in.ProviderFirst = cur.PlainNames, cur.PlainOwnNames, cur.IDNames, cur.ProviderFirst
 	in.AgentSuffix = cur.AgentSuffix   // and each agent's own (agent-suffix)
+	in.AgentRedact = cur.AgentRedact   // each agent's own masking (agent-redact)
 	in.BareModelIDs = cur.BareModelIDs // set on its own (bare-ids)
 	in.BareModelIDsOnly = cur.BareModelIDsOnly
 	in.BusyLoad = cur.BusyLoad // and so is this (busy-load)
@@ -569,6 +628,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CodexDescriptions = cur.CodexDescriptions // set on its own (codex-descriptions)
 	in.CodexPredictions = cur.CodexPredictions   // and codex-predictions
 	in.CodexSuggestions = cur.CodexSuggestions   // and codex-suggestions
+	in.CodexSmallModel = cur.CodexSmallModel     // and codex-small
 	// and so is the model Codex's auto-review runs on (codex-auto-review)
 	in.CodexAutoReview = cur.CodexAutoReview
 	in.CodexImages = cur.CodexImages // set on its own (codex-images)
@@ -581,6 +641,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.DesktopGateway = cur.DesktopGateway     // Desktop's address, set in its row
 	in.CodexServiceTier = cur.CodexServiceTier // codex-service-tier
 	in.CodexClient = cur.CodexClient           // codex-client
+	in.CodexDaybreak = cur.CodexDaybreak       // codex-daybreak, the codex provider's editor
 	in.OrcaCodexAsTUI = cur.OrcaCodexAsTUI     // set in Orca's row
 	// and the model DeepSeek Harness compacts on, set in its row
 	in.DshCompactModel = cur.DshCompactModel
@@ -602,6 +663,8 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CodexNoCredits = cur.CodexNoCredits
 	in.CodexCreditsLast = cur.CodexCreditsLast   // and which only after everything else
 	in.CodexCreditsFirst = cur.CodexCreditsFirst // and which before another account
+	// and which plugin accounts spend their wallet past the plan, set there too
+	in.PluginSpendsWallet = cur.PluginSpendsWallet
 	// and each Codex and Claude account's own daily warm-up (codex-warm-at,
 	// claude-warm-at)
 	in.CodexWarmAtOf, in.ClaudeWarmAtOf = cur.CodexWarmAtOf, cur.ClaudeWarmAtOf
@@ -645,7 +708,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if v := strings.TrimSpace(in.TextToSpeech); v != "" && v != "off" && v != cur.TextToSpeech && gateway.AudioMissingOf(catalog.ServesSpeech, v) != "" {
 		return in, fmt.Errorf("no model %s to read text aloud", v)
 	}
-	if v := strings.TrimSpace(in.VideoGen); v != "" && v != cur.VideoGen && gateway.VideomakerMissingOf(v) != "" {
+	if v := strings.TrimSpace(in.VideoGen); v != "" && v != "off" && v != cur.VideoGen && gateway.VideomakerMissingOf(v) != "" {
 		return in, fmt.Errorf("no model %s to make videos", v)
 	}
 	// the searchers after the one named, set in their own row: a save

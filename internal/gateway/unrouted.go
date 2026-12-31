@@ -122,7 +122,7 @@ func stoodStill(now, due time.Time, in bool, since time.Time) time.Duration {
 func unroutedWatched(path string) bool {
 	switch path {
 	case "/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses",
-		"/v1/messages", "/messages", CodexPath + "/responses", interactionsPath:
+		"/v1/messages", "/messages", CodexPath + "/responses", interactionsPath, interactionsQuotaPath:
 		return true
 	}
 	return strings.HasPrefix(path, "/v1beta/models/") && (strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent"))
@@ -287,7 +287,7 @@ type unroutedHold struct {
 	// report: a test waits for it before its temp HOME goes
 	saved chan struct{}
 	// masking counts the maskings under way for it: one held there waits
-	// for Settings → Privacy's local model, and its error says so
+	// for Settings → Privacy & Security's local model, and its error says so
 	masking atomic.Int32
 	// the body as it arrives (waitedBody): the bytes read, when the
 	// first and the last came (unix nanoseconds), whether a read met its
@@ -315,6 +315,9 @@ type unroutedHold struct {
 	// each kind of known wait it was in, in the order first met, for the
 	// report of where it was held (heldReport)
 	kinds []*waitKind
+	// how long plugins' request hooks may take of it, by the time the user
+	// gave them (noteHooks): that time counts toward unroutedMost no more
+	hookMost time.Duration
 
 	// the same for the maskings under way (noteMasking), whose time
 	// counts toward unroutedMost no more: how many, since when, the time
@@ -412,31 +415,34 @@ func (u *unroutedHold) masked() {
 }
 
 // unmaskedLocked is how long the request has been held other than
-// masking and the upload time earned by received bytes; wmu is held.
+// masking, the upload time earned by received bytes and the time its
+// plugins' request hooks were given; wmu is held.
 func (u *unroutedHold) unmaskedLocked(now time.Time) time.Duration {
 	d := now.Sub(u.f.start) - u.mexcused - u.mstood
 	if u.mwaits > 0 {
 		d -= now.Sub(u.msince)
 	}
 	for _, k := range u.kinds {
-		if k.kind == "body" {
-			spent := k.spent
-			if k.n > 0 {
-				spent += now.Sub(k.since)
-			}
+		spent := k.spent
+		if k.n > 0 {
+			spent += now.Sub(k.since)
+		}
+		switch k.kind {
+		case hooksWait:
+			d -= min(spent, u.hookMost)
+		case "body":
 			// Clamp before multiplying: compressed wire bytes need not
 			// be bounded by the decoded size cap, and may overflow time.
 			read := min(u.bodyRead.Load(), int64(unroutedUploadGrace/time.Second)*unroutedUploadRate)
 			earned := time.Duration(read) * time.Second / unroutedUploadRate
 			d -= min(spent, earned)
-			break
 		}
 	}
 	return d
 }
 
 // checkMost is most's timer: a request held unroutedMost other than
-// masking and earned upload time is answered for; one masking now is
+// masking, earned upload time and its hooks' own is answered for; one masking now is
 // looked at again when that ends, and one with time left, when that is up,
 // but no sooner than unroutedRecheck. While an upload earns at least as
 // fast as it is read, its held time stands still, so what is left of it
@@ -500,6 +506,24 @@ func noteWait(ctx context.Context, kind string) (done func()) {
 		return func() {}
 	}
 	return u.wait(kind)
+}
+
+// hooksWait is the kind of the wait for plugins' request hooks.
+const hooksWait = "plugin hooks"
+
+// noteHooks is noteWait for plugins' request hooks, which may take most:
+// the user gives a hook up to five minutes (gatewayTimeoutMs), and a
+// request waiting for one within that isn't held too long. What it waits
+// past most counts toward unroutedMost as before.
+func noteHooks(ctx context.Context, most time.Duration) (done func()) {
+	u := unroutedOf(ctx)
+	if u == nil {
+		return func() {}
+	}
+	u.wmu.Lock()
+	u.hookMost += most
+	u.wmu.Unlock()
+	return u.wait(hooksWait)
 }
 
 // waitKind is the time a request spent in one kind of known wait: how
@@ -766,6 +790,7 @@ func (s *Server) watchUnrouted(w http.ResponseWriter, r *http.Request, f *inflig
 	f.mu.Unlock()
 	via := func(m func(*unroutedHold)) func() {
 		return func() {
+			defer contained("a look at a request not routed yet")
 			if u := held.Load(); u != nil {
 				m(u)
 			}
@@ -943,7 +968,7 @@ func stoodSaid(d time.Duration) string {
 }
 
 // unroutedMsg is the error of a request held for held before routing:
-// one held while it was masked, with Settings → Privacy's local model on,
+// one held while it was masked, with Settings → Privacy & Security's local model on,
 // waited for that model (#3682), and is told so, and how to send without
 // waiting for it. Masking's time no longer counts toward unroutedMost,
 // so that is a masking begun as the rest of the wait ran out.
@@ -953,10 +978,10 @@ func unroutedMsg(held time.Duration, masking bool) string {
 		if b := modelBusy(); b != "" {
 			why = " (" + b + ")"
 		}
-		return fmt.Sprintf("magpie held this request for %s waiting for the local masking model (Settings → Privacy) to mask it%s, so it was stopped rather than sent masked by the rules alone. Send it again. To send requests without waiting for the model, turn it off in Settings → Privacy.", held, why)
+		return fmt.Sprintf("magpie held this request for %s waiting for the local masking model (Settings → Privacy & Security) to mask it%s, so it was stopped rather than sent masked by the rules alone. Send it again. To send requests without waiting for the model, turn it off in Settings → Privacy & Security.", held, why)
 	}
 	if masking {
-		return fmt.Sprintf("magpie held this request for %s while masking it (Settings → Privacy), before routing it to any provider, so it was stopped rather than left waiting. Send it again. "+heldSay, held, heldWhere())
+		return fmt.Sprintf("magpie held this request for %s while masking it (Settings → Privacy & Security), before routing it to any provider, so it was stopped rather than left waiting. Send it again. "+heldSay, held, heldWhere())
 	}
 	return fmt.Sprintf("magpie held this request for %s without routing it to any provider, so it was stopped rather than left waiting. Send it again. "+heldSay, held, heldWhere())
 }

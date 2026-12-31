@@ -61,7 +61,7 @@ function keyBalancePill(p, k) {
         set: moneyText(b.set, cny), when: new Date(b.from || b.at).toLocaleString(intlLang()),
         spent: moneyText(b.spent || 0, false) + (cny && b.rate ? " (" + moneyText((b.spent || 0) * b.rate, true) + ")" : ""),
       }),
-      b.left == null ? t(b.spentUnknown ? "Some synced usage couldn't be read, so what is left can't be counted" : "The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
+      b.left == null ? t(b.spentUnknown ? "Some usage couldn't be read, so what is left can't be counted" : "The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
       b.refill && b.next ? t("Refills to {set} on {when}", { set: moneyText(b.set, cny), when: new Date(b.next).toLocaleString(intlLang(), { dateStyle: "medium" }) }) : "",
       ...xs.map((x) => t("Of it, {left} of the {set} typed {when} is spent first and counts through {last}", { left: x.left == null ? "…" : moneyText(x.left, cny), set: moneyText(x.set, cny),
         when: new Date(x.at).toLocaleString(intlLang()), last: dateText(x.last) })),
@@ -112,7 +112,7 @@ function keyBalancePill(p, k) {
       money.classList.toggle("bad", n == null);
       day.toggleAttribute("aria-invalid", n != null && !until);
       if (n == null) { status(t("Credit that expires is an amount above 0, in the balance's currency"), "err"); return amount.focus(NO_SCROLL); }
-      if (!until) { status(t("The last day is a date from today on, as 2026-12-31"), "err"); return day.focus(NO_SCROLL); }
+      if (!until) { status(t("The last day is a date from today on, as {day}", { day: dayOf(new Date()) }), "err"); return day.focus(NO_SCROLL); }
       closeProtoMenu();
       expiring({ amount: n, until });
     };

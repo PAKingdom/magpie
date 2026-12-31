@@ -76,6 +76,7 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 		if in.AgentFiles {
 			backup.WithAgentFiles(&b)
 		}
+		backup.WithPluginsLeft(&b)
 		var mv *provider.SignInsMove
 		if in.SignIns && in.MoveSignIns {
 			if mv, err = provider.MoveSignIns(b.SignIns); err != nil {
@@ -97,12 +98,11 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			}
 			name = filepath.Join(dir, fmt.Sprintf("magpie-%s-%d%s", time.Now().Format("2006-01-02"), i, backup.Ext))
 		}
-		if err := edit.WriteAtomic(name, data); err != nil {
+		if err := edit.WritePrivate(name, data); err != nil {
 			mv.Done(false)
 			fail(rw, err)
 			return
 		}
-		os.Chmod(name, 0o600)
 		moved, err := mv.Done(true)
 		if err != nil {
 			// this computer still has them, so the file mustn't
@@ -111,7 +111,27 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		_ = w.OpenFolder(dir) // saved either way; the path is in the answer
-		writeJSON(rw, map[string]any{"path": tilde(name), "providers": len(b.Providers), "profiles": len(b.Profiles), "agents": len(b.Agents), "library": b.Library != nil, "signIns": signInCount(b.SignIns), "signInsStay": signInsStay(b.SignIns), "signInsLocal": signInsLocal(b.SignIns), "signInsMoved": moved, "usage": usageCount(b.Usage), "agentFiles": agentFileCount(b.AgentFiles)})
+		writeJSON(rw, map[string]any{"path": tilde(name), "providers": len(b.Providers), "profiles": len(b.Profiles), "agents": len(b.Agents), "library": b.Library != nil, "signIns": signInCount(b.SignIns), "signInsStay": signInsStay(b.SignIns), "signInsLocal": signInsLocal(b.SignIns), "signInsMoved": moved, "usage": usageCount(b.Usage), "agentFiles": agentFileCount(b.AgentFiles), "pluginsLeft": backup.ShownNames(b.PluginsLeft)})
+	})
+	// the plugins an import of the file would install here: the page names
+	// them before it asks for one. Nothing is put in.
+	mux.HandleFunc("POST /api/backup/look", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Data, Pass string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		data, err := base64.StdEncoding.DecodeString(in.Data)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		b, err := backup.Open(data, in.Pass)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, map[string]any{"plugins": b.NewPlugins()})
 	})
 	mux.HandleFunc("POST /api/backup/import", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -129,6 +149,11 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			// AgentFiles: nil is yes, the agents' own settings when the
 			// backup has them
 			AgentFiles *bool
+			// Plugins are the plugins to install, as POST /api/backup/look
+			// named them: the ones the user saw and kept ticked. None is
+			// installed for a caller that names none; the answer names them
+			// (PluginsSkipped).
+			Plugins []string
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -154,6 +179,7 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 		parts.SignIns = in.SignIns == nil || *in.SignIns
 		parts.Usage = in.Usage == nil || *in.Usage
 		parts.AgentFiles = in.AgentFiles == nil || *in.AgentFiles
+		parts.Plugins = in.Plugins
 		res, err := backup.Restore(b, parts)
 		if err != nil {
 			fail(rw, err)
@@ -336,6 +362,16 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
 				err = davsync.SetAuto(in.Minutes)
 			}
+		case "usage-days": // how many days of this computer's usage the server keeps, -1 for all (#8034)
+			var in struct{ Days int }
+			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
+				err = davsync.SetUsageDays(in.Days)
+			}
+		case "page-size": // how big a version of an Artifacts page may be to sync, in MB (Sn0wl3r0ker on X)
+			var in struct{ MB int }
+			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
+				err = davsync.SetPageMB(in.MB)
+			}
 		case "follow-server": // this computer takes the server's setup and sends none (Ramon317317 on X)
 			var in struct{ On bool }
 			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
@@ -350,6 +386,18 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 				if res, err = davsync.TakeParked(ctx, in.Computer); err == nil {
 					took = &res
 				}
+			}
+		case "forget-picks": // the settings of subscriptions not signed in here, everywhere (CyberCaius on Discord)
+			var in struct{ IDs []string }
+			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
+				if err = davsync.ForgetPicks(in.IDs); err == nil {
+					err = busy(davsync.SyncNow(ctx)) // how it went is in the status
+				}
+			}
+		case "update-plugin": // a plugin changed here takes its newer version, the changed files kept (cheez_ai on X)
+			var in struct{ ID string }
+			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
+				err = busy(davsync.TakePlugin(ctx, in.ID))
 			}
 		case "restore": // the server's setup over this computer's, which is kept
 			brought, err = davsync.Restore(ctx)

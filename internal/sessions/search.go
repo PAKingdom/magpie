@@ -9,7 +9,6 @@ package sessions
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -159,10 +158,16 @@ func urlUnescaped(text string) (string, bool) {
 		return 0, false
 	}
 	var b strings.Builder
-	changed := false
+	var room [32]byte
+	done := 0 // text up to here is in b
 	for i := 0; i < len(text); {
+		at := strings.IndexByte(text[i:], '%')
+		if at < 0 {
+			break
+		}
+		i += at
 		// a run is undone together, as one character's bytes are
-		j, run := i, []byte(nil)
+		j, run := i, room[:0]
 		for j+2 < len(text) && text[j] == '%' {
 			h, ok1 := hex(text[j+1])
 			l, ok2 := hex(text[j+2])
@@ -172,22 +177,20 @@ func urlUnescaped(text string) (string, bool) {
 			run = append(run, h<<4|l)
 			j += 3
 		}
-		switch {
-		case len(run) > 0 && utf8.Valid(run):
+		if len(run) > 0 && utf8.Valid(run) {
+			if done == 0 {
+				b.Grow(len(text)) // no text is longer for it
+			}
+			b.WriteString(text[done:i])
 			b.Write(run)
-			changed = true
-			i = j
-		case len(run) > 0:
-			b.WriteString(text[i:j])
-			i = j
-		default:
-			b.WriteByte(text[i])
-			i++
+			done = j
 		}
+		i = max(j, i+1)
 	}
-	if !changed {
+	if done == 0 {
 		return text, false
 	}
+	b.WriteString(text[done:])
 	return b.String(), true
 }
 
@@ -312,8 +315,8 @@ func mayHold(ctx context.Context, path, needle string) bool {
 		return true
 	}
 	defer f.Close()
-	nb := []byte(needle)
-	keep := len(nb) - 1
+	word := newFoldWord(needle)
+	keep := len(needle) - 1
 	buf := make([]byte, scanBuffer(f, 0)+keep)
 	have := 0
 	for {
@@ -322,7 +325,7 @@ func mayHold(ctx context.Context, path, needle string) bool {
 		}
 		n, err := io.ReadFull(f, buf[have:])
 		have += n
-		if containsFold(buf[:have], nb) {
+		if word.in(buf[:have]) {
 			return true
 		}
 		if err != nil {
@@ -331,55 +334,6 @@ func mayHold(ctx context.Context, path, needle string) bool {
 		copy(buf, buf[have-keep:have])
 		have = keep
 	}
-}
-
-// containsFold says whether b holds needle, A–Z in b taken as a–z; needle
-// is lowered already, and what in it isn't ASCII is caseless (rawNeedle).
-// It copies nothing: candidates are found by the first byte in either case,
-// bounding the second search to before the first hit to stay O(N).
-func containsFold(b, needle []byte) bool {
-	if len(needle) == 0 {
-		return true
-	}
-	first := needle[0]
-	upper := first
-	if 'a' <= first && first <= 'z' {
-		upper = first - 'a' + 'A'
-	}
-	for len(b) >= len(needle) {
-		lim := b[:len(b)-len(needle)+1]
-		i := bytes.IndexByte(lim, first)
-		if upper != first {
-			ulim := lim
-			if i >= 0 {
-				ulim = lim[:i]
-			}
-			if k := bytes.IndexByte(ulim, upper); k >= 0 {
-				i = k
-			}
-		}
-		if i < 0 {
-			return false
-		}
-		if equalFoldASCII(b[i:i+len(needle)], needle) {
-			return true
-		}
-		b = b[i+1:]
-	}
-	return false
-}
-
-// equalFoldASCII says whether a, with A–Z lowered, is lower.
-func equalFoldASCII(a, lower []byte) bool {
-	for i, c := range a {
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != lower[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // SearchSession finds needle (from NeedleOf) in what a session said, read
@@ -407,25 +361,71 @@ func searchSession(ctx context.Context, s Session, needle string, typed bool) (H
 	if linesFile(s) && !mayHold(ctx, s.Path, raw) {
 		return Hit{}, false, nil
 	}
-	var keep func([]byte) bool
-	if raw != "" {
-		// only a line holding every word is decoded: in a long session
-		// most lines don't, and a part is a line's
-		var words [][]byte
-		for _, w := range rawWords(needle) {
-			words = append(words, []byte(w))
-		}
-		keep = func(b []byte) bool {
-			for _, w := range words {
-				if !containsFold(b, w) {
-					return false
-				}
-			}
-			return true
-		}
+	if err := ctx.Err(); err != nil {
+		return Hit{}, false, err
 	}
 	m := matcher{needle: needle}
-	err := readTranscriptOf(s, keep, func(_ bool, p Part) bool {
+	err := readTranscriptOf(s, lineHolding(needle, raw), m.reading(ctx, typed))
+	if err == nil {
+		err = ctx.Err()
+	}
+	return m.hit, m.found, err
+}
+
+// searchLines is searchSession reading only the lines at of a session whose
+// file is added to line by line (saidGrows). Once up is done it no longer
+// reads on from a hit for one that was said.
+func searchLines(ctx context.Context, s Session, at []saidSpan, needle string, typed bool, up context.Context) (Hit, bool, error) {
+	read := claudeContentOf
+	if s.Agent == "codex" {
+		read = codexContentOf
+	}
+	m := matcher{needle: needle}
+	keep, part := lineHolding(needle, rawNeedle(needle)), m.reading(ctx, typed)
+	more := true
+	add := func(input bool, p Part) bool {
+		more = part(input, p) && more
+		return more
+	}
+	for i := 0; i < len(at) && more && !(m.found && up.Err() != nil); {
+		c := Call{Agent: s.Agent, File: s.Path, From: at[i].lo, To: at[i].hi}
+		// what is near is read along with it: a read is of 1 MiB
+		for i++; i < len(at) && at[i].lo-c.To <= 1<<20 && c.To-c.From < saidReadOnce; i++ {
+			c.To = at[i].hi
+		}
+		err := read(c, keep, nil, add)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return m.hit, m.found, err
+		}
+	}
+	return m.hit, m.found, nil
+}
+
+// lineHolding says of a line whether it holds every word of needle, so that
+// only such a one is decoded: in a long session most lines don't, and a part
+// is a line's. nil when raw is "", needle not to be looked for in the bytes.
+func lineHolding(needle, raw string) func([]byte) bool {
+	if raw == "" {
+		return nil
+	}
+	words := foldWords(rawWords(needle))
+	return func(b []byte) bool {
+		for i := range words {
+			if !words[i].in(b) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// reading is what a session's reader is given: it tells m of the parts, or
+// of what the user typed alone, until m has its hit.
+func (m *matcher) reading(ctx context.Context, typed bool) func(bool, Part) bool {
+	return func(_ bool, p Part) bool {
 		if typed {
 			q, ok := typedPart(p)
 			if !ok {
@@ -434,11 +434,7 @@ func searchSession(ctx context.Context, s Session, needle string, typed bool) (H
 			p = q
 		}
 		return ctx.Err() == nil && m.add(p)
-	})
-	if err == nil {
-		err = ctx.Err()
 	}
-	return m.hit, m.found, err
 }
 
 // linesFile says whether s.Path is the file its conversation is written in,

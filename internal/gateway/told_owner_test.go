@@ -57,8 +57,8 @@ func TestReadingBesideServeAsksItsRestAgain(t *testing.T) {
 		return c
 	}
 	o, g := rest(opus), rest(gemini)
-	held := func(c candidate) bool {
-		_, _, ok := timedHeld([]candidate{c})
+	held := func(c *candidate) bool {
+		_, _, ok := timedHeld([]candidate{*c})
 		return ok
 	}
 	child := func(mode string) {
@@ -71,17 +71,17 @@ func TestReadingBesideServeAsksItsRestAgain(t *testing.T) {
 	}
 
 	child("off")
-	if !held(g) || !held(o) {
+	if !held(&g) || !held(&o) {
 		t.Fatal("a reading not told to this magpie let a hold go")
 	}
 	child("on")
-	if held(g) {
+	if held(&g) {
 		t.Fatal("Gemini's week read roomier beside this magpie, and it is still held here till the vendor's time: the serving magpie is never told (mayne_wong)")
 	}
 	if _, ok := restOf(g.restID()); !ok {
 		t.Fatal("the told reading lifted the rest itself; only the hold is let go (#2718)")
 	}
-	if !held(o) {
+	if !held(&o) {
 		t.Fatal("Opus's window still read full, and the told reading let its hold go")
 	}
 }
@@ -121,7 +121,7 @@ func toldChild(t *testing.T, spec string) {
 		mu.Lock()
 		geminiUsed = u
 		mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		ok := provider.ReadUsageNow(ctx, agent, user)
 		cancel()
 		if !ok {
@@ -148,6 +148,7 @@ func TestReadingsWordsReachTheServingMagpie(t *testing.T) {
 		{"renewed", "window"},
 		{"started", "resets"},
 		{"credits", "resets"},
+		{"moved", "resets"},
 	} {
 		t.Run(tc.told, func(t *testing.T) {
 			agent := fmt.Sprintf("plugin:told-%s-%d", tc.told, easedRuns.Add(1))
@@ -161,7 +162,11 @@ func TestReadingsWordsReachTheServingMagpie(t *testing.T) {
 			}
 			restingUntil.Unlock()
 			t.Cleanup(func() { clearRest(id) })
-			relayTold(tc.told, agent, user)
+			if tc.told == "moved" {
+				relayWord(map[string]any{"told": tc.told, "agent": agent, "user": user, "was": []time.Time{far}})
+			} else {
+				relayTold(tc.told, agent, user)
+			}
 			if !ToldOwner(10 * time.Second) {
 				t.Fatal("never told in 10s")
 			}

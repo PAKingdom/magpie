@@ -20,10 +20,12 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/capre"
@@ -61,6 +63,10 @@ var CodexOpens = []string{"", "app", "terminal"}
 // CodexClients are the values CodexClient may take, "" for Codex CLI, the
 // default. Each is a client OpenAI makes, and only those.
 var CodexClients = []string{"", "desktop"}
+
+// CodexDaybreaks are the values CodexDaybreak may take, "" (as the
+// request asks) first.
+var CodexDaybreaks = []string{"", "on", "off"}
 
 // CodexServiceTiers are the values CodexServiceTier may take, "" (as
 // Codex asks) first.
@@ -146,9 +152,34 @@ type Settings struct {
 	// WallpaperShow is how much of that picture shows through the page,
 	// in percent (mirror960896 on X): 0 is magpie's own, else
 	// WallpaperShowMin to WallpaperShowMax. Set on the picture's route.
-	WallpaperShow int    `json:"wallpaperShow,omitempty"`
-	Lang          string `json:"lang,omitempty"` // system | en | zh
-	Tray          string `json:"tray,omitempty"` // what clicking the tray icon opens: panel | window
+	WallpaperShow int `json:"wallpaperShow,omitempty"`
+	// WallpaperDir is a local folder whose pictures magpie picks from each
+	// time it opens, at random or in WallpaperOrder (chen on Discord). This computer's own
+	// (KeepOwn): another computer has its own folders. Set and cleared on
+	// appearance/wallpaper.
+	WallpaperDir string `json:"wallpaperDir,omitempty"`
+	// WallpaperFile is the base name of the image last picked from
+	// WallpaperDir, so the next open picks another when the folder has more
+	// than one picture. This computer's own (KeepOwn).
+	WallpaperFile string `json:"wallpaperFile,omitempty"`
+	// WallpaperOrder is how the next picture of WallpaperDir is picked:
+	// "" at random, WallpaperByName the one after the last by file name
+	// (chen on Discord). It goes with the folder (KeepOwn), set on
+	// appearance/folder.
+	WallpaperOrder string `json:"wallpaperOrder,omitempty"`
+	// WallpaperOff hides the saved background image without removing the
+	// picture or its folder source, so clicking the thumbnail toggles it
+	// back on and persists across updates (chen on Discord). This
+	// computer's own (KeepOwn).
+	WallpaperOff bool   `json:"wallpaperOff,omitempty"`
+	Lang         string `json:"lang,omitempty"` // system | en | zh
+	Tray         string `json:"tray,omitempty"` // what clicking the tray icon opens: panel | window
+	// TrayNoActivity keeps the Mac menu bar's bird as it is while the
+	// gateway has requests in flight; off by default, the bird shows them
+	// (normalcoder_ on X: whether anything is running, without opening
+	// Routing). This computer's own (KeepOwn), as the menu bar's other
+	// choices are.
+	TrayNoActivity bool `json:"trayNoActivity,omitempty"`
 	// PanelShortcut is the key combination that opens the tray's quick
 	// panel from any app (ben hanks on Discord), as Wails names it
 	// ("Cmd+Shift+M"); "" is none, the default, so nothing clashes until
@@ -196,12 +227,20 @@ type Settings struct {
 	// (Yi_timeL on X, who found them cluttered): "pace" its Pace number,
 	// "whole" the whole-window estimate, "cost" that estimate's API price,
 	// "resets" the card's row of resets ("↺ 2 resets · until …", and
-	// Claude's line pointing to claude.ai's), which Yi_timeL asked to hide
-	// too. That one goes wherever an allowance is shown (the Usage page,
-	// the tray panel, Providers' account meters, the TUI); Settings' Auto-use
-	// resets still lists them, and the expiry notice (ResetReminder) still
-	// comes. The reset time always stays. Empty, every one is shown.
+	// Claude's line pointing to claude.ai's) and its Auto-use resets lines,
+	// which Yi_timeL asked to hide too. That one goes wherever an allowance
+	// is shown (the Usage page, the tray panel, Providers' account meters,
+	// the TUI) and changes nothing magpie does: Auto-use resets is still set
+	// in the provider's editor, and the expiry notice (ResetReminder) still
+	// comes. "credits" is a ChatGPT account's Use credits line on its cards
+	// (Yi_timeL again): the switch stays under the account's ⋯ in the
+	// provider's editor, and credits are spent as set. The reset time always
+	// stays. Empty, every one is shown.
 	CardHide []string `json:"cardHide,omitempty"`
+	// CardColumns is how many of the Usage page's allowance cards stand side
+	// by side (VIDDsys39 on X), 1 to 4 in every width of the window; 0, the
+	// default, as many as fit at their full width.
+	CardColumns int `json:"cardColumns,omitempty"`
 	// DayStart is the hour a day starts at in usage: 0 is midnight, and 1 to
 	// 6 count the small hours before it with the day before (ssharpcc on X,
 	// who codes past 1am). The Usage page, its daily cards and the gateway
@@ -350,19 +389,33 @@ type Settings struct {
 	// AstrLink Guard user on X found 0.85 to 0.95 right for it). A model
 	// not in it has its own default (pii.Model.MinScore); this
 	// computer's too. RedactModelOff is the user turning the model off
-	// (Settings → Privacy's Off, a download cancelled, the model deleted):
+	// (Settings → Privacy & Security's Off, a download cancelled, the model deleted):
 	// since 2026-10-28 it is on by default (masking.ModelWanted), and
 	// RedactModel says the user turned it on. RedactModelAuto says the
 	// default downloaded AstrLink Guard: a user who had a model on disk
 	// with RedactModel off before then had turned it off, and this one
 	// hasn't.
-	Redact           bool               `json:"redact,omitempty"`
+	Redact bool `json:"redact,omitempty"`
+	// MaskingOff is masking's one switch turned off (Settings › Privacy &
+	// Security's Masking, Insights › Masking's Turn off; hgk0x on X):
+	// nothing is masked, the user's own words neither, while every
+	// choice under it (Redact, RedactPersonal, RedactWords and the rest)
+	// is kept as it was and applies again once it is on. Off, the
+	// default, changes nothing (masking.Live).
+	MaskingOff       bool               `json:"maskingOff,omitempty"`
 	RedactModelScore map[string]float64 `json:"redactModelScore,omitempty"`
 	RedactShape      bool               `json:"redactShape,omitempty"`
 	RedactModel      bool               `json:"redactModel,omitempty"`
 	RedactModelName  string             `json:"redactModelName,omitempty"`
 	RedactModelOff   bool               `json:"redactModelOff,omitempty"`
 	RedactModelAuto  bool               `json:"redactModelAuto,omitempty"`
+	// AgentRedact is an agent's own masking (rgb_cn on X), by the id its
+	// lists are kept by (lower-cased, as AgentSuffix): access.RedactOn
+	// masks its requests even where the settings above mask nothing,
+	// access.RedactOff sends this computer's own requests of it as they
+	// are. An agent it doesn't name follows the settings above
+	// (access.AgentRedact; the order is in access.RedactFor).
+	AgentRedact map[string]string `json:"agentRedact,omitempty"`
 	// RedactModelDir is the folder the local models are downloaded into
 	// (pii.Root), an absolute path on this computer, so a sync never
 	// carries it; "" is magpie's cache, as before (MetalHqa on X: the
@@ -391,9 +444,15 @@ type Settings struct {
 	// such an image goes as written and the request's record says so.
 	RedactImagesOff    bool `json:"redactImagesOff,omitempty"`
 	RedactImagesStrict bool `json:"redactImagesStrict,omitempty"`
+	// RedactNewGroups makes a routing group start as Always masked
+	// (provider.RedactOn) instead of following its providers (bxgz233 on
+	// X, who makes groups often). It is read as a group is made
+	// (provider.SaveGroup) and only by one that says nothing of masking:
+	// the groups there are stay as they are, on or off.
+	RedactNewGroups bool `json:"redactNewGroups,omitempty"`
 	// ImageReaderSystem reads images with this system's own reader
 	// (Vision, Windows OCR, Tesseract; none in Docker) while a local one
-	// (PP-OCR, pii.DownloadOCR) is on disk: Settings › Privacy's "Read
+	// (PP-OCR, pii.DownloadOCR) is on disk: Settings › Privacy & Security's "Read
 	// images with a local model" turned off (rigentei on X). Off, the
 	// default, a downloaded local model reads them, as it did before
 	// there was a switch. This computer's, as the download is.
@@ -507,7 +566,7 @@ type Settings struct {
 	Port int `json:"port,omitempty"`
 	// LANKeyID remembers the default named key created when sharing is enabled.
 	LANKeyID string `json:"lanKeyId,omitempty"`
-	// HideRequestText is Settings › Privacy's Show request content turned
+	// HideRequestText is Settings › Privacy & Security's Show request content turned
 	// off (llxth1 on X): the gateway keeps no request's text or bodies in
 	// memory, and the Routing and Gateway pages show none
 	// (gateway/request_text.go). The request archive is apart from it.
@@ -560,10 +619,10 @@ type Settings struct {
 	// last one resets, with one tiny request, so it counts from then (a
 	// Codex window starts at its first use): "" off, "week" the weekly
 	// window, "all" the 5-hour one too.
-	CodexWarmup string `json:"codexWarmup,omitempty"`
+	CodexWarmup Warmup `json:"codexWarmup,omitempty"`
 	// ClaudeWarmup is CodexWarmup for the Claude accounts, the request
 	// sent through Claude Code.
-	ClaudeWarmup string `json:"claudeWarmup,omitempty"`
+	ClaudeWarmup Warmup `json:"claudeWarmup,omitempty"`
 	// There is no AgyWarmup: magpie sends the agy CLI (Antigravity) no
 	// request only to start a window (xuanwo on X), and a saved
 	// "agyWarmup" is left unread and dropped at the next save.
@@ -586,6 +645,14 @@ type Settings struct {
 	// ClaudeWarmAts is the Claude accounts'.
 	CodexWarmAts  []string `json:"codexWarmAts,omitempty"`
 	ClaudeWarmAts []string `json:"claudeWarmAts,omitempty"`
+	// CodexWarmQuiet are the hours CodexWarmup starts nothing in,
+	// "01:00-06:00" in the zone they were set in (ClockIn of
+	// ClockCodexQuiet), past midnight when they end before they begin, ""
+	// none (fysly on X). A window that resets in them starts when they
+	// end. The times of day (CodexWarmAts) are kept to in them too.
+	// ClaudeWarmQuiet is ClaudeWarmup's.
+	CodexWarmQuiet  string `json:"codexWarmQuiet,omitempty"`
+	ClaudeWarmQuiet string `json:"claudeWarmQuiet,omitempty"`
 	// CodexWarmAtOf is a ChatGPT account's own time of day for that, by
 	// its name in lower case, "off" for none: two accounts started hours
 	// apart take over from one another, where at one time they run out
@@ -658,6 +725,12 @@ type Settings struct {
 	// account goes on on its credits (jojonas_xyz on X). Not one of
 	// CodexNoCredits nor CodexCreditsLast.
 	CodexCreditsFirst []string `json:"codexCreditsFirst,omitempty"`
+	// PluginSpendsWallet are the plugin accounts ("<provider>:<account>",
+	// lower-case) let spend their vendor's wallet balance once a plan
+	// window is used up (Open Design's): any other is held there, so
+	// magpie never spends a wallet the user didn't say it may (see
+	// provider.SpendsWallet).
+	PluginSpendsWallet []string `json:"pluginSpendsWallet,omitempty"`
 	// WorkBuddyCheckin presses WorkBuddy's daily check-in (签到) for each
 	// signed-in WorkBuddy (China) account once a Beijing day, claiming the
 	// credits it gives while its event runs.
@@ -856,6 +929,13 @@ type Settings struct {
 	// plugin whose own CLI opens its page (Grok Build on macOS and
 	// Windows) still does: magpie can't stop that.
 	SignInLinkOnly bool `json:"signInLinkOnly,omitempty"`
+	// SkillCheckOff turns the skill check off (gandli on X): Settings ›
+	// Privacy & Security › Advanced's "Check plugins and skills". Off,
+	// internal/skillscan reads nothing, so no plugin, skill, MCP server,
+	// subagent, slash command, rule or set of instructions is tagged, and
+	// no install is held back for what it would have found. On, as by
+	// default, they are checked again from what is there then.
+	SkillCheckOff bool `json:"skillCheckOff,omitempty"`
 	// NoStats stops the one event a day that counts magpie's users (see
 	// internal/stats).
 	NoStats bool `json:"noStats,omitempty"`
@@ -942,6 +1022,16 @@ type Settings struct {
 	// Library ask first (freefcw on X: "不要擅自发起请求"). A model or
 	// "off" picked is an answer of its own, and this is not asked for.
 	TranslateOK bool `json:"translateOK,omitempty"`
+	// TranslateSkills are the user's answers to translating the
+	// descriptions of the skills installed in the Library (GoldenLoaf12h
+	// on X), asked over their list, by the id of the provider they would
+	// go to: SkillsTranslated or SkillsAsWritten, and none for one not
+	// asked about (SkillsWereTranslated is none too). Such a skill can be
+	// the user's private one, so a yes is for the provider the question
+	// named and no other, and TranslateOK doesn't answer it, nor it
+	// TranslateOK. Translate says with which model, and its "off" is off
+	// for these too (gui.skillAbouts).
+	TranslateSkills map[string]string `json:"translateSkills,omitempty"`
 	// GroupDraft is the model Smart create and Smart edit draft a routing
 	// group with (YALLFM on X: a cheap Image recognition pick drafted
 	// them, with no way to ask a stronger one): a model's id
@@ -949,6 +1039,12 @@ type Settings struct {
 	// the listings are translated with by default (gui.draftModel). A
 	// pick magpie can't find any more is kept, and said.
 	GroupDraft string `json:"groupDraft,omitempty"`
+	// GroupDraftEffort is how hard the model that drafts a routing group
+	// thinks as it drafts (chen on Discord: Smart create took a model and
+	// no level): a level of catalog.EffortRank, fitted to the model's own
+	// levels when it is asked, or empty for magpie's choice, thinking off,
+	// or the least the model has where it can't go without (completeAs).
+	GroupDraftEffort string `json:"groupDraftEffort,omitempty"`
 	// ImageGen is the model magpie's generate_image tool draws with (the
 	// gateway's /v1/images/generations when a request names no model): a
 	// model's id, "off", or empty for one magpie picks (gateway.drawer).
@@ -956,9 +1052,9 @@ type Settings struct {
 	// (gateway.videomaker).
 	ImageGen string `json:"imageGen,omitempty"`
 	// VideoGen is the model a video request that names none is made with
-	// (generate_video, the gateway's /v1/videos): a model's id, or empty
-	// for one magpie picks (gateway.videomaker). ImageGen's "off" turns it
-	// off too.
+	// (generate_video, the gateway's /v1/videos): a model's id, "off", or
+	// empty for one magpie picks (gateway.videomaker). ImageGen's "off"
+	// turns it off too.
 	VideoGen string `json:"videoGen,omitempty"`
 	// SpeechToText and TextToSpeech are the models speech is turned into
 	// text with, and text read aloud with, when a request names none
@@ -1158,6 +1254,14 @@ type Settings struct {
 	// This computer's own (KeepOwn): magpie at login comes up before the
 	// proxy app, and its reads went out direct.
 	QuotaReads string `json:"quotaReads,omitempty"`
+	// ClaudeReads is QuotaReads for Claude's allowance alone, while the
+	// others are read whenever magpie needs them (WhiCCX on X): "" as they
+	// are, "asked" only when the user asks. Claude Code's /usage is then
+	// never run for the pages' timers, the menu bar, alerts, routing, the
+	// switch to an account with room or a window just started; each goes by
+	// the last reading, or by what Claude Code told as it answered. This
+	// computer's own (KeepOwn), as QuotaReads is.
+	ClaudeReads string `json:"claudeReads,omitempty"`
 	// QuotaEvery is how often, in minutes, magpie reads the allowances in
 	// the background (Axel Burks on Discord), one of QuotaEveries; 0 is
 	// off. The menu bar's number and the alerts share its reading: a read
@@ -1179,6 +1283,10 @@ type Settings struct {
 	// it left before it renews, a reset credit unspent before it runs out;
 	// once each. 0 is off.
 	ResetReminder int `json:"resetReminder,omitempty"`
+	// CheckinAlertOff stops the notification of an account's daily check-in
+	// that magpie's own tries haven't got through, or that needs the user
+	// (join_xin on X); it is told unless turned off.
+	CheckinAlertOff bool `json:"checkinAlertOff,omitempty"`
 	// TurnDoneAlert is how many seconds an agent's turn runs, from the
 	// user's prompt to its last reply, before magpie says it is done with a
 	// notification (itieniu on X): a long task set going while the user
@@ -1230,6 +1338,15 @@ type Settings struct {
 	DingTalkWebhook string `json:"dingtalkWebhook,omitempty"`
 	DingTalkSecret  string `json:"dingtalkSecret,omitempty"`
 	ServerChanKey   string `json:"serverChanKey,omitempty"`
+	// NtfyTopic is the topic alerts are published to on an ntfy server
+	// (KFCMacdonald_s on X), NtfyServer that server's address ("" is
+	// https://ntfy.sh) and NtfyToken an access token (tk_…) of that server's,
+	// for a topic that asks for one. Whoever knows a topic can read it, so it
+	// is a secret as the token is, kept as the Telegram token is; the server
+	// is none, and stays with the token made for it.
+	NtfyServer string `json:"ntfyServer,omitempty"`
+	NtfyTopic  string `json:"ntfyTopic,omitempty"`
+	NtfyToken  string `json:"ntfyToken,omitempty"`
 	// PlainNames has the model lists magpie gives agents name each model
 	// by its name alone, without its provider's or "routing group" after it
 	// (#335) — but for two in one list that would read the same, which keep
@@ -1338,6 +1455,12 @@ type Settings struct {
 	// CLI (originator codex_cli_rs), "desktop" the Codex app (originator
 	// "Codex Desktop"), each with the User-Agent that client sends.
 	CodexClient string `json:"codexClient,omitempty"`
+	// CodexDaybreak is OpenAI's Daybreak on a ChatGPT account's requests
+	// (IcyLiqu1d on X), as Codex's /daybreak sets it: "" as the request
+	// asks (the backend decides when it names no program), "on" the
+	// Daybreak program the account's list offers on the model, "off" its
+	// standard one. A model whose list offers neither is asked as it came.
+	CodexDaybreak string `json:"codexDaybreak,omitempty"`
 	// OrcaCodexAsTUI sends the Codex Orca runs under the name the Codex
 	// TUI gives itself (ALL on Discord): its originator orca_desktop, and
 	// the User-Agent's client name, go upstream as codex-tui. Off, they go
@@ -1383,6 +1506,12 @@ type Settings struct {
 	// sends them, else a model's id (provider/model, group/<id>). Codex's
 	// own Settings › Configuration › Homepage suggestions turns them off.
 	CodexSuggestions string `json:"codexSuggestions,omitempty"`
+	// CodexSmallModel stands in for the small model Codex writes its
+	// memories and finds its prompt suggestions with (gpt-6-luna) where no
+	// provider of the conversation's serves it: a model's id
+	// (provider/model, group/<id>). "", the default, leaves a memory on
+	// the conversation's own model and a suggestion as asked.
+	CodexSmallModel string `json:"codexSmallModel,omitempty"`
 	// FullContext has Codex, Claude Code and Grok Build told a model's whole context
 	// window. Off, a window above WorkingWindow is told as WorkingWindow,
 	// so they compact a long conversation there instead of sending ever
@@ -1458,8 +1587,15 @@ type Settings struct {
 	// page's line that offers it.
 	UseForHintOff bool `json:"useForHintOff,omitempty"`
 	// CompactAt is the window told for a longer one when FullContext is
-	// off, in tokens: 0 is WorkingWindow (#876: 272K was the only one).
-	// A provider's or a model's own (ModelCompacts) comes before it.
+	// off, in tokens (#876: 272K was the only one). A provider's or a
+	// model's own (ModelCompacts) comes before it. 0 is magpie's default,
+	// the user never having typed a size: WorkingWindow, which gives way
+	// to a window Codex's own catalog holds an OpenAI model to
+	// (codexcat.Working), a window the user typed (provider.CompactFor),
+	// another magpie's or a vendor's own limit and an agent's own
+	// setting. A size typed, WorkingWindow's 272000 too, gives way to
+	// none of them (Brian and cxzlw on Discord: 272K picked, a Remote
+	// magpie's GPT-6.1 Sol still compacted at 500K).
 	CompactAt int `json:"compactAt,omitempty"`
 	// ContextCap is the longest context window any model is told, in
 	// tokens, for every model that has no window of its own set by the user
@@ -1561,6 +1697,12 @@ type Settings struct {
 	// headings, by name: work, models, insights, extend (chen in #help,
 	// 12-06). Kept here for the same reason; Plugins' stays above.
 	NavFolded []string `json:"navFolded,omitempty"`
+	// GatewayKeysUsageHidden leaves each gateway key's usage line (today,
+	// this month and in all) off the Gateway page's list, so it reads
+	// clean (chen on Discord). Only that page's: a key's limits, the
+	// Usage page and the key's own page still count and show it. Kept
+	// here for the same reason as the folds above.
+	GatewayKeysUsageHidden bool `json:"gatewayKeysUsageHidden,omitempty"`
 	// ProviderGroups are the groups the user made on the Providers page to
 	// tidy a long list (#7230), each folded or open as it was left. They
 	// change how that page shows the list and nothing else: routing, the
@@ -1822,6 +1964,13 @@ type Settings struct {
 	// agent sends it (liucl on X). Absent is the agent's prompt as sent
 	// (provider.ModelSystemPrompt).
 	ModelSystemPrompts map[string]string `json:"modelSystemPrompts,omitempty"`
+	// ModelNotes are the one-line notes the user gave one model, by
+	// "<provider id>/<model id>": shown only, as the description Claude
+	// Desktop's model menu reads under the model's name in the gateway's
+	// /v1/models, before what magpie says of it there. Never sent to a
+	// vendor or put in a prompt (lixiaoshuang15 on X). Absent is magpie's
+	// description alone (provider.ModelNote).
+	ModelNotes map[string]string `json:"modelNotes,omitempty"`
 	// ModelTiers is the speed the user gave one model, by "<provider
 	// id>/<model id>": "priority" (Codex's Fast) or "ultrafast", sent on
 	// every request for the model of an agent with no fast pick of its own
@@ -1885,6 +2034,86 @@ type Settings struct {
 	// while working elsewhere). This computer's own, as the window's size
 	// and place are.
 	OnTop bool `json:"onTop,omitempty"`
+	// Skydive lets a client open ChatGPT's desktop sessions through the
+	// gateway (POST /realtime/sd): the model sees a computer's screen and
+	// uses its mouse and keyboard, on the user's ChatGPT account. Off
+	// until the user turns it on, and this computer's own.
+	Skydive bool `json:"skydive,omitempty"`
+	// SkydivePrefs is how magpie's own Skydive window works, set from its
+	// page; this computer's own, as its displays and folders are.
+	SkydivePrefs SkydivePrefs `json:"skydivePrefs,omitzero"`
+}
+
+// SkydivePrefs are the choices of magpie's own Skydive window. The zero
+// value is how it comes.
+type SkydivePrefs struct {
+	// By is the model that works the screen, as the gateway names it
+	// (provider/model, or a routing group): one that is shown still
+	// pictures, a step at a time. "" is ChatGPT's own desktop model.
+	By string `json:"by,omitempty"`
+	// Model is "" for ChatGPT's default model, "fastest" for the one it
+	// gives its largest plan.
+	Model string `json:"model,omitempty"`
+	// Account is the ChatGPT account its sessions are opened on, by its
+	// login's id (provider.LoginID); "" leaves it to magpie. One signed
+	// out since stays chosen: its sessions are refused, not opened on
+	// another's allowance.
+	Account string `json:"account,omitempty"`
+	// Language is the one the user speaks, by its ISO 639-1 code, told to
+	// the speech-to-text model when another model than ChatGPT's works the
+	// screen. "" leaves it to be heard.
+	Language string `json:"language,omitempty"`
+	// Speed is how the pointer and keys go: "" (balanced), "deliberate"
+	// or "fast".
+	Speed string `json:"speed,omitempty"`
+	// Display is the only display shown to the model, 0 for all of them. One
+	// that is no longer connected counts as the main one.
+	Display uint32 `json:"display,omitempty"`
+	// KnowsAll says the user knows that 0 is all of the displays: until
+	// v0.1.7336 it was the main one alone. Whoever turns Skydive on or
+	// chooses a display since does; the others are told once, in its window.
+	KnowsAll bool `json:"knowsAll,omitempty"`
+	// Instructions are the user's own, given to the model as a session
+	// starts.
+	Instructions string `json:"instructions,omitempty"`
+	// Folder is where the model is told to save files; "" says nothing.
+	Folder string `json:"folder,omitempty"`
+	// SeeComposer leaves magpie's Skydive window in the picture the model
+	// is sent; it is cut out otherwise.
+	SeeComposer bool `json:"seeComposer,omitempty"`
+	// Shortcut shows the window from any app: "" for the usual one,
+	// SkydiveNoShortcut for none.
+	Shortcut string `json:"shortcut,omitempty"`
+	// NoMemory has every session begin knowing nothing of the ones before,
+	// and leave nothing (internal/skydive/memory).
+	NoMemory bool `json:"noMemory,omitempty"`
+}
+
+// SkydiveNoShortcut is SkydivePrefs.Shortcut turned off.
+const SkydiveNoShortcut = "none"
+
+// SkydiveInstructionsMost is how many bytes SkydivePrefs.Instructions
+// keeps: what a session's context takes, less what else is in it.
+const SkydiveInstructionsMost = 16 << 10
+
+// Check says what is wrong with p, for a page to show; nil when it can be
+// saved. The shortcut is the app's to judge.
+func (p SkydivePrefs) Check() error {
+	switch {
+	case len(p.By) > 300 || p.By != strings.TrimSpace(p.By) || strings.ContainsFunc(p.By, unicode.IsControl):
+		return fmt.Errorf("%.40q isn't a model", p.By)
+	case p.Model != "" && p.Model != "fastest":
+		return fmt.Errorf("%q isn't a Skydive model", p.Model)
+	case p.Speed != "" && p.Speed != "deliberate" && p.Speed != "fast":
+		return fmt.Errorf("%q isn't a Skydive speed", p.Speed)
+	case p.Language != "" && (len(p.Language) != 2 || strings.Trim(p.Language, "abcdefghijklmnopqrstuvwxyz") != ""):
+		return fmt.Errorf("%.40q isn't a language's code", p.Language)
+	case len(p.Account) > 200 || strings.ContainsFunc(p.Account, func(r rune) bool { return r <= ' ' || r > '~' }):
+		return fmt.Errorf("%.40q isn't an account's id", p.Account)
+	case len(p.Instructions) > SkydiveInstructionsMost:
+		return errors.New("These instructions are too long")
+	}
+	return nil
 }
 
 // ModelPrice is the price of one model as the user states it. Each part is a
@@ -1981,6 +2210,16 @@ func CheckModelPrice(key string, m ModelPrice) error {
 // AnyProvider begins a ModelPrices key that prices a model whichever
 // provider it came through, its id lower-cased after it.
 const AnyProvider = "*/"
+
+// TranslateSkills' answers for a provider: the installed skills'
+// descriptions may go to it to be translated, or not. SkillsWereTranslated
+// is a yes to a provider removed since (provider.Delete): what it
+// translated stays, and one added later under its id is asked about.
+const (
+	SkillsTranslated     = "yes"
+	SkillsAsWritten      = "no"
+	SkillsWereTranslated = "was"
+)
 
 // UpdateStable is UpdateChannel's Stable: a version a week, an urgent one
 // at once.
@@ -2286,7 +2525,7 @@ var (
 	TotalCurrencies = []string{"usd", "cny"}
 	// Warmups are CodexWarmup's and ClaudeWarmup's values,
 	// off as "".
-	Warmups = []string{"", "week", "all"}
+	Warmups = []Warmup{"", "week", "all"}
 	// TrayEvery are TrayUsageEvery's values, in minutes.
 	TrayEvery = []int{1, 3, 5, 10, 30}
 	// QuotaEveries are QuotaEvery's values, in minutes; 0 is off.
@@ -2330,14 +2569,23 @@ var DefaultTextSize = func() int {
 var validAccent = capre.MustCompile(`^#[0-9A-Fa-f]{6}$`, 7)
 
 // WallpaperShow's range and magpie's own, in percent of the picture
-// seen on the page around the cards. At most 32: over a white picture on
-// the dark theme (a black one on the light), text keeps 4.5:1 on the page
-// and secondary text on a card (wallpaper-see.test.cjs measures it).
+// seen on the page around the cards. Up to WallpaperShowSafe (32%), over
+// a white picture on the dark theme (a black one on the light), text
+// keeps 4.5:1 on the page and secondary text on a card
+// (wallpaper-see.test.cjs measures it). Users may still raise it up to
+// WallpaperShowMax (100%, 0% veil; chen on Discord) and dial it back if
+// their picture makes text hard to read; first import stays at
+// WallpaperShowSelf (16%, 84% veil). WallpaperShowMin stays 8 so earlier
+// saved settings remain valid while the slider runs 10% to 100%.
 const (
 	WallpaperShowMin  = 8
-	WallpaperShowMax  = 32
+	WallpaperShowSafe = 32
+	WallpaperShowMax  = 100
 	WallpaperShowSelf = 16
 )
+
+// WallpaperByName is WallpaperOrder's file name order; "" is random.
+const WallpaperByName = "name"
 
 // WallpaperPath is the picture behind the window's pages, as it was
 // chosen, in magpie's folder.
@@ -2451,8 +2699,9 @@ func (s Settings) Working(n int) int {
 }
 
 // AgentCompact is one agent's Long conversations: Full its FullContext,
-// Default its DefaultWindow (with Full), At its CompactAt (0 is
-// WorkingWindow).
+// Default its DefaultWindow (with Full), At its CompactAt. Without Full it
+// is a size the user picked, so an At of 0 is WorkingWindow as typed, not
+// magpie's default (ForAgent).
 type AgentCompact struct {
 	At      int  `json:"at,omitempty"`
 	Full    bool `json:"full,omitempty"`
@@ -2498,6 +2747,11 @@ func AtPercent(n, p int) int {
 // ForAgent is s as the agent of that kind reads Long conversations: its
 // own AgentCompact in CompactAt and FullContext, when it has one.
 //
+// An agent's own Long conversations is the user's choice: Compact at,
+// with no size typed, is WorkingWindow as if typed (CompactAt), not
+// magpie's default, so it holds on a model Codex's own catalog runs
+// longer and over another magpie's limit, as the 272K it says.
+//
 // Grok Build with none of its own, under magpie's default for every agent
 // (no size typed, so WorkingWindow), runs to the whole window, where Grok
 // Build compacts at a percent of its own (GrokOwnCompact). WorkingWindow
@@ -2509,6 +2763,9 @@ func AtPercent(n, p int) int {
 func (s Settings) ForAgent(kind string) Settings {
 	if c, ok := s.AgentCompacts[kind]; ok {
 		s.CompactAt, s.FullContext, s.DefaultWindow = c.At, c.Full, c.Full && c.Default
+		if !c.Full && c.At == 0 {
+			s.CompactAt = WorkingWindow
+		}
 	} else if (kind == "grok" || kind == "kigi") && s.CompactAt == 0 {
 		s.FullContext = true
 	}
@@ -2546,6 +2803,18 @@ func (s Settings) FullWindowChosen(kind string) bool {
 	return s.FullContext && !s.DefaultWindow
 }
 
+// CompactTyped is the Compact at the user picked (CompactAt under no
+// FullContext), 0 for magpie's default, which gives way to a model's own
+// limit, and for a whole window. A picked size holds where the default
+// gives way: on Codex's own models (a ChatGPT account's, another magpie's
+// too) as on every other.
+func (s Settings) CompactTyped() int {
+	if s.FullContext {
+		return 0
+	}
+	return s.CompactAt
+}
+
 // Compact is where a conversation on a longer window is compacted when
 // neither its model nor its provider says (ModelCompacts): CompactAt,
 // else WorkingWindow, and 0 under FullContext, the model's whole window.
@@ -2571,10 +2840,15 @@ func (s Settings) Compact() int {
 // (ClientLooks), whether the local masking model is on
 // (it is downloaded on this computer alone), how many Claude Code processes may run (its memory),
 // whether magpie downloads Claude Code here,
+// whether Skydive may be used here,
 // whether every agent's telemetry is off (in this computer's files),
-// and what the menu bar or tray shows beside magpie's icon (yoooo on
+// what the menu bar or tray shows beside magpie's icon (yoooo on
 // Discord: usage turned off on a Mac came back from a Windows box that
-// shows it; Lullaby: sharing turned on at home came on at work).
+// shows it; Lullaby: sharing turned on at home came on at work), and
+// which lines the routing groups' cards show: Routing savings and its
+// cards and panel, each group's saving line and Tokens row, and whether
+// the names open their settings (chen on Discord: the two lines hidden
+// with Hide this line came back, and On didn't bring the line back).
 func (s *Settings) KeepOwn(cur Settings) {
 	s.GatewayConversations = cur.GatewayConversations
 	s.GatewayKeepDays, s.GatewayKeepMB = cur.GatewayKeepDays, cur.GatewayKeepMB
@@ -2591,11 +2865,13 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.UpdateHook, s.UpdateHookToken = cur.UpdateHook, cur.UpdateHookToken // this container's
 	s.WindowMaximised, s.KeepAwake, s.KeepAwakeDisplay = cur.WindowMaximised, cur.KeepAwake, cur.KeepAwakeDisplay
 	s.WindowAt, s.OnTop = cur.WindowAt, cur.OnTop
+	s.Skydive, s.SkydivePrefs = cur.Skydive, cur.SkydivePrefs // the use of this computer, asked for here alone
 	s.TrayUsages, s.TrayUsage, s.TrayUsageEvery, s.TrayNoLogos, s.TrayNoBird, s.TrayPace, s.TrayNoCost = cur.TrayUsages, cur.TrayUsage, cur.TrayUsageEvery, cur.TrayNoLogos, cur.TrayNoBird, cur.TrayPace, cur.TrayNoCost
 	s.TrayWindows, s.TrayNoNumber, s.TrayCurrency, s.TrayAnthropicMark = cur.TrayWindows, cur.TrayNoNumber, cur.TrayCurrency, cur.TrayAnthropicMark
+	s.TrayNoActivity = cur.TrayNoActivity
 	s.GatewayMode = cur.GatewayMode
 	s.NoWSLAgents = cur.NoWSLAgents
-	s.QuotaReads, s.QuotaEvery = cur.QuotaReads, cur.QuotaEvery
+	s.QuotaReads, s.ClaudeReads, s.QuotaEvery = cur.QuotaReads, cur.ClaudeReads, cur.QuotaEvery
 	s.NoAccountDiscovery = cur.NoAccountDiscovery
 	s.LAN, s.AllowIPs, s.MTLS, s.HTTPS = cur.LAN, cur.AllowIPs, cur.MTLS, cur.HTTPS
 	s.Tunnels, s.LocalKey = cur.Tunnels, cur.LocalKey
@@ -2617,9 +2893,15 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.RequestArchiveLocal, s.RequestArchiveLocalMB = cur.RequestArchiveLocal, cur.RequestArchiveLocalMB
 	s.AgentsHere = cur.AgentsHere
 	s.ClientLooks = cur.ClientLooks // the clients' words and icons are this computer's
+	// the routing cards' lines, hidden or shown here for this computer's
+	// screen (Hide this line, Settings › General › Advanced)
+	s.NoSavings, s.NoSavingsCard, s.NoSavingsPanel = cur.NoSavings, cur.NoSavingsCard, cur.NoSavingsPanel
+	s.NoGroupSavings, s.NoGroupTokens, s.NoNameLinks = cur.NoGroupSavings, cur.NoGroupTokens, cur.NoNameLinks
 	// the agents' telemetry is in this computer's files, turned off by
 	// this computer's switch
 	s.AgentTelemetryOff = cur.AgentTelemetryOff
+	s.WallpaperDir, s.WallpaperFile, s.WallpaperOff = cur.WallpaperDir, cur.WallpaperFile, cur.WallpaperOff
+	s.WallpaperOrder = cur.WallpaperOrder
 }
 
 // Wires is ModelWires with the provider's own id of each model the user
@@ -2797,6 +3079,27 @@ func defaultSettings() Settings {
 	return s
 }
 
+// defaultsRef is defaultSettings for Ref: the same one until the default
+// text size is another.
+func defaultsRef() *Settings {
+	if s := lastDefaults.Load(); s != nil && s.TextSize == DefaultTextSize() {
+		return s
+	}
+	return newDefaults()
+}
+
+// newDefaults is not inlined: its Settings by value, 4 KB, were on the
+// stack of every read.
+//
+//go:noinline
+func newDefaults() *Settings {
+	s := defaultSettings()
+	lastDefaults.Store(&s)
+	return &s
+}
+
+var lastDefaults atomic.Pointer[Settings]
+
 func defaultSettingsOwned() Settings {
 	d := defaultSharedBase()
 	s := d.s
@@ -2807,27 +3110,51 @@ func defaultSettingsOwned() Settings {
 	return s
 }
 
-func Shared() Settings {
+func Shared() Settings { return *Ref() }
+
+// Ref is Shared read in place, for a caller on a request's path or one
+// that reads a field or two: Settings are some 5 KB, and copying them out
+// for one field, a few dozen times a request, was 3% of a short request's
+// CPU. What it points at is everyone's and is never written again once
+// given: read only, its fields included (TestNobodyWritesWhatRefGives).
+// A change of the file gives another.
+func Ref() *Settings {
 	fileMu.RLock()
 	defer fileMu.RUnlock()
 	b, err := filememo.Read("settings", pathNow(), func(b []byte) ([]byte, error) { return b, nil })
 	if err != nil {
 		if os.IsNotExist(err) {
-			return defaultSettings()
+			return defaultsRef()
 		}
-		return load()
-	}
-	if s, ok := sharedFor(b); ok {
+		s, _ := owned()
 		return s
 	}
+	if s := sharedFor(b); s != nil {
+		return s
+	}
+	return refParsed(b)
+}
+
+// refParsed is Ref of b, which isn't parsed yet, and owned a copy of
+// loadChecked's. Each has a frame of its own, for the Settings by value on
+// the way: 4 KB each, on the stack of every reader otherwise, a gateway
+// request's among them, though it finds them parsed.
+//
+//go:noinline
+func refParsed(b []byte) *Settings {
 	s, err := parse(b)
-	if err != nil {
-		return s
+	if err == nil {
+		if s := sharedFor(b); s != nil {
+			return s
+		}
 	}
-	if s, ok := sharedFor(b); ok {
-		return s
-	}
-	return s
+	return &s
+}
+
+//go:noinline
+func owned() (*Settings, error) {
+	s, err := loadChecked()
+	return &s, err
 }
 
 // SharedChecked is Shared with LoadChecked's error: the settings without
@@ -2836,18 +3163,60 @@ func Shared() Settings {
 // allow list asks on every request the GUI and gateway serve, and a copy
 // each time was most of what a state poll's Settings cost.
 func SharedChecked() (Settings, error) {
+	s, err := RefChecked()
+	return *s, err
+}
+
+// RefChecked is SharedChecked read in place, as Ref is Shared's: never
+// nil, with an error too, and read only.
+func RefChecked() (*Settings, error) {
 	fileMu.RLock()
 	defer fileMu.RUnlock()
 	if !writing {
 		if b, err := filememo.Read("settings", pathNow(), func(b []byte) ([]byte, error) { return b, nil }); err == nil {
-			if s, ok := sharedFor(b); ok {
+			if s := sharedFor(b); s != nil {
 				return s, nil
 			}
 		} else if os.IsNotExist(err) {
-			return defaultSettings(), nil
+			return defaultsRef(), nil
 		}
 	}
-	return loadChecked()
+	return owned()
+}
+
+// RefWhole is Ref for who acts on a change of the settings: settings.json as
+// it parses whole, or a new install's with no file, and nil for anything
+// else. RefChecked gives a file cut short or emptied (an editor halfway
+// through its save) as its last good generation, the settings of a save
+// earlier, which is no change the user made. Read only, as Ref is.
+func RefWhole() *Settings {
+	fileMu.RLock()
+	defer fileMu.RUnlock()
+	b, err := filememo.Read("settings", pathNow(), func(b []byte) ([]byte, error) { return b, nil })
+	if os.IsNotExist(err) {
+		return defaultsRef()
+	}
+	if err != nil {
+		return nil
+	}
+	s := sharedFor(b)
+	if s == nil {
+		_, _ = parse(b) // what parses whole is sharedFor's from here on
+		s = sharedFor(b)
+	}
+	return s
+}
+
+// Counted is what the user lets magpie send of itself once a day
+// (internal/stats): that it is used, and with it what it is used with.
+// Settings that can't be read may hold their No, so they let neither go:
+// Shared's defaults for such a file would say yes to both.
+func Counted() (used, with bool) {
+	s, err := RefChecked()
+	if err != nil {
+		return false, false
+	}
+	return !s.NoStats, !s.NoStats && !s.NoUsageStats
 }
 
 // SharedModelIDs is Shared().ModelIDs, read for each model a list is
@@ -2874,6 +3243,31 @@ func SharedModelIDs() map[string]string {
 	return Shared().ModelIDs
 }
 
+// SharedModelSameAs is Shared().ModelSameAs, which the catalog asks for
+// each model it gives a spec of (catalog.UserSame): only that field is
+// parsed, once per change of the file, and a missing file has none. A
+// copy of all the settings each time was ~13% of what a read of the
+// Providers page cost. Unreadable or unparsable, it is what Shared says.
+// It is shared: the caller must not change it.
+func SharedModelSameAs() map[string]string {
+	fileMu.RLock()
+	same, err := filememo.Read("settings-model-same-as", pathNow(), func(b []byte) (map[string]string, error) {
+		var s struct {
+			ModelSameAs map[string]string `json:"modelSameAs"`
+		}
+		err := json.Unmarshal(b, &s)
+		return s.ModelSameAs, err
+	})
+	fileMu.RUnlock()
+	if err == nil {
+		return same
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return Shared().ModelSameAs
+}
+
 // pathNow is Path, built again only when what it is built from changed:
 // SharedModelIDs is read several times for each list, and Path's joins
 // were most of what building one allocated.
@@ -2896,18 +3290,38 @@ type pathMemo struct {
 
 var lastPath atomic.Pointer[pathMemo]
 
-// sharedFor is the shared Settings parse keeps for contents b, when it
-// keeps them.
-func sharedFor(b []byte) (Settings, bool) {
+// sharedFor is the shared Settings parse keeps for contents b, nil when it
+// keeps others. The last ones given are found without parsed's lock, which
+// requests at once waited for each other on, and b is most often the very
+// bytes they were read from (filememo gives the same ones until the file
+// changes), which bytes.Equal sees without reading them.
+func sharedFor(b []byte) *Settings {
+	if m := sharedLast.Load(); m != nil && bytes.Equal(m.raw, b) {
+		if len(b) > 0 && &m.raw[0] != &b[0] { // read again, the same: these are what comes next
+			sharedLast.CompareAndSwap(m, &sharedAt{b, m.s})
+		}
+		return m.s
+	}
 	parsed.Lock()
 	defer parsed.Unlock()
 	if parsed.raw == nil || !bytes.Equal(parsed.raw, b) {
-		return Settings{}, false
+		return nil
 	}
-	if !parsed.normed {
-		parsed.norm, parsed.normed = parsed.s.clone().normal().clone(), true
+	if parsed.norm == nil {
+		s := parsed.s.clone().normal().clone()
+		parsed.norm = &s
 	}
-	return parsed.norm, true
+	sharedLast.Store(&sharedAt{b, parsed.norm})
+	return parsed.norm
+}
+
+// sharedLast is what sharedFor gave last. parse drops it with parsed's.
+var sharedLast atomic.Pointer[sharedAt]
+
+// sharedAt is the Settings contents raw read as.
+type sharedAt struct {
+	raw []byte
+	s   *Settings
 }
 
 // load is called with fileMu held for reading or writing.
@@ -2965,10 +3379,9 @@ func (s Settings) settleDock() Settings {
 // bytes themselves, so only the same contents read as the same settings.
 var parsed struct {
 	sync.Mutex
-	raw    []byte
-	s      Settings
-	norm   Settings
-	normed bool
+	raw  []byte
+	s    Settings
+	norm *Settings // given out (Ref), so never written: other contents get another
 }
 
 // Parse is settings.json's contents b read as Load reads them, for a
@@ -2995,7 +3408,8 @@ func parse(b []byte) (Settings, error) {
 		// only what parsed whole is kept: a last good generation read in
 		// its place is read again, as is a file that can't be read at all
 		parsed.Lock()
-		parsed.raw, parsed.s, parsed.norm, parsed.normed = bytes.Clone(b), s, Settings{}, false
+		parsed.raw, parsed.s, parsed.norm = bytes.Clone(b), s, nil
+		sharedLast.Store(nil)
 		parsed.Unlock()
 		return s.clone().normal(), nil
 	}
@@ -3017,6 +3431,22 @@ var parses atomic.Int64
 // for a test that a look holding the settings doesn't read them again for
 // each thing it looks at.
 func Parses() int64 { return parses.Load() }
+
+// Warmup accepts the old switch as well as the choice of windows.
+// Only the two warm-up fields admit a boolean in place of a string.
+type Warmup string
+
+func (w *Warmup) UnmarshalJSON(b []byte) error {
+	switch string(b) {
+	case "true":
+		*w = "all"
+	case "false":
+		*w = ""
+	default:
+		return json.Unmarshal(b, (*string)(w))
+	}
+	return nil
+}
 
 // validSettings is settings.json's contents read as Settings.
 func validSettings(b []byte) bool {
@@ -3043,7 +3473,7 @@ func CheckProxy(p string) error {
 	}
 	if IsSSHAddress(raw) {
 		// a login goes with it, which an address alone can't hold
-		return fmt.Errorf("an SSH server is added as a saved proxy: Settings › Network › Add proxy › SSH")
+		return fmt.Errorf("an SSH server is added as a saved proxy: Settings › Network and sharing › Add proxy › SSH")
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
@@ -3087,8 +3517,23 @@ func SavedAddrOf(s Settings) string {
 	if p == 0 || CheckPort(p) != nil {
 		p = DefaultPort
 	}
-	return fmt.Sprintf("127.0.0.1:%d", p)
+	// the last port's address, kept: every agent asks for it (gateway.URL)
+	// while a page lists them, and each made it again with Sprintf
+	if a := savedAddr.Load(); a != nil && a.port == p {
+		return a.addr
+	}
+	a := &portAddr{port: p, addr: "127.0.0.1:" + strconv.Itoa(p)}
+	savedAddr.Store(a)
+	return a.addr
 }
+
+// portAddr is a port and its address on loopback, SavedAddrOf's last.
+type portAddr struct {
+	port int
+	addr string
+}
+
+var savedAddr atomic.Pointer[portAddr]
 
 // Save validates and writes the settings, preserving current recording
 // consent and which agents' sessions may be read.
@@ -3252,6 +3697,36 @@ func SetOnTop(on bool) error {
 		return err
 	}
 	s.OnTop = on
+	return save(s, false)
+}
+
+// SetSkydive sets Skydive alone, from what the file holds now; a file that
+// can't be read is left as it is.
+func SetSkydive(on bool) error {
+	defer lockFile()()
+	s, err := loadChecked()
+	if err != nil {
+		return err
+	}
+	if on && !s.Skydive {
+		s.SkydivePrefs.KnowsAll = true // its page has the choice right there
+	}
+	s.Skydive = on
+	return save(s, false)
+}
+
+// SetSkydivePrefs sets SkydivePrefs alone, from what the file holds now; a
+// file that can't be read is left as it is.
+func SetSkydivePrefs(p SkydivePrefs) error {
+	if err := p.Check(); err != nil {
+		return err
+	}
+	defer lockFile()()
+	s, err := loadChecked()
+	if err != nil {
+		return err
+	}
+	s.SkydivePrefs = p
 	return save(s, false)
 }
 
@@ -3420,7 +3895,7 @@ func EditPluginOptions(edit func(map[string]map[string]bool) (map[string]map[str
 }
 
 // SetRedactModel turns the local masking model on or off, on its own, as
-// Settings → Privacy does once the model is downloaded; off is the
+// Settings → Privacy & Security does once the model is downloaded; off is the
 // user's own (RedactModelOff), which the default never turns on again.
 func SetRedactModel(on bool) error {
 	defer lockFile()()
@@ -3588,6 +4063,11 @@ func saveOwn(s Settings, recording, reads bool) error {
 			return fmt.Errorf("a warm-up's time of day must look like 06:00, not %q", at)
 		}
 	}
+	for _, span := range []string{s.CodexWarmQuiet, s.ClaudeWarmQuiet} {
+		if _, _, ok := ClockSpan(span); span != "" && !ok {
+			return fmt.Errorf("the hours without a warm-up must look like 01:00-06:00, not %q", span)
+		}
+	}
 	for _, of := range []map[string]string{s.CodexWarmAtOf, s.ClaudeWarmAtOf} {
 		for user, at := range of {
 			if _, _, ok := Clock(at); at != "off" && !ok {
@@ -3611,6 +4091,11 @@ func saveOwn(s Settings, recording, reads bool) error {
 	}
 	if !slices.Contains(WhatsNewWhens, s.WhatsNew) {
 		return fmt.Errorf("the release notes open %q, %q or %q, not %q", WhatsNewOff, WhatsNewBefore, WhatsNewAfter, s.WhatsNew)
+	}
+	for id, said := range s.TranslateSkills {
+		if id == "" || said != SkillsTranslated && said != SkillsAsWritten && said != SkillsWereTranslated {
+			return fmt.Errorf("translateSkills says %q or %q of a provider's id, not %q of %q", SkillsTranslated, SkillsAsWritten, said, id)
+		}
 	}
 	if !slices.Contains(UpdateChannels, s.UpdateChannel) {
 		return fmt.Errorf("the update channel is %q, %q or empty (every version), not %q", UpdateStable, UpdateDaily, s.UpdateChannel)
@@ -3648,6 +4133,9 @@ func saveOwn(s Settings, recording, reads bool) error {
 	}
 	if s.BusyLoad < 0 || s.BusyLoad >= BusyLoadMost {
 		return fmt.Errorf("busy models go last over a load from 1 to %d%%, or 0 for off, not %d", BusyLoadMost-1, s.BusyLoad)
+	}
+	if s.CardColumns < 0 || s.CardColumns > MaxCardColumns {
+		return fmt.Errorf("the allowance cards stand in 1 to %d columns, or 0 for as many as fit, not %d", MaxCardColumns, s.CardColumns)
 	}
 	if s.DayStart < 0 || s.DayStart > 6 {
 		return fmt.Errorf("a day starts at an hour from 0 to 6, not %d", s.DayStart)
@@ -3688,6 +4176,9 @@ func saveOwn(s Settings, recording, reads bool) error {
 	if err := CheckServerChan(s.ServerChanKey); err != nil {
 		return err
 	}
+	if err := CheckNtfy(s.NtfyServer, s.NtfyTopic, s.NtfyToken); err != nil {
+		return err
+	}
 	if math.IsNaN(s.BalanceAlert) || math.IsInf(s.BalanceAlert, 0) || s.BalanceAlert < 0 {
 		return fmt.Errorf("a balance alert is at an amount of 0 or more (0 for off), not %v", s.BalanceAlert)
 	}
@@ -3699,6 +4190,9 @@ func saveOwn(s Settings, recording, reads bool) error {
 	}
 	if s.QuotaReads != "" && s.QuotaReads != "asked" {
 		return fmt.Errorf(`allowances are read "" (whenever magpie needs them) or "asked" (only when asked), not %q`, s.QuotaReads)
+	}
+	if s.ClaudeReads != "" && s.ClaudeReads != "asked" {
+		return fmt.Errorf(`Claude's allowance is read "" (as the others are) or "asked" (only when asked), not %q`, s.ClaudeReads)
 	}
 	if err := CheckPort(s.Port); err != nil {
 		return err
@@ -3777,7 +4271,7 @@ func saveOwn(s Settings, recording, reads bool) error {
 	}
 	s.CodexImages = strings.TrimSpace(s.CodexImages)
 	if s.CodexImages != "" && s.CodexImages != CodexImagesSession && !strings.Contains(s.CodexImages, "/") {
-		return fmt.Errorf("the model for Codex's image generation must be an image model's id such as openai/gpt-image-2, or session, not %q", s.CodexImages)
+		return fmt.Errorf("the model for Codex's image generation must be an image model's id such as openai/gpt-image-2.6-sunburst, or session, not %q", s.CodexImages)
 	}
 	s.CodexSubagentModel = strings.TrimSpace(s.CodexSubagentModel)
 	if s.CodexSubagentModel != "" && s.CodexSubagentModel != CodexSubagentLead && !strings.Contains(s.CodexSubagentModel, "/") {
@@ -3790,6 +4284,10 @@ func saveOwn(s Settings, recording, reads bool) error {
 	s.CodexClient = strings.TrimSpace(s.CodexClient)
 	if !slices.Contains(CodexClients, s.CodexClient) {
 		return fmt.Errorf("the Codex client must be one of %q, not %q", CodexClients[1:], s.CodexClient)
+	}
+	s.CodexDaybreak = strings.TrimSpace(s.CodexDaybreak)
+	if !slices.Contains(CodexDaybreaks, s.CodexDaybreak) {
+		return fmt.Errorf("Daybreak must be one of %q, not %q", CodexDaybreaks[1:], s.CodexDaybreak)
 	}
 	s.CodexOpen = strings.TrimSpace(s.CodexOpen)
 	if !slices.Contains(CodexOpens, s.CodexOpen) {
@@ -3819,6 +4317,10 @@ func saveOwn(s Settings, recording, reads bool) error {
 	if s.CodexSuggestions != "" && !strings.Contains(s.CodexSuggestions, "/") {
 		return fmt.Errorf("the model for Codex's prompt suggestions must be a model's id such as deepseek/deepseek-v4, not %q", s.CodexSuggestions)
 	}
+	s.CodexSmallModel = strings.TrimSpace(s.CodexSmallModel)
+	if s.CodexSmallModel != "" && !strings.Contains(s.CodexSmallModel, "/") {
+		return fmt.Errorf("the stand-in for Codex's small model must be a model's id such as deepseek/deepseek-v4, not %q", s.CodexSmallModel)
+	}
 	s.DesktopSubagentEffort = strings.ToLower(strings.TrimSpace(s.DesktopSubagentEffort))
 	if e := s.DesktopSubagentEffort; e != "" && (!slices.Contains(catalog.EffortRank, e) || e == "ultra") {
 		return fmt.Errorf("%q is not a reasoning effort for Claude Desktop's subagents", e)
@@ -3840,7 +4342,7 @@ func saveOwn(s Settings, recording, reads bool) error {
 		}
 	}
 	s.Fallback = fallback
-	for _, e := range []*string{&s.VisionEffort, &s.SearcherEffort} {
+	for _, e := range []*string{&s.VisionEffort, &s.SearcherEffort, &s.GroupDraftEffort} {
 		if *e = strings.ToLower(strings.TrimSpace(*e)); *e != "" && !slices.Contains(catalog.EffortRank, *e) {
 			return fmt.Errorf("a model's reasoning must be one of %s, or empty for the default, not %q", strings.Join(catalog.EffortRank, ", "), *e)
 		}
@@ -3853,19 +4355,19 @@ func saveOwn(s Settings, recording, reads bool) error {
 	}
 	s.ImageGen = strings.TrimSpace(s.ImageGen)
 	if s.ImageGen != "" && s.ImageGen != "off" && !strings.Contains(s.ImageGen, "/") {
-		return fmt.Errorf("the image generation model must be a model's id such as openai/gpt-image-2, or off, not %q", s.ImageGen)
+		return fmt.Errorf("the image generation model must be a model's id such as openai/gpt-image-2.6-sunburst, or off, not %q", s.ImageGen)
 	}
 	for _, f := range []struct {
 		v    *string
 		what string
-	}{{&s.SpeechToText, "speech-to-text model must be a model's id such as openai/whisper-1"}, {&s.TextToSpeech, "text-to-speech model must be a model's id such as openai/gpt-4o-mini-tts"}} {
+	}{{&s.SpeechToText, "speech-to-text model must be a model's id such as openai/gpt-transcribe"}, {&s.TextToSpeech, "text-to-speech model must be a model's id such as google/gemini-3.8-flash-tts"}} {
 		if *f.v = strings.TrimSpace(*f.v); *f.v != "" && *f.v != "off" && !strings.Contains(*f.v, "/") {
 			return fmt.Errorf("the %s, or off, not %q", f.what, *f.v)
 		}
 	}
 	s.VideoGen = strings.TrimSpace(s.VideoGen)
-	if s.VideoGen != "" && !strings.Contains(s.VideoGen, "/") {
-		return fmt.Errorf("the video generation model must be a model's id such as grok/grok-imagine-video, not %q", s.VideoGen)
+	if s.VideoGen != "" && s.VideoGen != "off" && !strings.Contains(s.VideoGen, "/") {
+		return fmt.Errorf("the video generation model must be a model's id such as grok/grok-imagine-video, or off, not %q", s.VideoGen)
 	}
 	rules, err := redact.CheckRules(s.RedactRules)
 	if err != nil {
@@ -3919,6 +4421,10 @@ func saveOwn(s Settings, recording, reads bool) error {
 		s.CodexCreditsFirst[i] = strings.ToLower(u)
 	}
 	s.CodexCreditsFirst = ids(s.CodexCreditsFirst)
+	for i, u := range s.PluginSpendsWallet {
+		s.PluginSpendsWallet[i] = strings.ToLower(u)
+	}
+	s.PluginSpendsWallet = ids(s.PluginSpendsWallet)
 	s.TrayUsage = ""
 	if len(s.TrayUsages) > 0 {
 		s.TrayUsage = s.TrayUsages[0]
@@ -3964,7 +4470,7 @@ func saveOwn(s Settings, recording, reads bool) error {
 		}
 		return err
 	}
-	if err := os.MkdirAll(Dir(), 0o755); err != nil {
+	if err := os.MkdirAll(Dir(), 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(s, "", "  ")
@@ -4048,6 +4554,7 @@ func (s Settings) normal() Settings {
 			*w.at = (*w.ats)[0]
 		}
 	}
+	s.CodexWarmQuiet, s.ClaudeWarmQuiet = oneSpan(s.CodexWarmQuiet), oneSpan(s.ClaudeWarmQuiet)
 	// the check-in's time of day, as 09:00 whichever way it came
 	s.CheckinAt = strings.TrimSpace(s.CheckinAt)
 	if h, m, ok := Clock(s.CheckinAt); ok {
@@ -4078,6 +4585,7 @@ func (s Settings) normal() Settings {
 	s.PushoverToken, s.PushoverUser = strings.TrimSpace(s.PushoverToken), strings.TrimSpace(s.PushoverUser)
 	s.DingTalkWebhook, s.DingTalkSecret = strings.TrimSpace(s.DingTalkWebhook), strings.TrimSpace(s.DingTalkSecret)
 	s.ServerChanKey = strings.TrimSpace(s.ServerChanKey)
+	s.NtfyServer, s.NtfyTopic, s.NtfyToken = NormalNtfy(s.NtfyServer, s.NtfyTopic, s.NtfyToken)
 	// a reply's model name: memberModel, as a magpie before replyModel
 	// kept it, when replyModel isn't set, and kept beside it for that
 	// magpie
@@ -4191,9 +4699,12 @@ func ids(in []string) []string {
 	return out
 }
 
+// MaxCardColumns is the most CardColumns can be.
+const MaxCardColumns = 4
+
 // CardParts are what CardHide can leave off an allowance card, in the order
 // the card shows them.
-var CardParts = []string{"pace", "whole", "cost", "resets"}
+var CardParts = []string{"pace", "whole", "cost", "resets", "credits"}
 
 // cardHide is CardHide as kept: the parts it knows, once each, in the
 // card's order; nil when none, as every part is shown.

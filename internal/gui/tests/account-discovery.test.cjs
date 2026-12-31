@@ -1,5 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Settings → Privacy → Subscription accounts (#1535, MaxHaiCom): whether
+// Settings → Privacy & Security → Subscription accounts (#1535, MaxHaiCom): whether
 // magpie reads the agents' own sign-ins (Claude Code's and Codex's files,
 // the Keychain) at all. On by default; Off first asks, naming the
 // subscriptions it stops (#1761: a click that didn't mean it left a user with
@@ -93,8 +93,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
     for (const [lang, head, name, ask, take] of [
       ["en", "Agents' sign-ins", "Subscription accounts", "Turn off subscription accounts?", "Turn them off"],
-      ["zh", "智能体登录", "订阅账号", "关闭订阅账号？", "关闭"],
-      ["zh-TW", "智慧體登入", "訂閱帳號", "關閉訂閱帳號？", "關閉"],
+      ["zh", "Agent 登录", "订阅账号", "关闭订阅账号？", "关闭"],
+      ["zh-TW", "Agent 登入", "訂閱帳號", "關閉訂閱帳號？", "關閉"],
       ["ja", "エージェントのサインイン", "サブスクリプションアカウント", "サブスクリプションアカウントをオフにしますか？", "オフにする"],
       ["de", "Anmeldungen der Agenten", "Abo-Konten", "Abo-Konten ausschalten?", "Ausschalten"],
     ]) {

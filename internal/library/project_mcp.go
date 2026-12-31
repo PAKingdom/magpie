@@ -133,7 +133,10 @@ func formatOfRel(rel string) (mcpFormat, bool) {
 // a server the router serves goes to that agent through its entry, not as
 // an entry of its own, and Codex's is written in its file here (Claude
 // Code's is in its own record of the project, syncClaudeLocal).
-func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(what string, err error)) {
+//
+// unfit is told of an agent that can't take a server by what it is
+// (Problem.Unfit), fail of a write that failed.
+func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail, unfit func(what string, err error)) {
 	want := map[string][]*Server{} // the file → its servers
 	for _, name := range slices.Sorted(func(yield func(string) bool) {
 		for n := range p.Servers {
@@ -157,7 +160,7 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 				if errors.Is(err, errNoSSE) {
 					err = fmt.Errorf("%s can't reach a server over SSE", rel)
 				}
-				fail("mcp:"+name, err)
+				unfit("mcp:"+name, err)
 				continue
 			}
 			if !slices.ContainsFunc(want[rel], func(x *Server) bool { return x.Name == s.Name }) {
@@ -186,6 +189,7 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 	wrote := map[string][]string{}
 	startup := map[string]map[string]float64{}
 	calls := map[string]map[string]float64{}
+	direct := map[string]map[string][]string{}
 	for _, rel := range slices.Sorted(func(yield func(string) bool) {
 		for r := range files {
 			if !yield(r) {
@@ -200,8 +204,8 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 		abs := filepath.Join(p.Dir, filepath.FromSlash(rel))
 		f := &mcpFile{Path: abs, Format: format, NoCmdRefs: rel == projectMCPFiles["droid"].rel}
 		had := p.Wrote[rel]
-		was := func(name string) timesWrote { return wroteOf(p.Startup[rel], p.Calls[rel], name) }
-		now := map[string]timesWrote{}
+		was := func(name string) entryWrote { return wroteOf(p.Startup[rel], p.Calls[rel], p.Direct[rel], name) }
+		now := map[string]entryWrote{}
 		err := p.inside(abs)
 		var entries map[string]map[string]any
 		if err == nil {
@@ -216,6 +220,9 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 				}
 				if v := p.Calls[rel]; v != nil {
 					calls[rel] = v
+				}
+				if v := p.Direct[rel]; v != nil {
+					direct[rel] = v
 				}
 			}
 			continue
@@ -269,13 +276,15 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 			now[s.Name] = f.written(s, old)
 		}
 		sort.Strings(mine)
-		if st, c := splitWrote(now); st != nil || c != nil {
-			if st != nil {
-				startup[rel] = st
-			}
-			if c != nil {
-				calls[rel] = c
-			}
+		st, c, d := splitWrote(now)
+		if st != nil {
+			startup[rel] = st
+		}
+		if c != nil {
+			calls[rel] = c
+		}
+		if d != nil {
+			direct[rel] = d
 		}
 		if len(mine) > 0 {
 			wrote[rel] = mine
@@ -311,6 +320,10 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 		calls = nil
 	}
 	p.Calls = calls
+	if len(direct) == 0 {
+		direct = nil
+	}
+	p.Direct = direct
 	sort.Strings(p.MadeFiles)
 }
 

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -47,14 +48,44 @@ func OffersPersistent(model string) bool {
 	return catalog.IsOneLike(id, persistentFamily)
 }
 
-// takesPersistent reports whether p asks model on the Responses API, where
-// Persistent can be said: a key's provider (not an account, whose list
-// says it, nor a plugin's or another magpie's, whose lists are theirs),
-// not Bedrock or Vertex, with Responses among the APIs model is asked on
-// (APIs: the one the user set, else its list's), or among the APIs p
-// speaks where no list says.
-func (p Provider) takesPersistent(model string) bool {
-	if p.Account != nil || p.IsPlugin() || p.IsRemoteMagpie() || p.IsBedrock() || p.IsVertex() {
+// takesPersistent reports whether magpie offers Persistent at p by itself
+// on a model it knows for one that has it: where it can be said
+// (CanSayPersistent), but not on Bedrock or Vertex, as Codex.
+func (p *Provider) takesPersistent(model string) bool {
+	return !p.IsBedrock() && !p.IsVertex() && p.CanSayPersistent(model)
+}
+
+// persistentStandIn reports whether Codex is offered Persistent on model at
+// p though p's list doesn't say it: a GPT Astra that has it at OpenAI,
+// served by an account of another vendor (Copilot) or by a plugin (Devin),
+// whose backend has no word for it. Its request goes at the model's
+// strongest level, as another vendor's model's does (fitEffort), and
+// Codex does the rest of the mode itself (codexcat.persistentHere):
+// DeepSeek was offered it and Copilot's GPT-6.3 Astra wasn't
+// (yuushabu_buyinn on X). Not a model whose levels aren't known, which
+// would be sent "disabled" (the gateway's fitFor), nor a key's provider,
+// where the user unticks it, nor another magpie, whose list says.
+func persistentStandIn(p Provider, model string) bool {
+	if p.IsRemoteMagpie() || !p.IsPlugin() && (p.Account == nil || p.Account.Agent == "codex") {
+		return false
+	}
+	return OffersPersistent(p.OwnModelID(model)) && len(p.Efforts(model)) > 0
+}
+
+// SetsPersistent reports whether p is a provider whose models the user may
+// give Persistent themselves (MiPoNianYou on X: a custom provider's Astra
+// had none, and magpie lowered it to max): a key's, not an account, whose
+// list says it, nor a plugin's or another magpie's, whose lists are theirs.
+func (p *Provider) SetsPersistent() bool {
+	return p.Account == nil && !p.IsPlugin() && !p.IsRemoteMagpie()
+}
+
+// CanSayPersistent reports whether Persistent can be said of model at p: a
+// key's provider asking it on the Responses API, the one with a word for
+// it. Responses is among the APIs model is asked on (APIs: the one the
+// user set, else its list's), or among those p speaks where no list says.
+func (p *Provider) CanSayPersistent(model string) bool {
+	if !p.SetsPersistent() {
 		return false
 	}
 	speaks := p.Speaks()
@@ -69,7 +100,7 @@ func (p Provider) takesPersistent(model string) bool {
 // model that offers it and reasons, at a provider that asks it on
 // Responses (takesPersistent): what its list says, for every reader of
 // it (Known, the agents' lists, the provider editor's levels).
-func (p Provider) withPersistent(model string, efforts []string) []string {
+func (p *Provider) withPersistent(model string, efforts []string) []string {
 	if len(efforts) == 0 || slices.Contains(efforts, PersistentEffort) || !OffersPersistent(model) || !p.takesPersistent(model) {
 		return efforts
 	}
@@ -79,14 +110,49 @@ func (p Provider) withPersistent(model string, efforts []string) []string {
 // ListedEfforts are the reasoning levels m's list gives it at p
 // (EffortsOf), with Persistent where p can send it (withPersistent): the
 // levels the provider editor offers to keep.
-func (p Provider) ListedEfforts(m catalog.Model) []string {
+func (p *Provider) ListedEfforts(m catalog.Model) []string {
 	return p.withPersistent(m.ID, effortsOf(m))
 }
 
 // HasPersistent reports whether a request for persistent goes to model at
 // p as persistent: the model's levels list it, as a ChatGPT account's
 // list does and magpie's does where p asks it on Responses
-// (withPersistent), unless the user set its levels themselves.
-func (p Provider) HasPersistent(model string) bool {
+// (withPersistent), or the user's own do, given by hand (HandLevels).
+func (p *Provider) HasPersistent(model string) bool {
 	return slices.Contains(p.Efforts(model), PersistentEffort)
+}
+
+// HandLevels are the levels the user may give p's model by hand: Levels,
+// and Persistent last where it can be said (CanSayPersistent), whatever
+// the model is called: a relay names its Astra as it likes. Shared: not
+// to be changed.
+func (p *Provider) HandLevels(model string) []string {
+	if p.CanSayPersistent(model) {
+		return anyLevels
+	}
+	return Levels
+}
+
+// anyLevels are the levels settings may hold of a model by the user's word.
+var anyLevels = append(slices.Clone(Levels), PersistentEffort)
+
+// Sayable is levels, set by hand, without Persistent where p is a key's
+// provider that doesn't ask model on Responses (any more): its API was
+// changed after. An account's are as its list says.
+func (p *Provider) Sayable(model string, levels []string) []string {
+	if !slices.Contains(levels, PersistentEffort) || !p.SetsPersistent() || p.CanSayPersistent(model) {
+		return levels
+	}
+	return slices.DeleteFunc(slices.Clone(levels), func(l string) bool { return l == PersistentEffort })
+}
+
+// notHandLevel says why l can't be given to p's model by hand.
+func (p *Provider) notHandLevel(model, l string) error {
+	if strings.EqualFold(strings.TrimSpace(l), PersistentEffort) {
+		if !p.SetsPersistent() {
+			return fmt.Errorf("persistent is set on a provider you added by its key; %s's list says which of its models have it", p.ID)
+		}
+		return fmt.Errorf("persistent can be said on the Responses API only, and %s/%s isn't asked on it", p.ID, model)
+	}
+	return fmt.Errorf("%q is not a reasoning level (they are %s)", l, strings.Join(p.HandLevels(model), ", "))
 }

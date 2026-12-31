@@ -69,6 +69,11 @@ func TestPluginUsage(t *testing.T) {
 		if week.ResetsAt == nil || time.Until(*week.ResetsAt) < 23*time.Hour || time.Until(*week.ResetsAt) > 25*time.Hour {
 			t.Fatalf("%s: week = %+v", agent, week)
 		}
+		// when it began, through the host (plugins#2849); one it can't read,
+		// or none told, is not known here
+		if week.StartsAt == nil || time.Since(*week.StartsAt) < 71*time.Hour || time.Since(*week.StartsAt) > 73*time.Hour || w.StartsAt != nil || extra.StartsAt != nil {
+			t.Fatalf("%s: starts: week %v, five hours %v, extra %v", agent, week.StartsAt, w.StartsAt, extra.StartsAt)
+		}
 		// its count, through the host (#659)
 		if week.Amount != 120 || week.Limit != 1200 || week.Unit != "credits" || w.Limit != 0 {
 			t.Fatalf("%s: week = %+v", agent, week)
@@ -252,6 +257,49 @@ func TestPluginUsageLapse(t *testing.T) {
 	}
 }
 
+// An account marked as needing a sign-in is still asked for its usage, so
+// one whose sign-in works, or is renewed in the read, comes back without
+// the user doing anything, a mark an older magpie or plugin saved included
+// (plugins#2156). One the plugin says is over keeps its mark.
+func TestPluginUsageAsksAMarkedAccount(t *testing.T) {
+	bun := testenv.Bun(t)
+	claudeHome(t)
+	t.Setenv("MAGPIE_BUN", bun)
+	t.Cleanup(plugin.Settle)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	abs, _ := filepath.Abs("../plugin/testdata/fake/index.js")
+	if _, err := plugin.Add(ctx, abs); err != nil {
+		t.Fatal(err)
+	}
+	var rows []savedLogin
+	for user, refresh := range map[string]string{"gone@fake": "r-gone", "ok@fake": "r-ok", "renewed@fake": "r-renewed"} {
+		k, err := plugin.Import(ctx, "fakeco", map[string]any{"type": "oauth", "refresh": refresh, "access": "a", "expires": 9e15, "accountId": user})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, savedLogin{Agent: "plugin:fakeco", User: user, Home: k, On: true, Lapsed: "sign in again"})
+	}
+	saveLogins(t, rows...)
+	if _, err := plugin.Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lapsed := func() map[string]bool {
+		out := map[string]bool{}
+		for _, l := range pluginLogins(mustPlugin(t)) {
+			out[l.User] = l.Lapsed != ""
+		}
+		return out
+	}
+	if l := lapsed(); !l["gone@fake"] || !l["ok@fake"] || !l["renewed@fake"] {
+		t.Fatalf("before: %v", l)
+	}
+	LoginUsage(ctx, "plugin:fakeco")
+	if l := lapsed(); !l["gone@fake"] || l["ok@fake"] || l["renewed@fake"] {
+		t.Fatalf("after the usage read: %v", l)
+	}
+}
+
 // A usage read begun before a request was answered doesn't overrule what
 // the answer told of the sign-in: one that ends clean leaves the mark of a
 // 401 that came meanwhile, and one that ends refused doesn't mark an
@@ -376,7 +424,7 @@ func TestPluginAccountModels(t *testing.T) {
 	got := map[string][]string{}
 	pp := mustPlugin(t)
 	for _, l := range pluginLogins(pp) {
-		for _, m := range pluginProvider(pp, l).Available() {
+		for _, m := range ptrTo(pluginProvider(pp, l)).Available() {
 			got[l.User] = append(got[l.User], m.ID)
 		}
 	}

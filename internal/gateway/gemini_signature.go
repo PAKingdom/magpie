@@ -78,7 +78,10 @@ func signedID(id, sig string) string {
 // unsignedID splits an id signedID made into the call's own id and its
 // signature; any other id, or one whose signature was cut short, comes
 // back as it is, with no signature.
-func unsignedID(id string) (string, string) {
+func unsignedID(id string) (string, string) { return unsignedBy(id, nil) }
+
+// unsignedBy is unsignedID with a kept signature read through k.
+func unsignedBy(id string, k *keptReads) (string, string) {
 	for at := 1; at < len(id); {
 		i := strings.Index(id[at:], sigMark)
 		if i < 0 {
@@ -111,7 +114,7 @@ func unsignedID(id string) (string, string) {
 			return id, ""
 		}
 		if kept {
-			if sig := keptSignature(enc); sig != "" {
+			if sig := k.signature(enc); sig != "" {
 				return id[:i], sig
 			}
 			return id, ""
@@ -132,13 +135,14 @@ func unsignedID(id string) (string, string) {
 // call keeps its own id and has the signature as its Signature, a result
 // answers that id. Messages are copied before they change.
 func unsignCalls(r *Request) {
+	var kept keptReads
 	for i, m := range r.Messages {
 		var parts []Part
 		for j, p := range m.Parts {
 			switch p.Kind {
 			case ToolCall:
-				id, sig := unsignedID(p.ID)
-				if sig == "" {
+				id, sig, signed := kept.call(p.ID)
+				if !signed {
 					continue
 				}
 				p.ID = id
@@ -146,7 +150,7 @@ func unsignCalls(r *Request) {
 					p.Signature = sig
 				}
 			case ToolResult:
-				id, sig := unsignedID(p.CallID)
+				id, sig := unsignedBy(p.CallID, &kept)
 				if sig == "" {
 					continue
 				}
@@ -217,12 +221,12 @@ func sigCarrier(data string) bool {
 
 // carriedSignature is the signature a reasoning_details entry's data
 // refers to (textSigDetail): "" for data magpie didn't write, or a
-// signature it no longer has.
-func carriedSignature(data string) string {
+// signature it no longer has or has written enough of (keptReads.call).
+func carriedSignature(data string, kept *keptReads) string {
 	if !sigCarrier(data) {
 		return ""
 	}
-	if own, sig := unsignedID("x" + data); own == "x" {
+	if own, sig, _ := kept.call("x" + data); own == "x" {
 		return sig
 	}
 	return ""
@@ -230,7 +234,7 @@ func carriedSignature(data string) string {
 
 // textSignature is the text signature a message's reasoning_details
 // carries (textSigDetail), the last if more than one.
-func textSignature(details json.RawMessage) string {
+func textSignature(details json.RawMessage, kept *keptReads) string {
 	if len(details) == 0 || !bytes.Contains(details, []byte(sigMark)) {
 		return ""
 	}
@@ -246,7 +250,7 @@ func textSignature(details json.RawMessage) string {
 		if d.Type != "reasoning.encrypted" {
 			continue
 		}
-		if s := carriedSignature(d.Data); s != "" {
+		if s := carriedSignature(d.Data, kept); s != "" {
 			sig = s
 		}
 	}
@@ -303,6 +307,7 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 	if !signed && !(gemini && bodyHas(body, `"tool_calls"`)) {
 		return body
 	}
+	var kept keptReads
 	return editMessages(body, []string{"tool_calls", "tool_call_id", "reasoning_details"}, func(m map[string]json.RawMessage) bool {
 		changed := false
 		if raw, ok := m["reasoning_details"]; ok {
@@ -318,7 +323,7 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 		if raw, ok := m["tool_call_id"]; ok {
 			var id string
 			if json.Unmarshal(raw, &id) == nil {
-				if own, sig := unsignedID(id); sig != "" {
+				if own, sig := unsignedBy(id, &kept); sig != "" {
 					m["tool_call_id"], _ = marshalPlain(own)
 					changed = true
 				}
@@ -333,8 +338,8 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 		for i, c := range calls {
 			var id string
 			json.Unmarshal(c["id"], &id)
-			own, sig := unsignedID(id)
-			if sig != "" {
+			own, sig, signed := kept.call(id)
+			if signed {
 				c["id"], _ = marshalPlain(own)
 				changed = true
 			}
@@ -444,7 +449,7 @@ func (t *sigTidy) write(b []byte) []byte {
 			t.buf = append(t.buf, b...)
 		}
 		if t.sse {
-			if i := bytes.LastIndexByte(t.buf, '\n'); i >= 0 {
+			if i := lineEnded(t.buf, len(b)); i >= 0 {
 				noteGeminiSigners(t.buf[:i+1], t.by)
 				t.buf = append(t.buf[:0], t.buf[i+1:]...)
 			}
@@ -455,7 +460,7 @@ func (t *sigTidy) write(b []byte) []byte {
 	if !t.sse {
 		return nil
 	}
-	i := bytes.LastIndexByte(t.buf, '\n')
+	i := lineEnded(t.buf, len(b))
 	if i < 0 {
 		return nil
 	}
@@ -658,6 +663,23 @@ func dropSignatures(req *Request, drop func(sig string) bool) *Request {
 // account rests for it.
 var signatureRefused = lazyre.New(`(?i)\b(invalid|corrupted) thought signature`)
 
+// historyRefusedWords is a relay serving Gemini through Anthropic's API
+// (anthropic-genai-bridge) turning a model turn away as not the one it
+// signed: 500 "Error handling request Signed GenAI history no longer
+// matches its text Part boundaries", or "… contains content outside its
+// Part layout" (#9566, xiaoqun666; _iryssss on X, whose 36 failures came
+// with redaction on).
+var historyRefusedWords = lazyre.New(`(?i)\bsigned genai history\b`)
+
+// historyRefused says a vendor turned the request's history away as not
+// the one it signed, at whatever error status it gave. It is the
+// history's doing, not the account's or a moment's: the same turn is
+// refused on every ask and every account, so it is never asked again in
+// place (busy, passing) and no account rests for it (restAfterMarked).
+func historyRefused(status int, body []byte) bool {
+	return status >= 400 && historyRefusedWords.Match(wordsOf(body))
+}
+
 // signaturesReach says a request built for provider p on API to carries
 // Gemini's signatures there: Gemini's own API (Vertex AI, AI Studio, Code
 // Assist) or its OpenAI-compatible one.
@@ -741,19 +763,19 @@ func geminiBodySignatures(body []byte, by string, keep bool) []byte {
 	}
 	var q map[string]json.RawMessage
 	var contents []map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil || json.Unmarshal(q["contents"], &contents) != nil {
+	if decodeJSONView(body, &q) != nil || decodePart(q["contents"], &contents, shareRaw) != nil {
 		return body
 	}
 	changed := false
 	for _, c := range contents {
 		var parts []map[string]json.RawMessage
-		if json.Unmarshal(c["parts"], &parts) != nil {
+		if decodePart(c["parts"], &parts, shareRaw) != nil {
 			continue
 		}
 		edited := false
 		for _, p := range parts {
 			var sig string
-			if json.Unmarshal(p["thoughtSignature"], &sig) != nil || sig == "" || sig == skipSignature {
+			if decodePart(p["thoughtSignature"], &sig, shareRaw) != nil || sig == "" || sig == skipSignature {
 				continue
 			}
 			if keep && !foreignSignature(sig, by) {

@@ -230,7 +230,23 @@ func (l *Library) carryApplied(from, to *Target) {
 				b.Calls[k] = v
 			}
 		}
-		a.ToolsOff, a.Startup, a.Calls = nil, nil, nil
+		for k, v := range a.Direct {
+			if _, ok := b.Direct[k]; !ok {
+				if b.Direct == nil {
+					b.Direct = map[string][]string{}
+				}
+				b.Direct[k] = v
+			}
+		}
+		for k, v := range a.Own {
+			if _, ok := b.Own[k]; !ok {
+				if b.Own == nil {
+					b.Own = map[string]map[string]any{}
+				}
+				b.Own[k] = v
+			}
+		}
+		a.ToolsOff, a.Startup, a.Calls, a.Direct, a.Own = nil, nil, nil, nil, nil
 	}
 	if (a.Instructions || a.InstrHash != "") && onePlace(from.Instructions, to.Instructions) && !b.Instructions && b.InstrHash == "" {
 		b.Instructions, b.InstrHash = a.Instructions, a.InstrHash

@@ -61,6 +61,17 @@ window.agentAboutRows = function (a, kv, line) {
   if (url) kv(t("Website"), line(siteLink(a, url)));
 };
 
+// agentMenuRows: where the models picked here show in the agent, and that a
+// change waits for its next start, unless it reads the list as it runs
+// (agent.MenuLive, Pi Roam)
+window.agentMenuRows = function (a, kv, line) {
+  const p = [line(t(a.menuLive ? "The models picked here show in {agent}'s model menu; switch among them there."
+    : "{agent}'s model menu lists the models picked here; switch among them there. It reads the list as it starts: quit and reopen it after a change.", { agent: a.name }))];
+  // its 3p window has no Chinese (GZXYMH on X)
+  if (a.id === "claude-desktop" && /^zh/.test(locale)) p.push(el("div", "ag-vl ag-warn ag-desktop-lang")), p[1].append(el("span", "ag-dot"), el("span", "", t("On magpie, Desktop shows Anthropic's gateway window, which has no Chinese; disconnect it for Chinese.")));
+  kv(t("In {agent}", { agent: a.name }), ...p);
+};
+
 window.agentAboutPanel = function (a) {
   const box = el("div", "ag-exp ag-exp-about");
   const settings = el("div", "ag-settings");
@@ -79,6 +90,34 @@ window.agentAboutPanel = function (a) {
     l.append(...parts);
     return l;
   };
+  // Link-imported agent with a gateway-backed model list (Cindy, #10918):
+  // show the same Model list chips + Pick button as OpenBot / Codex once added,
+  // plus the re-import link so the user can re-send the updated endpoint anytime.
+  if (a.import && a.added && listsMenu(a) && a.models) {
+    const chips = line();
+    chips.classList.add("ag-chips");
+    for (const g of a.models.by || []) {
+      const c = el("span", "ag-chip");
+      if (g.icons?.length) c.append(optionIcon({ icons: g.icons }));
+      else if (g.icon) c.append(icon(g.icon));
+      c.append(el("span", "", g.name === ROUTING_GROUPS ? t(g.name) : g.name), el("span", "n", String(g.n)));
+      chips.append(c);
+    }
+    const hidden = a.models.listed - a.models.shown;
+    if (hidden > 0) chips.append(el("span", "ag-hint", t("{n} hidden", { n: hidden })));
+    const pick = el("button", "ag-quiet");
+    pick.type = "button";
+    pick.append(el("span", "", t("Pick")), el("span", "chev", svg(CHEV_R, 10, 1.6)));
+    pick.onclick = (ev) => openAgentModels(a, pick, ev);
+    holdAgentModels(a, pick);
+    chips.append(pick);
+    kv(t("Model list"), chips);
+    if (!a.noNames) {
+      const v = kv(t("Provider in model names")), put = () => v.append(line(agentSuffixPick(a)));
+      window.agentSuffixPick ? put() : import("./agentsuffix.js").then(put, () => {});
+    }
+    kv(t("Import link"), line(importButton(a)));
+  }
   window.agentAboutRows(a, kv, line);
   return box;
 };

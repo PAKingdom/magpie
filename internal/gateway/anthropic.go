@@ -21,17 +21,20 @@ import (
 
 // ---- Anthropic Messages -----------------------------------------------------
 
+// blockSource is where a picture, a video or a document of a block is.
+type blockSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
+}
+
 type aBlock struct {
 	Type string `json:"type"`
 	// text
 	Text string `json:"text,omitempty"`
 	// image
-	Source *struct {
-		Type      string `json:"type"`
-		MediaType string `json:"media_type,omitempty"`
-		Data      string `json:"data,omitempty"`
-		URL       string `json:"url,omitempty"`
-	} `json:"source,omitempty"`
+	Source *blockSource `json:"source,omitempty"`
 	// tool_use
 	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name,omitempty"`
@@ -48,30 +51,9 @@ type aBlock struct {
 	// sealed: a redacted_thinking or ServerBlock as the upstream wrote it,
 	// which goes back as it came (Part.Sealed, #1445, #9689)
 	sealed json.RawMessage
-}
-
-// MarshalJSON writes a thinking block's text even when it is empty.
-// Messages requires the field: a signed block with no text (Claude Code's
-// thinking when its display is omitted) sent without it is refused,
-// "messages.N.content.0.thinking.thinking: Field required" (#1447). Every
-// other block keeps its omitempty fields.
-func (b aBlock) MarshalJSON() ([]byte, error) {
-	type plain aBlock
-	if len(b.sealed) > 0 {
-		return b.sealed, nil
-	}
-	if b.Type != "thinking" {
-		return json.Marshal(plain(b))
-	}
-	// a thinking block always says its signature, empty for one magpie
-	// sends unsigned (noReasoning, or a turn's thinking replayed): the
-	// Messages API schema has it as a string, and OpenRouter's endpoint
-	// turns a block without one away (#2883)
-	return json.Marshal(struct {
-		plain
-		Thinking  string `json:"thinking"`
-		Signature string `json:"signature"`
-	}{plain(b), b.Thinking, b.Signature})
+	// holds: the blocks of a tool_result built here with images in it. One
+	// with neither these nor Content answers with its Text.
+	holds []aBlock
 }
 
 // ephemeral marks a prompt-cache breakpoint.
@@ -97,8 +79,11 @@ type aRequest struct {
 	System       json.RawMessage `json:"system,omitempty"`
 	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 	Messages     []struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role string `json:"role"`
+		// read through and dropped within readAnthropicOpts, by readers
+		// that copy what they keep: shared with the body (viewRaw), as a
+		// copy of every message was more than the body itself again
+		Content viewRaw `json:"content"`
 	} `json:"messages"`
 	Tools []struct {
 		Type         string          `json:"type,omitempty"`
@@ -804,7 +789,8 @@ func thinkingOffWithLong(body []byte, keepLong bool) ([]byte, *heldLong) {
 		members := make([]memberSpan, len(oldMembers)+1)
 		copy(members, oldMembers)
 		members[len(oldMembers)] = memberSpan{k0: ks, k1: ke, v0: vs, v1: ve}
-		return out, &heldLong{n: len(out), valid: true, members: members}
+		end := len(b) - 1
+		return out, longAfter(body, out, members, bodyEdit{at: end, old: len(body) - end, now: len(out) - end})
 	}
 	return out, nil
 }
@@ -833,7 +819,29 @@ func anthropicReplaysThinking(host, model string) bool {
 // group that falls from Claude to DeepSeek sends both (#1611). Every other
 // message, and a body with nothing to change, goes byte for byte.
 func withThinkingOnToolTurns(body []byte) []byte {
-	if !bodyHas(body, `"tool_use"`) && !bodyHas(body, `"redacted_thinking"`) {
+	return thinkingAsRead(body, true, false)
+}
+
+// signedThinkingWanted is whether p's Messages API turns a request away
+// for a thinking block that doesn't say its signature: OpenRouter's, whose
+// request schema has it as a string for every model ("Invalid Anthropic
+// Messages API request"), empty being one. dsh keeps the thinking of a
+// model that signs none without the field (cxzlw on Discord: 209 of the
+// 223 blocks of one request). A Claude model checks what the signature
+// says, and is sent no unsigned thinking (withoutForeignThinking).
+func signedThinkingWanted(p provider.Provider, model string) bool {
+	return !anthropicModel.MatchString(model) &&
+		(p.VendorHost() == "openrouter.ai" || provider.HostOf(p.Base(provider.Anthropic)) == "openrouter.ai")
+}
+
+// thinkingAsRead is withThinkingOnToolTurns where the upstream replays a
+// turn's thinking, and, where it wants it signed (signedThinkingWanted),
+// gives each of the client's thinking blocks with no signature, or a null
+// one, an empty one. The rest goes byte for byte.
+func thinkingAsRead(body []byte, replays, signs bool) []byte {
+	replays = replays && (bodyHas(body, `"tool_use"`) || bodyHas(body, `"redacted_thinking"`))
+	signs = signs && thinkingTyped(body)
+	if !replays && !signs {
 		return body
 	}
 	// every decode shares body's bytes, and every write is marshalRaw's,
@@ -882,9 +890,17 @@ func withThinkingOnToolTurns(body []byte) []byte {
 			switch t.Type {
 			case "thinking":
 				thought = true
+				if signs {
+					if nb, ok := unsignedThinking(b); ok {
+						b, edited = nb, true
+					}
+				}
 			case "tool_use":
 				called = true
 			case "redacted_thinking":
+				if !replays {
+					break
+				}
 				edited = true
 				if thought {
 					continue
@@ -893,7 +909,7 @@ func withThinkingOnToolTurns(body []byte) []byte {
 			}
 			out = append(out, b)
 		}
-		if (called || after) && !thought {
+		if replays && (called || after) && !thought {
 			out = append([]json.RawMessage{space}, out...)
 			edited = true
 		}
@@ -1006,8 +1022,13 @@ var anthropicModel = lazyre.New(`(?i)(?:^|[/.:-])claude-`)
 // reasoning.effort=none) is not allowed (2013)", and Volcengine Ark's
 // glm-5.3 "thinking.type `disabled` is not supported by this model"
 // (#1141). Kimi Code (China)'s K3.1 answers "…does not support disabled
-// thinking mode" (#3739).
-var alwaysThinks = lazyre.New(`(?i)always engages in thinking|thinking (?:can ?not|can't) be (?:disabled|turned off)|enable_thinking[^"]{0,60}restricted to true|始终(?:支持|开启|启用)?思考|思考[^"]{0,20}(?:不可|无法|不能)关闭|requires adaptive thinking\W+thinking\.type\W+disabled\W+\(including reasoning\.effort=none\) is not allowed|thinking\.type \x60disabled\x60 is not supported by this model|does not support disabled thinking mode`)
+// thinking mode" (#3739). MiniMax-M4 answers its own name and "requires
+// adaptive thinking" alone, on every API, for thinking disabled or effort
+// none (platform.minimax.io/docs/guides/text-generation, Limitations:
+// `model "MiniMax-M4" requires adaptive thinking`; xMopf7RF on X): read
+// only where thinking was asked off, where it can't mean the budget
+// adaptiveNeededRefusal is about.
+var alwaysThinks = lazyre.New(`(?i)always engages in thinking|thinking (?:can ?not|can't) be (?:disabled|turned off)|enable_thinking[^"]{0,60}restricted to true|始终(?:支持|开启|启用)?思考|思考[^"]{0,20}(?:不可|无法|不能)关闭|requires adaptive thinking|thinking\.type \x60disabled\x60 is not supported by this model|does not support disabled thinking mode`)
 
 // refusesThinkingOff is an Anthropic endpoint turning away a request
 // with thinking turned off (thinking.type disabled): a model that always
@@ -1044,6 +1065,35 @@ func withoutThinkingOff(body []byte) ([]byte, bool) {
 	delete(q, "thinking")
 	out, err := marshalJSON(q)
 	return out, err == nil
+}
+
+// withLeastEffort is body, its thinking off taken away for a model that
+// can't stop thinking (withoutThinkingOff) or turned on at the least
+// budget for one that must think (withThinkingEnabled), asking in
+// output_config.effort for the lowest level the model thinks at
+// (onEffort): the nearest it comes to the thinking off the request asked
+// for. Left to itself, such a model thinks at its own default, the
+// highest on GLM-5.4 and MiniMax-M4, for a title or an auto mode check
+// (xMopf7RF on X). Only where the effort is read there: a model that
+// takes it so (outputEffortAt), or a request that carries one already, as
+// Claude Code's titles and auto mode checks do, whose level beside
+// thinking off asked nothing of the thinking.
+func withLeastEffort(p provider.Provider, model string, body []byte) []byte {
+	if !outputEffortAt(p.VendorHost(), model) && !topGet(body, "output_config").Get("effort").Exists() {
+		return body
+	}
+	var v struct {
+		OutputConfig map[string]any `json:"output_config"`
+	}
+	if decodeJSON(body, &v) != nil {
+		return body
+	}
+	oc := v.OutputConfig
+	if oc == nil {
+		oc = map[string]any{}
+	}
+	oc["effort"] = onEffort(p, model)
+	return withFields(body, map[string]any{"output_config": oc})
 }
 
 // claudeVersion finds the family's version in a Claude model id however a
@@ -1144,6 +1194,39 @@ func asAdaptive(body []byte) []byte {
 		}
 	}
 	return withFields(body, fields)
+}
+
+// withThinkingBudget fills in thinking.budget_tokens on an Anthropic Messages
+// body whose thinking.type is "enabled" without a positive budget_tokens (e.g.
+// ZCode 4.2's bundled deepseek-flash rule emits {"thinking":{"type":"enabled"},
+// "output_config":{"effort":"low"}} and strict Messages upstreams like
+// PackyCode reject it with 400 "enabled.budget_tokens: Field required",
+// #10995). Runs after thinkingAsTaken so adaptive-only Claudes become adaptive
+// without a budget, and clamps the budget below max_tokens when set.
+func withThinkingBudget(body []byte) []byte {
+	th := topGet(body, "thinking")
+	if th.Get("type").String() != "enabled" {
+		return body
+	}
+	if bt := th.Get("budget_tokens"); bt.Exists() && bt.Int() > 0 {
+		return body
+	}
+	budget := budgetOf(effortOf(outputConfigEffort(body)))
+	if maxTokens := int(topGet(body, "max_tokens").Int()); maxTokens > 0 && budget >= maxTokens {
+		if maxTokens > 2048 {
+			budget = maxTokens - 1024
+		} else if maxTokens > 1024 {
+			budget = maxTokens - 1
+		} else {
+			return body
+		}
+	}
+	thinking, _ := th.Value().(map[string]any)
+	if thinking == nil {
+		thinking = map[string]any{"type": "enabled"}
+	}
+	thinking["budget_tokens"] = budget
+	return withFields(body, map[string]any{"thinking": thinking})
 }
 
 // claudeLine finds a Claude model's family and version however a relay
@@ -1304,8 +1387,11 @@ var asksBetweenTools = lazyre.New(`(?i)between_tools\W+instead of|use\W+thinking
 
 // thinkingOffRefused is a Claude refusing thinking turned off at any
 // effort, as Opus 5.5 does: ""thinking.type.disabled" is not supported for
-// this model. Use "thinking.type.adaptive"…".
-var thinkingOffRefused = lazyre.New(`(?i)thinking\.type\.disabled\W+is not supported`)
+// this model. Use "thinking.type.adaptive"…", or a relay saying no more
+// than "unsupported thinking.type" to it (#9833). refusesThinkingOff
+// reads it only for a request that turned thinking off, so the type it
+// names is disabled.
+var thinkingOffRefused = lazyre.New(`(?i)thinking\.type\.disabled\W+is not supported|\bunsupported thinking[._ ]type\b`)
 
 // withBetweenTools is body with its thinking turned off as Sonnet 5.5
 // asks it, at effort high at most; false when body doesn't turn it off.
@@ -1381,17 +1467,9 @@ func hasSampling(body []byte) bool {
 // 5.5 does: "`temperature` is deprecated for this model." (and `top_p`,
 // `top_k`), or an upstream in OpenAI's words, as Copilot answers its Auto
 // pick: "Unsupported parameter: 'temperature' is not supported with this
-// model." (plugins#2053).
-var samplingDeprecated = lazyre.New("(?i)\\b(?:temperature|top_p|top_k)`?\\W+is (?:deprecated|not supported) (?:for|with) this model")
-
-// withoutSampling is body without temperature, top_p and top_k; false
-// when it has none of them.
-func withoutSampling(body []byte) ([]byte, bool) {
-	if !hasSampling(body) {
-		return nil, false
-	}
-	return withoutFields(body, "temperature", "top_p", "top_k"), true
-}
+// model." (plugins#2053). It captures the field and which of the two it
+// says (fixedRefused).
+var samplingDeprecated = lazyre.New("(?i)\\b(temperature|top_p|top_k)`?\\W+is (deprecated|not supported) (?:for|with) this model")
 
 // AdaptiveThinking is adaptiveOnly for agents told how to ask a model: a
 // Claude that takes thinking.type=adaptive and an effort, never a budget.
@@ -1404,13 +1482,18 @@ func AdaptiveThinking(model string) bool { return adaptiveOnly(model) }
 // -Preview, which think at low…max (MiniMax Code's catalog: forced_on),
 // are asked the same way as MiniMax Code asks them: a budget alone gave
 // medium to max one budget under an 8192 cap, so the level was lost
-// (shin4 on plugins#316).
+// (shin4 on plugins#316). MiniMax-M4 takes it there too, at low…max, max
+// its default (platform.minimax.io/docs/guides/text-generation: the
+// Anthropic API's effort is output_config.effort), and GLM-5.4 is GLM-5.3's
+// successor on the same reasoning levels (max, high, low), so a title or
+// an auto mode check asked at the least reaches them at it, not at their
+// default max (xMopf7RF on X).
 //
 // GPT models are asked so too, on whatever Messages endpoint serves them (a
 // relay the user set up): a relay that maps Messages onto OpenAI reads the
 // level from output_config.effort, and a budget alone left every request at
 // its default, medium (zxz8009195489 on Discord, 2026-11-04).
-var effortInOutputConfig = lazyre.New(`(?i)glm-5\.[23](?:$|[-.:/\[])|minimax-m3\.1-flash(?:$|[-.:/\[])|(?:^|[^a-z0-9])gpt-\d`)
+var effortInOutputConfig = lazyre.New(`(?i)glm-5\.[2-4](?:$|[-.:/\[])|minimax-m(?:3\.1-flash|4)(?:$|[-.:/\[])|(?:^|[^a-z0-9])gpt-\d`)
 
 // deepseekHost is DeepSeek's own API, whose Anthropic endpoint
 // (api.deepseek.com/anthropic) takes the effort in output_config.
@@ -1472,7 +1555,8 @@ func AsksAdaptively(model string) bool {
 	return adaptiveOnly(model) || AdaptiveWithEffort(model) || geminiGeneration(strings.ToLower(model)) >= 3
 }
 
-// glmOutputEffort is effortInOutputConfig's Z.ai half.
+// glmOutputEffort is effortInOutputConfig's Z.ai half that takes
+// thinking adaptive: GLM-5.4 isn't, until it is tried.
 var glmOutputEffort = lazyre.New(`(?i)glm-5\.[23](?:$|[-.:/\[])`)
 
 // withOutputEffort is body asking, in output_config.effort, for the level
@@ -1498,24 +1582,13 @@ func withOutputEffort(body []byte, levels []string) []byte {
 // imageBlock is an image as an Anthropic block: inline, or by its URL.
 func imageBlock(p Part) aBlock {
 	b := aBlock{Type: "image"}
-	b.Source = &struct {
-		Type      string `json:"type"`
-		MediaType string `json:"media_type,omitempty"`
-		Data      string `json:"data,omitempty"`
-		URL       string `json:"url,omitempty"`
-	}{}
+	b.Source = &blockSource{}
 	if p.URL != "" && p.Data == "" {
 		b.Source.Type, b.Source.URL = "url", p.URL
 	} else {
 		b.Source.Type, b.Source.MediaType, b.Source.Data = "base64", p.MediaType, p.Data
 	}
 	return b
-}
-
-// aMessage is one message of a request built for a Messages upstream.
-type aMessage struct {
-	Role    string   `json:"role"`
-	Content []aBlock `json:"content"`
 }
 
 // interruptedTool is what an unanswered call gets, as pairToolMessages and
@@ -1552,37 +1625,29 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 		// asked for in words
 		r = r.inSystem()
 	}
-	var msgs []aMessage
-	push := func(role string, blocks []aBlock) {
-		if len(blocks) == 0 {
-			return
-		}
-		if n := len(msgs); n > 0 && msgs[n-1].Role == role && role != "system" {
-			msgs[n-1].Content = append(msgs[n-1].Content, blocks...)
-			return
-		}
-		msgs = append(msgs, aMessage{Role: role, Content: blocks})
-	}
+	turns := newTurnBlocks(r.Messages)
+	var results, rest []aBlock // the message's in hand
 	for _, m := range r.Messages {
-		var results, rest []aBlock
-		for _, p := range m.Parts {
+		results, rest = results[:0], rest[:0]
+		for i := range m.Parts {
+			p := &m.Parts[i]
 			switch p.Kind {
 			case Text:
 				if strings.TrimSpace(p.Text) != "" {
 					rest = append(rest, aBlock{Type: "text", Text: p.Text, CacheControl: partMark(p.cache)})
 				}
 			case File:
-				if isVideo(p) && !r.videoOff {
-					b := videoBlock(p)
+				if isVideo(*p) && !r.videoOff {
+					b := videoBlock(*p)
 					b.CacheControl = partMark(p.cache)
 					rest = append(rest, b)
 					break
 				}
-				if isAudio(p) && p.Data != "" && r.audioOn && m.Role == "user" {
+				if isAudio(*p) && p.Data != "" && r.audioOn && m.Role == "user" {
 					// the video block's shape under its own type, the
 					// user's and inline: agy-cli's plugin takes no sound
 					// by its address, nor one in the model's turn
-					b := imageBlock(p)
+					b := imageBlock(*p)
 					b.Type, b.CacheControl = "audio", partMark(p.cache)
 					rest = append(rest, b)
 					break
@@ -1591,41 +1656,36 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 					// the file itself, in Messages' own tongue (#5452): a
 					// base64 document takes a PDF only, so any other file
 					// is still told of rather than turned away with a 400
-					rest = append(rest, aBlock{Type: "document", Source: &struct {
-						Type      string `json:"type"`
-						MediaType string `json:"media_type,omitempty"`
-						Data      string `json:"data,omitempty"`
-						URL       string `json:"url,omitempty"`
-					}{Type: "base64", MediaType: p.MediaType, Data: p.Data}})
+					rest = append(rest, aBlock{Type: "document", Source: &blockSource{Type: "base64", MediaType: p.MediaType, Data: p.Data}})
 				} else {
-					rest = append(rest, aBlock{Type: "text", Text: attachmentText(p)})
+					rest = append(rest, aBlock{Type: "text", Text: attachmentText(*p)})
 				}
 			case Image:
-				b := imageBlock(p)
+				b := imageBlock(*p)
 				b.CacheControl = partMark(p.cache)
 				rest = append(rest, b)
 			case ToolCall:
 				// Anthropic takes a tool_use id only of [A-Za-z0-9_-]:
 				// another vendor's call (Devin's "Bash:0#…") goes as
 				// anthropicOutID makes it, its result named the same
-				rest = append(rest, aBlock{Type: "tool_use", ID: anthropicOutID(p.ID), Name: p.Name, Input: argsOf(p), CacheControl: partMark(p.cache)})
+				rest = append(rest, aBlock{Type: "tool_use", ID: anthropicOutID(p.ID), Name: p.Name, Input: argsOf(*p), CacheControl: partMark(p.cache)})
 			case ToolResult:
-				c, _ := json.Marshal(p.Text)
-				if raw := resultAsSent(r, p); raw != nil {
+				b := aBlock{Type: "tool_result", ToolUseID: anthropicOutID(p.CallID), IsError: p.IsError, CacheControl: partMark(p.cache)}
+				if raw := resultAsSent(r, *p); raw != nil {
 					// ToolSearch's answer, as Claude Code sent it
-					c = raw
+					b.Content = raw
 				} else if len(p.Images) > 0 {
 					// a tool_result holds images beside its text
-					var blocks []aBlock
 					if strings.TrimSpace(p.Text) != "" {
-						blocks = append(blocks, aBlock{Type: "text", Text: p.Text})
+						b.holds = append(b.holds, aBlock{Type: "text", Text: p.Text})
 					}
 					for _, im := range p.Images {
-						blocks = append(blocks, imageBlock(im))
+						b.holds = append(b.holds, imageBlock(im))
 					}
-					c, _ = json.Marshal(blocks)
+				} else {
+					b.Text = p.Text
 				}
-				results = append(results, aBlock{Type: "tool_result", ToolUseID: anthropicOutID(p.CallID), Content: c, IsError: p.IsError, CacheControl: partMark(p.cache)})
+				results = append(results, b)
 			case Thinking:
 				if p.sealedBy(sealAnthropic) {
 					rest = append(rest, aBlock{Type: "redacted_thinking", sealed: p.Sealed})
@@ -1654,12 +1714,12 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 			// relayed request goes (shapeTurnSystem)
 			role = "user"
 		}
-		push(role, append(results, rest...))
+		turns.add(role, results, rest)
 	}
 	// a conversation a client left with its exchange broken — a call whose
 	// turn was interrupted, a result whose call it dropped — is mended, as
 	// the Chat and Responses paths mend theirs, where Anthropic refuses it
-	msgs = pairToolBlocks(msgs)
+	msgs := pairToolBlocks(turns.done())
 	// Anthropic caches a prompt only up to a block marked for it, which a
 	// request from another API (Codex's, a Chat client's) never has: the
 	// conversation so far is marked at its last block, so the next turn,
@@ -1711,7 +1771,7 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 	} else if r.System != "" {
 		// the tools and system prompt, the same every turn, are cached
 		// apart from the conversation
-		out["system"] = []aBlock{{Type: "text", Text: r.System, CacheControl: systemMark}}
+		out["system"] = []any{&aBlock{Type: "text", Text: r.System, CacheControl: systemMark}}
 	}
 	maxTokens := r.MaxTokens
 	if maxTokens <= 0 {
@@ -1878,27 +1938,23 @@ func anthropicBody(r *Request, model, host string, replay bool) []byte {
 // well-formed exchange is built exactly as it was.
 func pairToolBlocks(msgs []aMessage) []aMessage {
 	out := make([]aMessage, 0, len(msgs))
-	var pending []string          // the calls of the assistant message in hand
-	open := map[string]bool{}     // which of them stand
-	answered := map[string]bool{} // pending calls a result answered
+	var pending []string // the calls of the assistant message in hand
 
 	// synthetic is a call's missing result
 	synthetic := func(id string) aBlock {
-		c, _ := json.Marshal(interruptedTool)
-		return aBlock{Type: "tool_result", ToolUseID: id, Content: c, IsError: true}
+		return aBlock{Type: "tool_result", ToolUseID: id, Text: interruptedTool, IsError: true}
 	}
 	// closeExchange answers the calls still open and ends the exchange
 	closeExchange := func() {
-		var blocks []aBlock
-		for _, id := range pending {
-			if !answered[id] {
-				blocks = append(blocks, synthetic(id))
-			}
+		if len(pending) == 0 {
+			return
 		}
-		if len(blocks) > 0 {
-			out = append(out, aMessage{Role: "user", Content: blocks})
+		blocks := make([]aBlock, len(pending))
+		for i, id := range pending {
+			blocks[i] = synthetic(id)
 		}
-		pending, open, answered = nil, map[string]bool{}, map[string]bool{}
+		out = append(out, aMessage{Role: "user", Content: blocks})
+		pending = pending[:0]
 	}
 	for _, m := range msgs {
 		if m.Role == "system" {
@@ -1909,10 +1965,9 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 		}
 		if m.Role == "assistant" {
 			closeExchange()
-			for _, b := range m.Content {
-				if b.Type == "tool_use" {
+			for i := range m.Content {
+				if b := &m.Content[i]; b.Type == "tool_use" {
 					pending = append(pending, b.ID)
-					open[b.ID] = true
 				}
 			}
 			// words written after a call go before it (callsLast): a
@@ -1921,31 +1976,41 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 			out = append(out, m)
 			continue
 		}
+		if answersCalls(m.Content, pending) {
+			out = append(out, aMessage{Role: "user", Content: m.Content})
+			pending = pending[:0]
+			continue
+		}
+		open := make(map[string]bool, len(pending)) // the calls no result answered yet
+		for _, id := range pending {
+			open[id] = true
+		}
 		var kept, rest []aBlock
 		for _, b := range m.Content {
 			if b.Type != "tool_result" {
 				rest = append(rest, b)
 				continue
 			}
-			if !open[b.ToolUseID] {
+			unanswered, called := open[b.ToolUseID]
+			if !called {
 				// answers no call of the exchange in hand — one another
 				// request carried, that closed already, or never there
 				rest = append(rest, resultSaid(b)...)
 				continue
 			}
-			if answered[b.ToolUseID] {
+			if !unanswered {
 				continue // a second answer: the first stands
 			}
-			answered[b.ToolUseID] = true
+			open[b.ToolUseID] = false
 			kept = append(kept, b)
 		}
 		for _, id := range pending {
-			if !answered[id] {
+			if open[id] {
 				kept = append(kept, synthetic(id))
 			}
 		}
 		out = append(out, aMessage{Role: "user", Content: append(kept, rest...)})
-		pending, open, answered = nil, map[string]bool{}, map[string]bool{}
+		pending = pending[:0]
 	}
 	closeExchange()
 	return out
@@ -1962,8 +2027,11 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 // DeepSeek's own Anthropic API sets Request.serverBlocks, so other
 // upstreams never carry sealed non-thinking blocks and stay unchanged.
 func blocksCallsLast(blocks []aBlock) []aBlock {
+	if callsLastAlready(blocks) {
+		return blocks
+	}
 	var head, calls []aBlock
-	called, moved := false, false
+	called := false
 	for _, b := range blocks {
 		switch {
 		case b.Type == "tool_use":
@@ -1974,15 +2042,11 @@ func blocksCallsLast(blocks []aBlock) []aBlock {
 		case b.Type == "thinking" || b.Type == "redacted_thinking" || len(b.sealed) > 0:
 			calls = append(calls, b)
 		default:
-			moved = true
 			if b.Type == "text" && strings.TrimSpace(b.Text) == "" {
 				continue
 			}
 			head = append(head, b)
 		}
-	}
-	if !moved {
-		return blocks
 	}
 	return append(head, calls...)
 }
@@ -1990,8 +2054,11 @@ func blocksCallsLast(blocks []aBlock) []aBlock {
 // resultSaid is what a tool_result that answers no call keeps: its text as
 // a text block, its images beside it as they came.
 func resultSaid(b aBlock) []aBlock {
-	var s string
-	if len(b.Content) > 0 && json.Unmarshal(b.Content, &s) == nil {
+	if len(b.holds) > 0 {
+		return b.holds
+	}
+	s := b.Text
+	if len(b.Content) == 0 || json.Unmarshal(b.Content, &s) == nil {
 		if strings.TrimSpace(s) == "" {
 			s = "Tool result received."
 		}
@@ -2013,6 +2080,7 @@ func resultSaid(b aBlock) []aBlock {
 type anthropicDecoder struct {
 	server map[int]bool
 	whole  map[int]bool // the blocks whose start carried their input
+	marked int          // how many blocks the two hold (mark)
 	// Inputs are accumulated by block index, then matched to results by
 	// the server tool's id, which may arrive after another search's call
 	searchInputs map[int]*strings.Builder
@@ -2023,6 +2091,10 @@ type anthropicDecoder struct {
 }
 
 func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
+	// a server tool's block is no event yet, so replyKept hasn't counted it
+	if max(d.marked, len(d.serverRaw)) > placesMost {
+		return errPlacesTooMany()
+	}
 	if d.plain() && !strings.Contains(data, "content_block_start") && !strings.Contains(data, `\u`) {
 		// no block of the server's or with its input whole is open, and
 		// this is no block's start: nothing below would act on it, and
@@ -2041,8 +2113,8 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 	if decodeJSON([]byte(data), &ev) == nil {
 		switch ev.Type {
 		case "content_block_start":
-			d.server[ev.Index] = ev.ContentBlock.Type == "server_tool_use"
-			d.whole[ev.Index] = false
+			d.mark(d.server, ev.Index, ev.ContentBlock.Type == "server_tool_use")
+			d.mark(d.whole, ev.Index, false)
 			delete(d.searchInputs, ev.Index)
 			delete(d.serverRaw, ev.Index)
 			delete(d.serverInput, ev.Index)
@@ -2073,7 +2145,7 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 					input := &strings.Builder{}
 					if fullInput(b.Input) {
 						input.Write(b.Input)
-						d.whole[ev.Index] = true
+						d.mark(d.whole, ev.Index, true)
 					}
 					d.searchInputs[ev.Index], d.searches[b.ID] = input, input
 				}
@@ -2126,7 +2198,7 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 				if err := decodeAnthropic(data, emit); err != nil {
 					return err
 				}
-				d.whole[ev.Index] = true
+				d.mark(d.whole, ev.Index, true)
 				emit(Event{Kind: KToolArgs, Text: string(ev.ContentBlock.Input)})
 				return nil
 			}
@@ -2168,19 +2240,22 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 }
 
 // plain is whether no open block needs this decoder: none is the
-// server's own, none had its input whole at its start.
-func (d *anthropicDecoder) plain() bool {
-	for _, on := range d.server {
-		if on {
-			return false
-		}
+// server's own, none had its input whole at its start. It is asked at
+// every event, so they are counted, not looked through.
+func (d *anthropicDecoder) plain() bool { return d.marked == 0 }
+
+// mark puts block i in of, one of server and whole, or takes it out.
+func (d *anthropicDecoder) mark(of map[int]bool, i int, on bool) {
+	if of[i] == on {
+		return
 	}
-	for _, on := range d.whole {
-		if on {
-			return false
-		}
+	if on {
+		of[i] = true
+		d.marked++
+	} else {
+		delete(of, i)
+		d.marked--
 	}
-	return true
 }
 
 // fullInput says whether a tool_use start's input is the call's own: an
@@ -2197,6 +2272,32 @@ func decodeAnthropic(data string, emit func(Event)) error {
 		return nil
 	}
 	return decodeAnthropicDecoded(data, emit)
+}
+
+// deltaCountsPrompt is whether a message_delta, data, with usage u,
+// counts the reply's prompt, so its input, cache reads and writes stand
+// for the reply's in place of message_start's (Usage.restart), a zero
+// among them too. It does when its usage names input_tokens, at 0 too,
+// and its input, cache reads and writes come to more than 0. A
+// message_start may hold another magpie's estimate (startUsage), all of
+// it as input; a message_delta that then counts the prompt as read from
+// the cache, input 0, left the estimate standing as input beside the
+// read: a chained magpie's Chat client was told the estimate and the
+// read as its prompt, near twice the context, and compacted at half its
+// window, and the ledger booked the estimate as input (plugins#2699).
+// One naming no input_tokens (output alone, or the cache alone, as
+// Grok Build's upstream did, start_usage.go) or counting 0 in all three
+// leaves message_start's counts, the estimate too, as they were.
+func deltaCountsPrompt(data []byte, u aUsage) bool {
+	if u.InputTokens+u.CacheReadInputTokens+u.CacheCreationInputTokens == 0 {
+		return false
+	}
+	usage, found, ok := topMember(data, "usage")
+	if !found || !ok {
+		return false
+	}
+	_, named, _ := topMember(usage, "input_tokens")
+	return named
 }
 
 // decodeAnthropicDecoded is decodeAnthropic by decoding the event whole.
@@ -2294,7 +2395,9 @@ func decodeAnthropicDecoded(data string, emit func(Event)) error {
 		if r := ev.Delta.SafeguardResults; len(r) > 0 && string(r) != "null" {
 			review = r
 		}
-		emit(Event{Kind: KUsage, Usage: ev.Usage.usage(), SafeguardResults: review, StopDetails: stopDetails(ev.Delta.StopDetails)})
+		u := ev.Usage.usage()
+		u.restart = deltaCountsPrompt([]byte(data), ev.Usage)
+		emit(Event{Kind: KUsage, Usage: u, SafeguardResults: review, StopDetails: stopDetails(ev.Delta.StopDetails)})
 	case "error":
 		code, status, said := filterRefused(data)
 		if status == 0 {
@@ -2302,8 +2405,8 @@ func decodeAnthropicDecoded(data string, emit func(Event)) error {
 			// overloaded_error said in other words failed as a 502 (#9421)
 			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), Code: code, Status: status, Said: said,
-			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+		emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
 	}
 	return nil
 }
@@ -2320,7 +2423,8 @@ type aUsage struct {
 	// CacheUnknown: a plugin's usage saying its vendor gave no cache
 	// counts (magpie_cache_unknown), so the zero above is not a miss:
 	// Kiro caches but tells only credits, never tokens (zeewell on X).
-	// It is read, never told: anthropic() leaves it false.
+	// anthropic() leaves it false: only another magpie is told
+	// (usage_marks.go).
 	CacheUnknown bool `json:"magpie_cache_unknown,omitempty"`
 	// OutputTokensDetails says how many of the output tokens were
 	// thinking, as Copilot counts them on a message_delta: the reasoning
@@ -2348,8 +2452,8 @@ type aUsage struct {
 	// from a generation that already ran is told that generation's
 	// window as read, which Claude Code reads as how full its context
 	// is, while no model call ran for it (plugins#1917, #8773). Told,
-	// never booked (Usage.real). It is read, never told: anthropic()
-	// leaves it out.
+	// never booked (Usage.real). anthropic() leaves it out: only another
+	// magpie is told (usage_marks.go).
 	Estimated *aCounts `json:"magpie_estimated,omitempty"`
 	// Deferred: what a plugin or multi-call turn counted of earlier
 	// upstream calls the counts above leave out, as cUsage's
@@ -2458,7 +2562,9 @@ func (u aUsage) usage() Usage {
 			}
 			use := aUsage{InputTokens: it.InputTokens, OutputTokens: it.OutputTokens, CacheReadInputTokens: it.CacheReadInputTokens,
 				CacheCreationInputTokens: it.CacheCreationInputTokens, CacheCreation: it.CacheCreation}.usage()
-			a.calls = append(a.calls, advisorCall{served: it.Model, use: use})
+			// a copy: a stream's reader decodes an event where it lies
+			// (sniffOnce.decode), and this outlives it
+			a.calls = append(a.calls, advisorCall{served: strings.Clone(it.Model), use: use})
 		}
 		if len(a.calls) > 0 {
 			out.advised = a
@@ -2483,6 +2589,9 @@ func (u Usage) anthropic() aUsage {
 		out.ServerToolUse = &aServerToolUse{WebSearchRequests: u.searches}
 	}
 	out.Deferred = u.Deferred.aCounts()
+	if u.marked {
+		out.Estimated, out.CacheUnknown = u.Estimated.aCounts(), u.cacheUnknown
+	}
 	return out
 }
 
@@ -2555,8 +2664,9 @@ type anthropicEncoder struct {
 	// the open text block is such a line's
 	cite  citer
 	cited bool
-	// req is the client's request, whose estimated prompt message_start
-	// tells when the upstream counted none by then (startUsage)
+	// req is the client's request: whether message_start tells its
+	// estimated prompt when the upstream counted none by then (startUsage),
+	// and whether the counts say which are estimates (marked)
 	req *Request
 	// out is the buffer deltaOf writes each delta into, kept for the next
 	out []byte
@@ -2899,6 +3009,7 @@ func (e *anthropicEncoder) finish() {
 	e.cite.flush(e.sayCited)
 	e.close()
 	res := e.col.finish()
+	res.Usage.marked = e.req != nil && e.req.marked
 	stop, sequence := res.anthropicStop()
 	delta := map[string]any{"stop_reason": stop, "stop_sequence": sequence}
 	if len(res.SafeguardResults) > 0 {
@@ -2981,6 +3092,7 @@ func citedBlocks(c *citer, text string) []any {
 	var blocks []any
 	var open map[string]any // the last text block, while it may go on
 	cited := false
+	var said growing
 	say := func(t string, cites []map[string]any, tail bool) {
 		switch {
 		case len(cites) > 0:
@@ -2989,7 +3101,7 @@ func citedBlocks(c *citer, text string) []any {
 			cited = true
 			return
 		case tail && open != nil, open != nil && !cited:
-			open["text"] = open["text"].(string) + t
+			open["text"] = said.add(open["text"].(string), "", t)
 			return
 		}
 		open = map[string]any{"type": "text", "text": t}

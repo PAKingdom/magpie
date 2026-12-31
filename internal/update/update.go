@@ -63,6 +63,9 @@ type Release struct {
 	Assets  map[string]Asset `json:"assets"`  // by file name
 	// Signed is what vouches for Assets' hashes (signed.go).
 	Signed *Signed `json:"signed,omitempty"`
+	// Held is the newer release passed over for this one, whose app this
+	// Mac's macOS is too old for; nil for none (macos.go).
+	Held *Held `json:"-"`
 }
 
 // Asset is one downloadable file of a release.
@@ -162,28 +165,28 @@ func LatestStable(ctx context.Context) (*Release, error) {
 	return latestAt(ctx, u.String(), "", settings.UpdateStable)
 }
 
-// latestAt is channel's release ("" every version) from feed, which asks
-// for it, or from GitHub as Settings' update source says (fallback.go).
-func latestAt(ctx context.Context, feed, lang, channel string) (*Release, error) {
+// newestAt is the release site (the feed) or github gives, as Settings'
+// update source says (fallback.go).
+func newestAt(ctx context.Context, site, github func(context.Context) (*Release, error)) (*Release, error) {
 	if githubOnly() {
-		return githubLatest(ctx, lang, channel)
+		return github(ctx)
 	}
 	if !fallsBack(ctx) {
-		return latestFrom(ctx, feed, lang)
+		return site(ctx)
 	}
 	// the site may be unreachable where github.com is (a company's allow
 	// list): after a failed feed, GitHub's own release is read and held
 	// to the same signature (fallback.go)
 	fctx, cancel := context.WithTimeout(ctx, feedWait)
 	defer cancel()
-	rel, err := latestFrom(fctx, feed, lang)
+	rel, err := site(fctx)
 	if err == nil {
 		return rel, nil
 	}
 	if ctx.Err() != nil {
 		return nil, err
 	}
-	rel, gerr := githubLatest(ctx, lang, channel)
+	rel, gerr := github(ctx)
 	if gerr != nil {
 		return nil, fmt.Errorf("%w (and GitHub: %v)", err, gerr)
 	}
@@ -195,6 +198,10 @@ func latestFrom(ctx context.Context, feed, lang string) (*Release, error) {
 	if err != nil {
 		return nil, err
 	}
+	// this magpie heeds the macOS a release needs (macos.go). The ones
+	// before it didn't, and asked as Go's Go-http-client: those the site
+	// gives the last release for an older macOS first, which does
+	req.Header.Set("User-Agent", "magpie")
 	res, err := source.Do(client, req)
 	if err != nil {
 		return nil, err
@@ -450,6 +457,10 @@ func Stage(ctx context.Context, rel *Release, bundle string) (string, error) {
 	}
 	os.Remove(out)
 	unregister(unzipped) // in case it looked in that moment
+	if h := appHeld(app, rel.Version); h != nil {
+		os.RemoveAll(dir)
+		return "", &BlockedError{Err: h}
+	}
 	step(ctx, StepSignature)
 	if err := sameSigner(ctx, bundle, app); err != nil {
 		os.RemoveAll(dir)
@@ -761,9 +772,9 @@ func openCommand(bundle string, window, quiet bool) string {
 	// shows the tray icon alone (gui.PlainOpen), and a restart with the
 	// window up brings it back
 	if window {
-		return fmt.Sprintf("open -n %s%q --args gui", g, bundle)
+		return fmt.Sprintf("open -n %s%s --args gui", g, shellQuote(bundle))
 	}
-	return fmt.Sprintf("open -n %s%q --args tray", g, bundle)
+	return fmt.Sprintf("open -n %s%s --args tray", g, shellQuote(bundle))
 }
 
 // ReplaceBinary puts the release's build for this binary where the
@@ -859,8 +870,14 @@ func binaryStage(exe string) (string, error) {
 		}
 		os.Remove(d)
 	}
+	// the download waits there for the next restart, for days maybe, and is
+	// started then: only the user may change it
 	d := filepath.Join(dir, besideStage)
-	if err := os.MkdirAll(d, 0o755); err != nil {
+	err := appdir.MkdirProgram(d)
+	if errors.Is(err, appdir.ErrOthersFolder) && os.RemoveAll(d) == nil {
+		err = appdir.MkdirProgram(d) // another account put one there
+	}
+	if err != nil {
 		return "", err
 	}
 	hide(d)
@@ -1617,6 +1634,11 @@ func busyStatus(code int) bool {
 // trying again may get through.
 func Network(err error) bool { return errors.As(err, new(*NetError)) }
 
+// fetchMax bounds what is downloaded of a file, many times what one of
+// magpie's is: a mirror that never stops sending would fill the disk before
+// the hash is asked. A var for tests.
+var fetchMax int64 = upstreamMax
+
 // fetch downloads a to path, or the rest of it when path holds the start
 // already (a try before broke off): what is there is asked for no more
 // (Range), and a host that sends the whole file again has it written from
@@ -1748,7 +1770,11 @@ func fetch(ctx context.Context, a Asset, path string) error {
 		body = &counter{r: in, done: have, total: max(total, 0), report: report}
 		report(have, max(total, 0))
 	}
-	_, err = io.Copy(f, body)
+	limit := max(fetchMax, a.Size)
+	n, err := io.Copy(f, io.LimitReader(body, limit-have+1))
+	if err == nil && have+n > limit {
+		err = fmt.Errorf("download %s: more than %d MB came, which no file of magpie's is", name, limit>>20)
+	}
 	if err == nil {
 		// on disk before it is checked and put in: a power cut just after
 		// the swap would otherwise find the name of a program whose bytes

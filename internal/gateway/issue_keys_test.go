@@ -88,7 +88,8 @@ func TestIssuedKeyExpiresOnEveryRoute(t *testing.T) {
 	access.Now = func() time.Time { return old().Add(61 * time.Minute) }
 	for _, from := range []string{fromThere, fromHere} {
 		for _, rq := range [][2]string{{"POST", "/v1/chat/completions"}, {"POST", "/v1/messages"}, {"POST", "/v1/responses"}, {"GET", "/v1/models"},
-			{"GET", "/v1/magpie/usage"}, {"GET", "/v1/magpie/quotas"}, {"GET", "/v1/magpie/limit"}, {"GET", "/"}, {"POST", KeysPath}} {
+			{"GET", "/v1/magpie/usage"}, {"GET", "/v1/magpie/quotas"}, {"GET", "/v1/magpie/limit"}, {"GET", "/"}, {"POST", KeysPath},
+			{"POST", visitorRunPath + "tok/v1/messages"}, {"POST", visitorRunPath + "tok/mcp"}} {
 			body := ""
 			if rq[0] == "POST" {
 				body = chatReq
@@ -105,6 +106,52 @@ func TestIssuedKeyExpiresOnEveryRoute(t *testing.T) {
 	// a request from this computer with no key goes on as before
 	if w := keysCall(h, "POST", "/v1/chat/completions", fromHere, "", chatReq); w.Code != 200 {
 		t.Fatal("no key from here:", w.Code, w.Body.String())
+	}
+}
+
+// A key let issue got out: its owner rotates it, and the keys whoever had
+// it issued with the old value end with it, from this computer too, where
+// a key read as none would be let use everything. What the new value
+// issues goes on.
+func TestIssuedKeyEndsWhenItsIssuerIsRotatedOnEveryRoute(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	budget.Forget()
+	calls := limitedUpstream(t, 0)
+	keys, secrets := newCaller(t, "Orchestrator")
+	if _, err := access.Update("issuer-key", access.Change{Key: keys[0].ID, Issues: true}); err != nil {
+		t.Fatal(err)
+	}
+	h := lanGuard(New().Handler())
+	issue := func(by string) access.Issued {
+		return issuedFrom(t, keysCall(h, "POST", KeysPath, fromThere, by, `{"name":"theirs","ttl":"720h"}`))
+	}
+	k := issue(secrets[0])
+	if w := keysCall(h, "POST", "/v1/chat/completions", fromThere, k.Key, chatReq); w.Code != 200 {
+		t.Fatal("an issued key's request:", w.Code, w.Body.String())
+	}
+	before := calls.Load()
+	next, err := access.Update("rotate-key", access.Change{Key: keys[0].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, from := range []string{fromThere, fromHere} {
+		for _, rq := range [][2]string{{"POST", "/v1/chat/completions"}, {"POST", "/v1/messages"}, {"GET", "/v1/models"}, {"GET", "/v1/magpie/usage"}, {"POST", KeysPath}} {
+			body := ""
+			if rq[0] == "POST" {
+				body = chatReq
+			}
+			w := keysCall(h, rq[0], rq[1], from, k.Key, body)
+			if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "rotated") {
+				t.Errorf("a key issued under a value since rotated, from %s: %s %s: %d %.200s", from, rq[0], rq[1], w.Code, w.Body.String())
+			}
+		}
+	}
+	if calls.Load() != before {
+		t.Fatal("its request reached the provider")
+	}
+	if w := keysCall(h, "POST", "/v1/chat/completions", fromThere, issue(next).Key, chatReq); w.Code != 200 {
+		t.Fatal("a key the new value issued:", w.Code, w.Body.String())
 	}
 }
 
@@ -209,10 +256,82 @@ func TestIssuedKeysSpendTheirIssuersLimit(t *testing.T) {
 	}
 	w := keysCall(h, "GET", "/v1/magpie/limit", fromThere, a.Key, "")
 	var lim struct {
+		Limited      bool
 		Expires      time.Time
+		HeldTo       []string
+		Limit        *budget.Status
+		Limits       []budget.Status
 		IssuerLimits []budget.Status
 	}
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &lim) != nil || lim.Expires.IsZero() || len(lim.IssuerLimits) != 1 || lim.IssuerLimits[0].Calls != 2 {
 		t.Fatal("limit:", w.Code, w.Body.String())
+	}
+	if !lim.Limited || lim.Limit == nil || !lim.Limit.Spent || !lim.Limit.Issuer || lim.Limit.Tokens != 700 || len(lim.Limits) != 1 || !lim.Limits[0].Issuer || !lim.Limits[0].Spent {
+		t.Fatalf("issued key held by issuer limit should report limited:true and binding issuer limit: %s", w.Body.String())
+	}
+}
+
+// An issued key with its own limit and an issuer limit reports both in
+// /v1/magpie/limit, with issuer limits flagged and limit bound across both
+// (#10948). Before any spend, an issued key with no own limit still says
+// limited:true.
+func TestIssuedKeyLimitIncludesIssuerBeforeAndWithOwnLimit(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	budget.Forget()
+	pinLimitClock(t)
+	limitedUpstream(t, 0) // 350 tokens a call
+	keys, secrets := newCaller(t, "Orchestrator")
+	setLimit(t, keys[0].ID, &access.Limit{Period: "day", Tokens: 700})
+	if _, err := access.Update("issuer-key", access.Change{Key: keys[0].ID, Issues: true}); err != nil {
+		t.Fatal(err)
+	}
+	h := New().Handler()
+
+	// Child with no own limit, before any call: limited:true, unspent issuer limit
+	child := issuedFrom(t, keysCall(h, "POST", KeysPath, fromThere, secrets[0], `{"ttl":"1h","name":"sandbox"}`))
+	w := keysCall(h, "GET", "/v1/magpie/limit", fromThere, child.Key, "")
+	var lim struct {
+		Limited      bool
+		HeldTo       []string
+		Limit        *budget.Status
+		Limits       []budget.Status
+		IssuerLimits []budget.Status
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &lim) != nil {
+		t.Fatal("limit:", w.Code, w.Body.String())
+	}
+	if !lim.Limited || lim.Limit == nil || !lim.Limit.Issuer || lim.Limit.Spent || lim.Limit.TokenLimit != 700 || lim.Limit.TokensLeft != 700 || len(lim.Limits) != 1 || len(lim.IssuerLimits) != 1 {
+		t.Fatalf("child before spend: %s", w.Body.String())
+	}
+
+	// Child with its own wider limit (2000) under a 700-token issuer limit:
+	// both appear in limits; after spending 700 tokens, the spent issuer limit binds.
+	both := issuedFrom(t, keysCall(h, "POST", KeysPath, fromThere, secrets[0], `{"ttl":"1h","name":"capped"}`))
+	setLimit(t, both.ID, &access.Limit{Period: "day", Tokens: 2000})
+	for range 2 {
+		if w := keysCall(h, "POST", "/v1/chat/completions", fromThere, both.Key, chatReq); w.Code != 200 {
+			t.Fatal("within limit:", w.Code, w.Body.String())
+		}
+	}
+	w = keysCall(h, "GET", "/v1/magpie/limit", fromThere, both.Key, "")
+	lim = struct {
+		Limited      bool
+		HeldTo       []string
+		Limit        *budget.Status
+		Limits       []budget.Status
+		IssuerLimits []budget.Status
+	}{}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &lim) != nil {
+		t.Fatal("limit both:", w.Code, w.Body.String())
+	}
+	if !lim.Limited || len(lim.Limits) != 2 || len(lim.IssuerLimits) != 1 {
+		t.Fatalf("expected own + issuer limits: %s", w.Body.String())
+	}
+	if lim.Limits[0].Issuer || lim.Limits[0].TokenLimit != 2000 || !lim.Limits[1].Issuer || lim.Limits[1].TokenLimit != 700 {
+		t.Fatalf("limits order/flags wrong: %s", w.Body.String())
+	}
+	if lim.Limit == nil || !lim.Limit.Issuer || !lim.Limit.Spent || lim.Limit.TokenLimit != 700 {
+		t.Fatalf("expected spent issuer limit to bind: %s", w.Body.String())
 	}
 }

@@ -467,7 +467,8 @@ func noteFrom(src Source, root string, cands []Candidate) int {
 		}
 		grouped := tracedTo(s.From, src)
 		mine, err1 := os.ReadFile(filepath.Join(skillDir(s.Name), "SKILL.md"))
-		theirs, err2 := os.ReadFile(filepath.Join(root, filepath.FromSlash(c.Path), "SKILL.md"))
+		// one as long as the library's own, or it isn't the same
+		theirs, err2 := readAtMost(filepath.Join(root, filepath.FromSlash(c.Path), "SKILL.md"), max(skillFileMax, 2*len(mine)))
 		if err1 != nil || err2 != nil {
 			continue
 		}
@@ -482,7 +483,7 @@ func noteFrom(src Source, root string, cands []Candidate) int {
 			// elsewhere is kept by whatever put it there (npx skills, a
 			// git checkout), and an edited one stays only grouped.
 			if dir := skillDir(s.Name); s.Source == nil && !linked(dir) && sameTree(dir, filepath.Join(root, filepath.FromSlash(c.Path))) {
-				s.Source = &Source{Kind: src.Kind, Repo: src.Repo, Ref: src.Ref, Path: c.Path}
+				s.Source = &Source{Kind: src.Kind, Repo: src.Repo, Ref: src.Ref, Path: c.Path, Anonymous: src.Anonymous}
 				s.Hash, s.Own, s.Commit, s.From = hashDir(dir), ownHash(dir), gitHeadOf(root), ""
 				l.seenAt(repoKey(src.Repo, src.Ref), c.Path)
 				forgetCheck(s.Name)
@@ -516,7 +517,7 @@ func RegroupSkills() (int, error) {
 	}
 	tr := &tracer{}
 	var repos []Source
-	seen := map[string]bool{}
+	seen := map[string]int{} // where in repos, from 1
 	for _, s := range l.Skills {
 		r := tr.repoOf(s)
 		var src Source
@@ -552,11 +553,15 @@ func RegroupSkills() (int, error) {
 			repo = strings.ToLower(repo)
 		}
 		key := repoKey(repo, src.Ref)
-		if seen[key] {
+		if i := seen[key]; i > 0 {
+			// as anyone only while each skill from it was installed so
+			if !src.Anonymous {
+				repos[i-1].Anonymous = false
+			}
 			continue
 		}
-		seen[key] = true
 		repos = append(repos, src)
+		seen[key] = len(repos)
 	}
 	noted, fetched := 0, 0
 	var first error

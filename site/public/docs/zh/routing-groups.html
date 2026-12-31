@@ -77,7 +77,7 @@
      "name": "API Key 被限流（429）时会怎样？",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "被限流的 Key 休息到供应商要求的时间，请求交给同一供应商的其他 Key；选 排到最后 则让它排到队尾，负载轮转。"
+      "text": "被限流的 Key 休息到供应商要求的时间，请求交给同一供应商的其他 Key；选 排到最后 则让它排到队尾，负载轮转。自定义供应商和中转站的限流如果没说明是谁的，只有遇到限流的那个模型休息；同一个 Key 的第二个模型也被限流时，整个 Key 才休息。"
      }
     },
     {
@@ -174,6 +174,7 @@
     <a href="#stays">会话保持</a>
     <a href="#groups">路由组</a>
     <a href="#cli">命令行</a>
+    <a href="#dynamic">动态路由配置示例</a>
     <a href="#templates">现成的组</a>
   </aside>
 
@@ -185,7 +186,7 @@
     <p>给同一个供应商加上第二个账号或第二个 Key 并打开后，它的编辑页会多出 <span class="ui">路由</span> 和 <span class="ui">会话保持</span> 两项，决定请求在这些账号或 Key 之间怎么分。</p>
     <p>被限流（429）但还有额度的那个怎么办，也可以选：<span class="ui">保持原位</span>：休息到供应商要求的时间，再回到原来的位置；<span class="ui">排到最后</span>：排到所有没被限流的后面，让负载轮转起来，而不是每次都回到第一个。</p>
     <h2 id="routing"><a class="anchor" href="#routing">路由方式</a></h2>
-    <ul><li><b><span class="ui">额度优先</span></b>（默认）：第一个在额度充足时接请求，额度快用完时由剩得最多的接手。没余额的歇半小时，额度用完的歇到重置，被限流的歇到供应商要求的时间，出错的歇一分钟，再错就更久。</li><li><b><span class="ui">按顺序</span></b>：请求都发给第一个，它额度用完、被限流或出错时由下一个接手。</li><li><b><span class="ui">轮流</span></b>：你每发一条消息，就按列表顺序交给下一个；Agent 为这条消息做的工具调用留在同一个上。每换一次会损失部分提示词缓存；<span class="ui">会话保持</span>选<span class="ui">整个会话</span>时，改为整个会话固定在一个上。</li><li><b><span class="ui">用量少的优先</span></b>：订阅按已用额度的比例，Key 按最近几小时用掉的 token。</li><li><b><span class="ui">重置前用完</span></b>：交给本周剩余额度按小时算最多的订阅，让每周重置时浪费得最少；用到 90% 以上的，等别的都答不了才用。</li><li><b><span class="ui">按权重</span></b>：按每个 Key 旁边设的权重分，权重 3 的接 3 个请求，权重 1 的接 1 个。只有 Key 能用，账号不行。</li><li><b><span class="ui">免费优先</span></b>：先用不占额度、不花钱的模型，它们答不了时才用花钱的。</li></ul>
+    <ul><li><b><span class="ui">额度优先</span></b>（默认）：第一个在额度充足时接请求，额度快用完时由剩得最多的接手。没余额的歇半小时，额度用完的歇到重置，被限流的歇到供应商要求的时间，出错的歇一分钟，再错就更久。</li><li><b><span class="ui">按顺序</span></b>：请求都发给第一个，它额度用完、被限流或出错时由下一个接手。</li><li><b><span class="ui">轮流</span></b>：你每发一条消息，就按列表顺序交给下一个；Agent 为这条消息做的工具调用留在同一个上。每换一次会损失部分提示词缓存；<span class="ui">会话保持</span>选<span class="ui">自动</span>时，DeepSeek API 上的会话在缓存还在时留在同一个上；选<span class="ui">整个会话</span>时，改为整个会话固定在一个上。</li><li><b><span class="ui">用量少的优先</span></b>：订阅按已用额度的比例，Key 按最近几小时用掉的 token。</li><li><b><span class="ui">到期前用完</span></b>：交给本周剩余额度按小时算最多的订阅，让每周重置时浪费得最少；用到 90% 以上的，等别的都答不了才用。</li><li><b><span class="ui">按权重</span></b>：按每个 Key 旁边设的权重分，权重 3 的接 3 个请求，权重 1 的接 1 个。只有 Key 能用，账号不行。</li><li><b><span class="ui">免费优先</span></b>：先用不占额度、不花钱的模型，它们答不了时才用花钱的。</li></ul>
     <h2 id="stays"><a class="anchor" href="#stays">会话保持</a></h2>
     <p><span class="ui">会话保持</span> 决定一段对话是否留在答过它的那个账号或 Key 上：</p>
     <ul><li><b><span class="ui">自动</span></b>（默认）：在供应商为它缓存的内容还值得保留时留下，一轮之内总是留下。</li><li><b><span class="ui">整个会话</span></b>：整个会话都留在那里，只要它还能答。</li><li><b><span class="ui">一轮之内</span></b>：Agent 发回工具结果时不动，你再说话时重新路由。</li><li><b><span class="ui">关闭</span></b>：每个请求都重新路由。</li><li><b><span class="ui">严格</span></b>：永远不换，哪怕它被限流或额度用完，错误直接交给 Agent。新会话照常路由。</li></ul>
@@ -194,7 +195,7 @@
     <ol class="steps">
       <li><b>magpie 自己会找组</b>两个及以上供应商都提供的模型，自动成为一个组（auto-&lt;模型&gt;），不用设置。不想要可以关掉 <span class="ui">自动创建路由组</span>。只有一个供应商提供的模型也想成组（以后加了供应商，Agent 用的名称不变），打开高级里的 <span class="ui">单个供应商也成组</span>。</li>
       <li><b>组里放什么</b>任意模型，用 provider/model 写；也可以放另一个组（最多 8 层），或者用通配符：<code>openrouter/*:free</code> 会把以后新出的免费模型也加进来。模式前加 <code>free:</code> 只保留最近一次目录标为免费的模型，如 <code>free:workbuddy/*</code>；这是厂商目录的标记，不保证不扣费。</li>
-      <li><b>组的路由方式</b>除了上面几种，组还有 <span class="ui">按权重</span>（按每个模型的权重）和 <span class="ui">手动</span>（只用你选的那个，不切换）。</li>
+      <li><b>组的路由方式</b>除了上面几种，组还有 <span class="ui">按权重</span>（按每个模型的权重）、<span class="ui">手动</span>（只用你选的那个，不切换）和 <span class="ui">动态路由</span>（每一轮开始时由分类器判断，交给最合适的模型；见<a href="/docs/zh/start#routing">各种路由方式</a>）。</li>
       <li><b>规则</b>可以按一轮的长度、是否带图、要求的推理强度或 Agent，决定一轮先交给哪个模型。</li>
     </ol>
     <p>组还能定推理强度：每个成员可以写死 <code>:high</code> 这类强度；或者让分类模型在每轮开始时判断难度，再决定 low 到 xhigh。</p>
@@ -206,11 +207,47 @@ magpie group set opus-anywhere routing=weight weight=claude/claude-opus-5-5=3
 magpie group add my-free-pool models='openrouter/*:free,opencode-zen/*-free' routing=order
 magpie group pick opus-anywhere copilot/claude-opus-5.5
 magpie claude group/opus-anywhere</pre></div>
-    <p>路由方式写法：smart、order、rotate、usage、pace、weight、manual；会话保持写法：auto、session、turn、off、strict。<code>magpie group help</code> 列出全部字段。</p>
+    <p>路由方式写法：smart、order、rotate、usage、pace、weight、manual、dynamic；会话保持写法：auto、session、turn、off、strict。<code>magpie group help</code> 列出全部字段。</p>
+    <h2 id="dynamic"><a class="anchor" href="#dynamic">动态路由配置示例</a></h2>
+    <p>使用<span class="ui">动态路由</span>时不需要提前手选模型：在应用里点 <span class="ui">新建组 ▾</span> → <span class="ui">动态路由组</span>（或在终端省略 <code>models=</code>）即可默认纳入全部对话模型，并可通过<span class="ui">模型黑名单</span>（<code>exclude</code>）把不想用的模型或整家供应商（如 <code>ollama/*</code>）排除在外；也可以切回<span class="ui">指定模型</span>自行维护模型池。magpie 会自动将池内模型分成旗舰、主力、快速三档，未指定 <code>classifier=</code> 时自动选一个轻量分类器，并可通过 <code>goal</code>（<code>balanced</code>、<code>quality</code>、<code>saver</code>、<code>speed</code>）、<code>floor</code>（<code>auto</code>、<code>fast</code>、<code>workhorse</code>、<code>frontier</code>）、<code>escalate</code> 和 <code>offload</code> 微调策略。</p>
+    <div class="code"><span class="lang">终端</span><button class="copy" data-copy="rg-dyn-cli">复制</button><pre id="rg-dyn-cli"># 1. 零配置纳入全部对话模型（无需写 models=，自动挑选分类器）
+magpie group add "Autopilot" routing=dynamic
+magpie group autopilot                        # 查看当前旗舰 / 主力 / 快速各档位实时候选
+magpie claude group/autopilot                 # 在 Claude Code 或任意 Agent 中使用
+
+# 2. 全模型池 + 模型黑名单：省额优先，且主对话最低不低于主力档
+magpie group add "Autopilot" routing=dynamic goal=saver floor=workhorse \
+  exclude='ollama/*,openai/gpt-3.5-turbo'
+
+# 3. 精选模型池：混入嵌套路由组，并配置主分类器 + 备用分类器
+magpie group add "Smart coder" \
+  models=group/opus-anywhere,codex/gpt-6-astra,deepseek/deepseek-v4-flash \
+  routing=dynamic goal=quality \
+  classifier=typesafe/jev-latest,deepseek/deepseek-v4-flash
+
+# 4. 随时调整动态策略与黑名单
+magpie group set autopilot goal=speed floor=auto escalate=on offload=on exclude+='*:free'</pre></div>
+    <p>对应的 <code>~/.config/magpie/providers.json</code> 配置（位于 <code>"groups"</code> 数组中）：</p>
+    <div class="code"><span class="lang">JSON</span><button class="copy" data-copy="rg-dyn-json">复制</button><pre id="rg-dyn-json">{
+  "id": "autopilot",
+  "name": "Autopilot",
+  "members": [],
+  "match": ["*"],
+  "exclude": ["ollama/*", "openai/gpt-3.5-turbo"],
+  "routing": "dynamic",
+  "classifier": "typesafe/jev-latest",
+  "classifierMore": ["deepseek/deepseek-v4-flash"],
+  "dynamic": {
+    "goal": "saver",
+    "floor": "workhorse"
+  }
+}</pre></div>
+    <p><code>"exclude"</code> 支持精确的 <code>provider/model</code> ID，也支持通配符（<code>ollama/*</code>、<code>*:free</code>）、<code>re:</code> 和 <code>free:</code> 模式。如果要指定精选池，把模型或嵌套组写进 <code>"members"</code>（可替代或配合 <code>"match"</code> 使用）。<code>"dynamic"</code> 中省略的字段取默认值（<code>balanced</code>、自动最低档、<code>"noEscalate": false</code>、<code>"noOffload": false</code>）；设 <code>"noEscalate": true</code> 或 <code>"noOffload": true</code> 可分别关闭自动升级或辅助调用分流。</p>
     <h2 id="templates"><a class="anchor" href="#templates">现成的组</a></h2>
     <p><code>magpie group template</code> 用你自己的模型一次建好常用的组：</p>
-    <ul><li><b>smart</b>：难的一轮给最强的模型，简单的给便宜的，由分类模型区分。</li><li><b>thrifty</b>：先用便宜模型，要高推理或便宜的都失败时才用最强的。</li><li><b>steady</b>：最多三个供应商各自最强的模型，一个接一个兜底。</li></ul>
-    <div class="code"><span class="lang">终端</span><button class="copy" data-copy="rg-tpl">复制</button><pre id="rg-tpl">magpie group template            # lists smart, thrifty, steady and the models each would take
+    <ul><li><b>smart</b>：难的一轮给最强的模型，简单的给便宜的，由分类模型区分。</li><li><b>thrifty</b>：先用便宜模型，要高推理或便宜的都失败时才用最强的。</li><li><b>steady</b>：最多三个供应商各自最强的模型，一个接一个兜底。</li><li><b>dynamic</b>：你所有的聊天模型放进一个池，用动态路由。</li></ul>
+    <div class="code"><span class="lang">终端</span><button class="copy" data-copy="rg-tpl">复制</button><pre id="rg-tpl">magpie group template            # lists each kind and the models it would take
+magpie group template dynamic
 magpie group template steady</pre></div>
 
     <p>想在用完前看到每个账号还剩多少，见 <a href="/docs/zh/quota">查看 Claude、Codex 等订阅的剩余额度</a>。</p>
@@ -219,7 +256,7 @@ magpie group template steady</pre></div>
     <h3>多个 Claude 账号能轮流用吗？</h3>
     <p>能。把账号都加到同一个 Claude 订阅里，编辑页出现 路由 后选 轮流 或 用量少的优先；一个额度用完时请求自动交给下一个。</p>
     <h3>API Key 被限流（429）时会怎样？</h3>
-    <p>被限流的 Key 休息到供应商要求的时间，请求交给同一供应商的其他 Key；选 排到最后 则让它排到队尾，负载轮转。</p>
+    <p>被限流的 Key 休息到供应商要求的时间，请求交给同一供应商的其他 Key；选 排到最后 则让它排到队尾，负载轮转。自定义供应商和中转站的限流如果没说明是谁的，只有遇到限流的那个模型休息；同一个 Key 的第二个模型也被限流时，整个 Key 才休息。</p>
     <h3>DeepSeek 挂了能自动换别的模型吗？</h3>
     <p>能。建一个路由组，把 DeepSeek 和备用模型按顺序放进去，路由方式选 按顺序，Agent 选 group/<id>。回复开始前上游出错就换下一个。</p>
     <h3>切换账号会让提示缓存失效吗？</h3>

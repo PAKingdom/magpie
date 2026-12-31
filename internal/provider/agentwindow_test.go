@@ -77,7 +77,7 @@ func TestAgentOwnContextWindow(t *testing.T) {
 	s := settings.Load()
 	for _, e := range shown {
 		if e.ID == "relay/m1" {
-			if got := CompactFor(s, e, GroupFinder()); got != 64000 {
+			if got := CompactFor(&s, e, GroupFinder()); got != 64000 {
 				t.Errorf("compacts at %d; want the whole window, 64000", got)
 			}
 		}
@@ -137,6 +137,45 @@ func TestGroupOwnCompactAt(t *testing.T) {
 	}
 }
 
+// #10904: codexListedIf previously passed a stub Group{} finder to CompactFor,
+// silently dropping a routing group's own Compact at (g.Compact) in
+// CodexCatalog and CodexListed.
+func TestGroupOwnCompactAtInCodexCatalog(t *testing.T) {
+	isolate(t)
+	limitsHome(t)
+	if err := Save(Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m1", "m2"}, Contexts: map[string]int{"*": 1000000}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetCompactAt(256000); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetModelCompacts("relay", map[string]int{"m1": 200000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAutoGroups(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveGroup(Group{ID: "mix", Name: "mix", Members: []string{"relay/m1", "relay/m2"}, Context: 512000, Compact: 400000}); err != nil {
+		t.Fatal(err)
+	}
+	shown, _ := CatalogFor("codex")
+	findCompact := func(list []catalog.Model) int {
+		for _, m := range list {
+			if m.ID == GroupPrefix+"mix" {
+				return m.Compact
+			}
+		}
+		t.Fatalf("group/mix missing from %v", list)
+		return 0
+	}
+	if got := findCompact(CodexCatalog(shown)); got != 400000 {
+		t.Fatalf("CodexCatalog group/mix Compact = %d, want group's own 400000", got)
+	}
+	if got := findCompact(CodexListed()); got != 400000 {
+		t.Fatalf("CodexListed group/mix Compact = %d, want group's own 400000", got)
+	}
+}
+
 // A "*" at or past a model's known window is the user's pick for it too
 // (Discord, 12-03: Claude Desktop's sheet set to 1M, a 1M DeepSeek and a
 // 400K GPT still compacted at 272K): it is told its own window as typed,
@@ -162,7 +201,7 @@ func TestAgentWindowPastTheModelsIsTyped(t *testing.T) {
 		return Entry{}
 	}
 	s := settings.Load()
-	if e := entry("codex", "relay/gpt"); e.WindowSet || CompactFor(s, e, GroupFinder()) != 0 {
+	if e := entry("codex", "relay/gpt"); e.WindowSet || CompactFor(&s, e, GroupFinder()) != 0 {
 		t.Fatalf("nothing set: %+v", e)
 	}
 	if err := SetAgentContexts("codex", map[string]int{"*": 1000000}); err != nil {
@@ -179,11 +218,68 @@ func TestAgentWindowPastTheModelsIsTyped(t *testing.T) {
 		{"relay/odd", 0, false, 0},           // unknown stays unknown
 	} {
 		e := entry("codex", c.id)
-		if e.Context != c.n || e.WindowSet != c.set || CompactFor(s, e, GroupFinder()) != c.compact {
-			t.Errorf("%s: %d %v compacts %d; want %d %v %d", c.id, e.Context, e.WindowSet, CompactFor(s, e, GroupFinder()), c.n, c.set, c.compact)
+		if e.Context != c.n || e.WindowSet != c.set || CompactFor(&s, e, GroupFinder()) != c.compact {
+			t.Errorf("%s: %d %v compacts %d; want %d %v %d", c.id, e.Context, e.WindowSet, CompactFor(&s, e, GroupFinder()), c.n, c.set, c.compact)
 		}
 	}
 	if !WindowTypedFor("codex", "relay/gpt") || WindowTypedFor("pi", "relay/gpt") || WindowTypedFor("codex", "relay/odd") {
 		t.Errorf("WindowTypedFor: codex gpt %v, pi gpt %v, codex odd %v", WindowTypedFor("codex", "relay/gpt"), WindowTypedFor("pi", "relay/gpt"), WindowTypedFor("codex", "relay/odd"))
+	}
+}
+
+// TestWindowTold: the window a request's prompt is shown in is the one the
+// agent was told for what it asked for: a group's own size before its
+// member's, the agent's setting before both (#7893).
+func TestWindowTold(t *testing.T) {
+	isolate(t)
+	limitsHome(t)
+	if err := Save(Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m1", "m2"}, Contexts: map[string]int{"m1": 200000, "m2": 400000}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAutoGroups(false); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []Group{
+		{ID: "sized", Name: "sized", Members: []string{"relay/m1"}, Context: 900000},
+		{ID: "plain", Name: "plain", Members: []string{"relay/m1", "relay/m2"}},
+		{ID: "small", Name: "small", Members: []string{"relay/m1", "relay/m2"}, Context: ContextSmallest},
+	} {
+		if err := SaveGroup(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for agent, own := range map[string]map[string]int{
+		"dsh":   {"group/sized": 300000, "relay/m1": 150000},
+		"codex": {"*": 100000},
+	} {
+		if err := SetAgentContexts(agent, own); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := Find("relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		agent, asked, model string
+		window, want        int
+	}{
+		{"pi", "group/sized", "m1", 200000, 900000},
+		{"pi", "group/plain", "m2", 400000, 400000}, // the member that answers
+		{"pi", "group/small", "m2", 400000, 400000},
+		{"pi", "group/gone", "m1", 200000, 200000}, // no such group
+		{"pi", "relay/m1", "m1", 200000, 200000},
+		{"pi", "relay/new", "new", 0, 0}, // unknown stays unknown
+		{"", "group/sized", "m1", 200000, 900000},
+		{"dsh", "group/sized", "m1", 200000, 300000},
+		{"dsh", "group/plain", "m1", 200000, 150000},
+		{"dsh", "relay/m1", "m1", 200000, 150000},
+		{"dsh", "relay/m2", "m2", 400000, 400000},
+		{"codex", "group/sized", "m1", 200000, 100000},
+		{"codex", "relay/m2", "m2", 400000, 100000},
+	} {
+		if n := WindowTold(c.agent, c.asked, p, c.model, c.window); n != c.want {
+			t.Errorf("%q asking for %s, answered by %s of %d: %d, want %d", c.agent, c.asked, c.model, c.window, n, c.want)
+		}
 	}
 }

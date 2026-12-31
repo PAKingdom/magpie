@@ -1,13 +1,14 @@
 package cli
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"runtime"
 	"runtime/debug"
 
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/proc"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // softMemoryLimit gives `magpie serve` and `magpie web` a soft memory limit
@@ -24,6 +25,10 @@ func softMemoryLimit() {
 	if limit > 0 {
 		debug.SetMemoryLimit(limit)
 	}
+	// Scale the gateway's in-memory previous_response_id cache against the
+	// effective Go memory limit (whether set here or via GOMEMLIMIT) so
+	// cached turns cannot push the live heap past the soft limit (#10952).
+	gateway.SyncPrevResponseCap()
 	log.Print(line)
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/shelf"
 )
 
 // Bound a single body and its read time without limiting how long a client
@@ -87,6 +88,15 @@ func (s *Server) bodyLimitOf() int64 {
 	return defaultBodyLimit
 }
 
+// prevMost is the most bytes of a conversation r names by its last response
+// (previousResponse), the limit r's own body has.
+func (s *Server) prevMost(r *http.Request) int64 {
+	if strings.HasPrefix(r.URL.Path, CodexPath+"/") {
+		return s.codexLimitOf()
+	}
+	return s.bodyLimitOf()
+}
+
 type requestLimits struct {
 	body        int64
 	readTimeout time.Duration
@@ -118,11 +128,18 @@ func (s *Server) readRequestBody(w http.ResponseWriter, r *http.Request, from pr
 		writeError(w, from, status, err.Error())
 		return nil, false
 	}
-	if err := bodyRoom.take(r.Context(), int64(len(body))); err != nil {
+	if err := bodyRoom.take(r.Context(), bodyCost(body)); err != nil {
 		writeError(w, from, http.StatusServiceUnavailable, err.Error())
 		return nil, false
 	}
 	holdBody(r.Context(), body)
+	// one model, and one of every other field, whoever reads it
+	// (body_names.go)
+	if once := onceNamed(body); !sameSlice(once, body) {
+		endHold(body)
+		holdBody(r.Context(), once)
+		return once, true
+	}
 	return body, true
 }
 
@@ -287,7 +304,11 @@ func readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limits reque
 	}
 	// text that isn't, as U+FFFD, before anything routes or forwards it
 	// (textBody, laincatx on X)
-	return textBody(r.Header, body), 0, nil
+	body = textBody(r.Header, body)
+	if err := tooManyValues(body, valuesMostOf(r)); err != nil {
+		return reject(http.StatusRequestEntityTooLarge, err)
+	}
+	return body, 0, nil
 }
 
 // sizedReadFirst is the most readSized sets aside before a byte has come:
@@ -303,14 +324,14 @@ const (
 	bodyChunksKept = 64
 )
 
-var bodyChunks = sync.Pool{New: func() any {
+var bodyChunks = shelf.Of[[]byte]{New: func() *[]byte {
 	bodyChunksMade.Add(1)
 	b := make([]byte, bodyChunkSize)
 	return &b
 }}
 
-// bodyChunksMade counts the chunks bodyChunks has made. A collection
-// empties the pool, and a read after it makes its chunks again: a test
+// bodyChunksMade counts the chunks bodyChunks has made. Two collections
+// empty the shelf, and a read after them makes its chunks again: a test
 // tells those refills from the body's copies by it (#9746).
 var bodyChunksMade atomic.Uint64
 
@@ -322,7 +343,7 @@ func readChunked(r io.Reader) ([]byte, error) {
 	n := 0 // bytes in the last chunk
 	var err error
 	for err == nil {
-		c := bodyChunks.Get().(*[]byte)
+		c := bodyChunks.Get()
 		chunks = append(chunks, c)
 		for n = 0; n < len(*c) && err == nil; {
 			var k int

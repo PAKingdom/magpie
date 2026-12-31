@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/budget"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/usage"
@@ -583,7 +584,7 @@ func (s *Server) systemOne(ctx context.Context, p provider.Provider, model strin
 	case err != nil:
 		rec.Status, rec.Error, out = http.StatusBadGateway, err.Error(), err
 	case status >= 300:
-		rec.Error = provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status)))
+		rec.Error = p.MaskError(provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status))))
 		out = decideRefused{errors.New(nameOnce(p, rec.Error)), status, header, b}
 	default:
 		var use struct {
@@ -598,7 +599,7 @@ func (s *Server) systemOne(ctx context.Context, p provider.Provider, model strin
 	}
 	rec.Millis = time.Since(start).Milliseconds()
 	s.keepDecide(ctx, p, &rec, d)
-	usage.Append(rec)
+	budget.Append(rec)
 	if out != nil {
 		return nil, out
 	}
@@ -773,7 +774,11 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 			writeError(w, provider.Chat, http.StatusNotFound, unknownModel(r, q.Model, ""))
 			return
 		}
-		writeError(w, provider.Chat, status, err.Error())
+		msg := err.Error()
+		if name, off := disabledGroupOf(q.Model); off {
+			msg = groupSwitchedOff(r, name, q.Model)
+		}
+		writeError(w, provider.Chat, status, msg)
 		return
 	} else if ok {
 		s.serveDecisionGroup(w, r, body, q.Model, g, ms)
@@ -820,6 +825,7 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 		writeError(w, provider.Chat, st, msg)
 		return
 	}
+	body = heldBody(r, p, provider.Chat, model, body)
 	// audio goes only to a model that reads it (#7790): any other is
 	// told so, never asked the question without what it was about
 	if audio, msg := systemOneAudio(body); msg != "" {
@@ -1377,7 +1383,7 @@ func withGeminiEffortFor(body []byte, model, effort string, efforts []string) []
 // ("provider/model:low+high") is bounded by those instead. They bound what the candidate is asked for
 // (withinLevels): the agent, a model's suffix or the turn's pick asking
 // for a level the group doesn't offer is sent the nearest it does (#671).
-func groupLevels(g provider.Group, ms []provider.Member, c candidate) []string {
+func groupLevels(g provider.Group, ms []provider.Member, c *candidate) []string {
 	if len(c.levels) > 0 {
 		// the member's own (Member.Levels): the agent picked among the
 		// group's, and this member is sent the nearest of those it was
@@ -1416,16 +1422,27 @@ func withinLevels(want string, levels []string) string {
 // relay's) would be sent an effort no API of theirs takes. A member whose
 // levels aren't known is asked high, as one is for any level
 // (fitLevel). Any other effort goes as it is.
-func persistentFor(proto provider.Protocol, body []byte, levels []string) []byte {
-	if proto != provider.Responses || slices.Contains(levels, provider.PersistentEffort) {
+//
+// bound are the levels the group offers the member where the user named
+// them (groupLevels): Persistent is none of them, so every member, one
+// that has it too, is sent the strongest of them at the level its model
+// has nearest (zyh6036 on X: a group named low to high sent Codex's
+// Persistent at max). The bound before it (withinLevels) doesn't see
+// "disabled", the Responses word, as a level.
+func persistentFor(proto provider.Protocol, body []byte, levels, bound []string) []byte {
+	if proto != provider.Responses || len(bound) == 0 && slices.Contains(levels, provider.PersistentEffort) {
 		return body
 	}
 	if e := agentEffort(proto, body); e != "disabled" && e != provider.PersistentEffort {
 		return body
 	}
 	top := "high"
-	if own := slices.DeleteFunc(slices.Clone(levels), func(l string) bool { return l == "ultra" }); len(own) > 0 {
+	own := slices.DeleteFunc(slices.Clone(levels), func(l string) bool { return l == "ultra" || l == provider.PersistentEffort })
+	if len(own) > 0 {
 		top = fitEffort("max", own)
+	}
+	if len(bound) > 0 {
+		top = fitLevel(fitEffort(provider.PersistentEffort, bound), own)
 	}
 	return withEffort(proto, body, top)
 }

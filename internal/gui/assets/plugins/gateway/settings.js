@@ -423,7 +423,7 @@ function renderMTLS(s) {
 // CA's row saves it to Downloads, and the rows under it say how another
 // computer fetches and trusts it. Asked of its own route (https.go), as
 // Browser access is.
-let httpsState = null, httpsAsking = false;
+let httpsState = null, httpsAsking = false, httpsDrawn = "";
 // the Network part shown, however it came to show (a tab, a key, a link
 // to one of its rows), asks for the rows it holds
 {
@@ -456,11 +456,19 @@ function renderHTTPS(s, asked) {
   const wanted = s && (s.lan || s.onNetwork || s.https || (view === "settings" && !$("#setPage-network")?.hidden));
   if (!asked && wanted && !httpsAsking && (!httpsState || !httpsState.on !== !s.https)) {
     httpsAsking = true;
-    api("settings/https").then((h) => { httpsState = h; }, () => {}).finally(() => { httpsAsking = false; renderHTTPS(prefs, true); });
+    const p = api("settings/https").then((h) => { httpsState = h; }, () => {}).finally(() => { httpsAsking = false; renderHTTPS(prefs, true); });
+    // Network opened first shows with its HTTPS rows (setHold in app.js)
+    if (setTab === "network") setHold(p);
   }
   const h = httpsState;
   if (!s || !h) return void box.replaceChildren();
   const far = s.lan || s.onNetwork;
+  // the same rows stay: each search that shows or hides the part comes here,
+  // and rows drawn anew had it search again. An answer always draws, as a
+  // switch turned down goes back
+  const says = JSON.stringify([document.documentElement.lang, !!far, lanSelectedURL, h]);
+  if (!asked && says === httpsDrawn && box.firstChild) return;
+  httpsDrawn = says;
   const post = (what, body) => writingPrefs(api("settings/https" + what, body))
     .then((nh) => {
       httpsState = nh; renderHTTPS(prefs, true);
@@ -572,15 +580,17 @@ try { lanWant = localStorage.getItem("magpie.lanAddress") || ""; } catch {}
 // there: the line says how to get it there (mtoolstec on X wanted
 // http://192.168.0.100:3425/v1 and was offered the domain and the
 // container bridge's 172.28.3.65).
-function lanShown(urls, container, bridge, lazy = {}) {
+function lanShown(urls, container, bridge, lazy = {}, shared = urls.length > 0 || !!bridge) {
   if (lazy.url && !lazy.box) {
     const port = lazyPort();
     return { urls, others: [], head: t("LazyCat"),
       sub: t("Only devices with the LazyCat client reach this address. For other devices to use the box’s LAN IP on port {port}, forward port {port} to Magpie in LazyCat’s LAN port forwarding app", { port }) };
   }
   const others = bridge ? [bridge] : [];
-  // shared (an address to offer), the page's own reaches the gateway too
-  const here = (urls.length || bridge) && pageAt(urls);
+  // shared (an address to offer, or shared with no network address listed:
+  // the page's port still hands client routes to the gateway via onePort),
+  // the page's own reaches the gateway too (#10974)
+  const here = shared && pageAt(urls);
   if (!container) {
     const near = here ? [here, ...urls.filter((u) => u !== here)] : urls;
     return { urls: [...near, ...others.filter((u) => !near.includes(u))], others, sub: "", here };
@@ -610,9 +620,10 @@ function pageAt(urls) {
 function gwShown(g) {
   return web && g.publicURL || gwLAN(g).here || g.url;
 }
-// setGw: Settings' read (/api/settings) as the gateway's (providers')
+// setGw: Settings' read (/api/settings) as the gateway's (providers'),
+// whose lan is true too when MAGPIE_ADDR puts it on the network
 function setGw(s) {
-  return { ...s, url: s.gateway, container: s.lanContainer, containerHost: s.lanContainerHost, lazyCat: s.lanLazyCat, lazyCatBox: s.lanLazyCatBox };
+  return { ...s, lan: !!(s.lan || s.onNetwork), url: s.gateway, container: s.lanContainer, containerHost: s.lanContainerHost, lazyCat: s.lanLazyCat, lazyCatBox: s.lanLazyCatBox };
 }
 // setGwShown: gwShown for Settings' read, About's Gateway URL
 function setGwShown(s) {
@@ -623,7 +634,7 @@ function setGwShown(s) {
 // containers reach it
 function gwLAN(g) {
   return lanShown(g?.lan && g.lanURLs || [], !!g?.container, g?.lan && g.containerHost || "",
-    { url: g?.lazyCat || "", box: !!g?.lazyCatBox });
+    { url: g?.lazyCat || "", box: !!g?.lazyCatBox }, !!g?.lan);
 }
 // lazyPort: the gateway's port, for the LazyCat line: its listen address'
 // (bootPrefs or Settings' gateway), 3425 when it names none
@@ -653,8 +664,16 @@ function pubWho(s) {
   return addrWho({ url: s.gateway, publicURL: s.publicURL, publicKind: s.publicKind, lanPublic: s.lanPublic, lazyCat: s.lanLazyCat }, s.publicURL,
     s.lanContainerHost ? [s.lanContainerHost] : []);
 }
-// gwFar: where other machines reach the gateway, for the sidebar and the
-// key page: other containers' address only when there is no other
+// lanFar: those of lanShown's addresses a person on another computer opens,
+// for a link given to them (the join page's, the key page's): not one only
+// this host reaches (the Docker bridge its other containers use), and none
+// in a container looked at from its own host, which knows only its own.
+function lanFar({ urls, others, here, head }, container) {
+  return container && !here && !head ? [] : urls.filter((u) => !others.includes(u));
+}
+
+// gwFar: where other machines reach the gateway, for the sidebar: other
+// containers' address only when there is no other
 function gwFar(g) {
   const { urls, others } = gwLAN(g), far = urls.filter((u) => !others.includes(u));
   return far.length ? far : urls;
@@ -674,7 +693,7 @@ function sideLAN(g) {
 // Settings' MCP server addresses said 127.0.0.1 on a server)
 function mcpFar(s) {
   const g = setGw(s);
-  const url = s.lan ? sideLAN(g) : web && s.publicURL;
+  const url = g.lan ? sideLAN(g) : web && s.publicURL;
   return url && { url, who: addrWho(g, url, gwLAN(g).others) };
 }
 // mcpLan: whether Settings' MCP servers are shown at the far address: the
@@ -706,7 +725,7 @@ function mcpRows(s, box) {
     r.id = id;
     box.append(r);
   };
-  mcpRow("visionMcpRow", "/mcp/magpie/vision", t("Image recognition MCP server"), t("Agents can add image recognition as an MCP server (Streamable HTTP) with one analyze_image tool, which reads an image with the Image recognition model from a file path, a URL or a data URL. From another computer, send a gateway key as Authorization: Bearer <key> and the image as a URL or data URL."));
+  mcpRow("visionMcpRow", "/mcp/magpie/vision", t("Image recognition MCP server"), t("Agents can add image recognition as an MCP server (Streamable HTTP). Its analyze_image tool reads an image with the Image recognition model from a file path, a URL or a data URL; read_video gives an agent on this computer a video file as frames and sound. From another computer, send a gateway key as Authorization: Bearer <key> and the image as a URL or data URL."));
   mcpRow("imageMcpRow", "/mcp/magpie/image", t("Image generation MCP server"), t("Agents can add image generation as an MCP server (Streamable HTTP) with generate_image, generate_video and generation_result tools, which draw with the Image generation model. An image comes back in the answer and at a URL kept for an hour, a video at a URL; nothing is saved in the agent's project. From another computer, send a gateway key as Authorization: Bearer <key>."));
 }
 // the line was drawn from boot.js before this script came
@@ -789,6 +808,16 @@ function renderKeyHere(s) {
   if (s.localKey) $("#netMore").open = true;
 }
 
+// lanHeld holds the share switch of a gateway MAGPIE_ADDR puts on the
+// network, and is what turns it off instead.
+function lanHeld(s, choice) {
+  for (const b of choice.querySelectorAll("button")) b.disabled = true;
+  const port = (s.addrEnv || "").split(":").pop() || String(s.port || 3425);
+  return s.inContainer
+    ? t("MAGPIE_ADDR={addr} listens on every address in this container: publish the port as -p 127.0.0.1:{port}:{port} to keep the gateway on this computer", { addr: s.addrEnv, port })
+    : t("MAGPIE_ADDR={addr} has the gateway listen on the network whatever is set here: set it to 127.0.0.1:{port}, or unset it, and restart magpie to keep the gateway on this computer", { addr: s.addrEnv, port });
+}
+
 function renderLAN(s) {
   renderTunnels(s);
   renderKeyHere(s);
@@ -815,24 +844,28 @@ function renderLAN(s) {
     .catch((e) => { status(t(e.message), "err"); renderSettings(); });
   // MAGPIE_ADDR on the network (Docker's image, a service that carried
   // it) listens there whatever the switch says: the row says it is on, and
-  // what turns it off (rael_tao on X: Off, and still [::] after a restart)
+  // what turns it off (rael_tao on X: Off, and still [::] after a restart).
+  // The address and the join password follow as when it is shared: other
+  // computers reach it all the same (corndogjpn2 on X)
   if (s.onNetwork && !s.lan) {
-    const port = (s.addrEnv || "").split(":").pop() || String(s.port || 3425);
     const on = segs([["off", t("Off")], ["on", t("On")]], "on", () => {});
-    for (const b of on.querySelectorAll("button")) b.disabled = true;
-    row(t("Share on local network"), s.inContainer
-      ? t("MAGPIE_ADDR={addr} listens on every address in this container: publish the port as -p 127.0.0.1:{port}:{port} to keep the gateway on this computer", { addr: s.addrEnv, port })
-      : t("MAGPIE_ADDR={addr} has the gateway listen on the network whatever is set here: set it to 127.0.0.1:{port}, or unset it, and restart magpie to keep the gateway on this computer", { addr: s.addrEnv, port }), "", on);
-    return;
-  }
-  row(t("Share on local network"), t("Agents on other computers on this network, or through a tunnel to this one such as Cloudflare Tunnel, can use magpie’s models with a gateway key from Gateway"), "",
+    row(t("Share on local network"), lanHeld(s, on), "", on);
+  } else row(t("Share on local network"), t("Agents on other computers on this network, or through a tunnel to this one such as Cloudflare Tunnel, can use magpie’s models with a gateway key from Gateway"), "",
     segs([["off", t("Off")], ["on", t("On")]], s.lan ? "on" : "off", (v) => set({ on: v === "on" })));
-  if (!s.lan) return;
-  const { urls, others, sub, head, here } = lanShown(s.lanURLs || [], s.lanContainer, s.lanContainerHost,
-    { url: s.lanLazyCat || "", box: !!s.lanLazyCatBox });
+  if (!s.lan && !s.onNetwork) return;
+  const lan = lanShown(s.lanURLs || [], s.lanContainer, s.lanContainerHost,
+    { url: s.lanLazyCat || "", box: !!s.lanLazyCatBox }, true);
+  const { urls, others, sub, head, here } = lan;
+  // the join link is for another computer: the address picked, or, with one
+  // only this host reaches picked (the Docker bridge its other containers
+  // use), one the others do; "" when none is known
+  const joinURLs = lanFar(lan, s.lanContainer);
+  const joinAt = () => joinURLs.includes(lanSelectedURL) ? lanSelectedURL : joinURLs[0] || "";
   if (!urls.length) row(t("Address"), t("This computer has no local network address right now"), "");
   else {
-    lanSelectedURL = urls.includes(lanWant) ? lanWant : urls[0];
+    // MAGPIE_PUBLIC_URL is the address given out until another is picked,
+    // as in Connect
+    lanSelectedURL = [lanWant, s.publicURL].find((u) => u && urls.includes(u)) || urls[0];
     // an interface can hold an internet address (an ISP's static one, a
     // VPN's): the gateway answers there too, so the row says so
     const far = new Set(s.lanPublic || []);
@@ -847,7 +880,7 @@ function renderLAN(s) {
         if (address.classList.contains("open")) return closeProtoMenu();
         const suffix = lanProtocol === "openai" ? "/v1" : "";
         openProtoMenu(address, urls.map((u) => ({ v: u, name: u + suffix, note: far.has(u) ? t("On the internet") : others.includes(u) ? t("Other containers on this host") : u === s.lanLazyCat ? t("LazyCat client") : u === here ? t("Where this page was opened") : "" })), lanSelectedURL,
-          (v) => { lanSelectedURL = lanWant = v; keepPick("magpie.lanAddress", v); update(); renderSideGw(); }, "Address", "lan-address-menu");
+          (v) => { lanSelectedURL = lanWant = v; keepPick("magpie.lanAddress", v); update(); joinLink(s, box, joinAt()); renderSideGw(); }, "Address", "lan-address-menu");
       };
     }
     const copyControl = el("span", "lan-copy");
@@ -876,6 +909,7 @@ function renderLAN(s) {
   }
   if (sub) row(head || t("In a container"), sub, "").classList.add("lan-container");
   renderJoin(s, box);
+  if (urls.length) joinLink(s, box, joinAt());
 }
 
 // renderJoin: Join with a password (EV_John_Liu on X), under the shared
@@ -918,15 +952,24 @@ function renderJoin(s, box) {
   }
   r.append(who, val);
   box.append(r);
-  if (!s.joinOn || !lanSelectedURL) return;
-  const link = lanSelectedURL + "/join";
+}
+// joinLink: the join link's row, under the password, at url. With no url
+// others reach, a link would be one they can't open (http://172.17.0.1:3425/join
+// copied to a colleague): the row says where they open it instead.
+function joinLink(s, box, url) {
+  const was = box.querySelector(".join-link-row");
+  if (!s.joinOn) return was?.remove();
+  const link = url + "/join";
   const lr = el("div", "row pref join-link-row");
   const lw = el("div", "who");
   lw.append(el("div", "name", t("Join link")));
-  const lv = el("div", "val");
-  lv.append(el("code", "", link), copyBtn(link, t("Join link")));
-  lr.append(lw, lv);
-  box.append(lr);
+  lr.append(lw);
+  if (url) {
+    const lv = el("div", "val");
+    lv.append(el("code", "", link), copyBtn(link, t("Join link")));
+    lr.append(lv);
+  } else lw.append(el("div", "sub say", t("Other devices open it at the host’s own address, which MAGPIE_PUBLIC_URL puts here")));
+  if (was) was.replaceWith(lr); else box.append(lr);
 }
 
 // renderWebPage: Browser access, the app's own page served to a browser
@@ -937,6 +980,9 @@ function renderJoin(s, box) {
 // browser without it gets nothing. The app's windows alone draw it; a
 // browser on the page can't turn it off under itself.
 let webPageState = null, webPagePort = null;
+// Network and sharing opened first shows with the rows its reads bring in
+// (setHold in app.js): Browser access or the passkeys, and Another magpie
+const netHold = (p) => setTab === "network" ? setHold(p) : p;
 // Each draw asks again, as a port another program held can come free; the
 // answer draws without asking.
 function renderWebPage(asked) {
@@ -945,10 +991,10 @@ function renderWebPage(asked) {
   head.hidden = box.hidden = web;
   // in a browser on the page, its passkeys stand in its place (passkeys.js)
   if (web) {
-    if (!asked) window.renderPasskeys ? renderPasskeys() : import(new URL("passkeys.js", document.baseURI).href).then(() => renderPasskeys(), () => {});
+    if (!asked) netHold(window.renderPasskeys ? renderPasskeys() : import(new URL("passkeys.js", document.baseURI).href).then(() => renderPasskeys(), () => {}));
     return;
   }
-  if (!asked) api("web-page").then((r) => { webPageState = r; renderWebPage(true); }).catch(() => {});
+  if (!asked) netHold(api("web-page").then((r) => { webPageState = r; renderWebPage(true); }).catch(() => {}));
   const s = webPageState;
   if (!s) return;
   const set = (body) => writingPrefs(api("web-page", body))
@@ -1033,7 +1079,7 @@ function renderRemote(asked) {
   if (!box) return;
   head.hidden = box.hidden = web;
   if (web) return;
-  if (!asked) api("remote").then((r) => { remoteState = r; renderRemote(true); }).catch(() => {});
+  if (!asked) netHold(api("remote").then((r) => { remoteState = r; renderRemote(true); }).catch(() => {}));
   const s = remoteState;
   if (!s) return;
   const row = (name, ...tools) => {

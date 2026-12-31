@@ -65,7 +65,11 @@ func liveOfInflight(f *inflight) *liveRow {
 }
 
 // observe counts one write to the agent and tells its route.
-func (l *liveRow) observe(p []byte) {
+func (l *liveRow) observe(p []byte) { l.observeWord(p, streamWord{}) }
+
+// observeWord is observe for a write that may be a word; w is the zero one
+// when it isn't.
+func (l *liveRow) observeWord(p []byte, w streamWord) {
 	if l == nil || len(p) == 0 {
 		return
 	}
@@ -77,7 +81,11 @@ func (l *liveRow) observe(p []byte) {
 		l.contentAt = now
 	}
 	was := l.counter.total
-	l.counter.add(p)
+	if w.b != nil {
+		l.counter.addWord(w)
+	} else {
+		l.counter.add(p)
+	}
 	if l.counter.total > was && now > 0 {
 		if l.firstAt == 0 {
 			l.firstAt = now
@@ -134,6 +142,18 @@ func (l *liveRow) totals() (bytes, content, contentAt int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.bytes, l.counter.total, l.contentAt
+}
+
+// tokens is the reply's content so far as output tokens, at its model's
+// learned rate: 0 before it has one, or before content (liveRates).
+func (l *liveRow) tokens() int64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	content, provider, model := l.counter.total, l.provider, l.model
+	l.mu.Unlock()
+	return int64(liveRates.estimate(provider, model, content))
 }
 
 // routed names the provider and model of the try about to answer: after a

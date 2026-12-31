@@ -24,7 +24,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -41,20 +43,9 @@ func dashScopeDraws(p provider.Provider, model string) bool {
 		m == "z-image" || strings.HasPrefix(m, "z-image-"))
 }
 
-// dashScopeRoot is the host's root the native API is under: the base given
-// with its compatible-mode, Anthropic or native path cut off.
-func dashScopeRoot(p provider.Provider) string {
-	base := strings.TrimRight(p.Base(provider.Chat), "/")
-	if base == "" {
-		base = strings.TrimRight(p.Base(provider.Anthropic), "/")
-	}
-	for _, cut := range []string{"/compatible-mode/", "/apps/", "/api/v1"} {
-		if i := strings.Index(base, cut); i >= 0 {
-			return base[:i]
-		}
-	}
-	return base
-}
+// dashScopeRoot is the host's root the native API is under
+// (provider.Provider.DashScopeRoot).
+func dashScopeRoot(p provider.Provider) string { return p.DashScopeRoot() }
 
 // dashScopeSize is size as DashScope takes it, W*H, or "" for the model's
 // own pick. A ratio is an error saying what to send instead.
@@ -68,6 +59,10 @@ func dashScopeSize(size string) (string, error) {
 	}
 	return strings.ReplaceAll(strings.ToLower(size), "x", "*"), nil
 }
+
+// dashScopeOwn are the parameters Model Studio documents for its image
+// models that a caller of OpenAI's shape can only send beside OpenAI's.
+var dashScopeOwn = []string{"watermark", "negative_prompt", "prompt_extend", "seed"}
 
 // dashScopeBody is d as the multimodal-generation API takes it.
 func dashScopeBody(model string, d drawing) ([]byte, error) {
@@ -88,14 +83,11 @@ func dashScopeBody(model string, d drawing) ([]byte, error) {
 	content = append(content, map[string]string{"text": d.Prompt})
 	// no watermark unless the caller asks for one (watermark: true)
 	params := map[string]any{"watermark": false}
-	if v, ok := d.Extra["watermark"]; ok {
-		if d.Form {
-			v = formValue("watermark", v, nil)
-		}
-		if on, isBool := v.(bool); isBool {
-			params["watermark"] = on
-		}
+	own := d.fieldsWhere(func(k string) bool { return slices.Contains(dashScopeOwn, k) })
+	if _, isBool := own["watermark"].(bool); !isBool {
+		delete(own, "watermark")
 	}
+	maps.Copy(params, own)
 	if d.N > 1 {
 		params["n"] = d.N
 	}

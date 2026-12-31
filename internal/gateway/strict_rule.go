@@ -36,5 +36,14 @@ func strictMembers(g provider.Group, h *RuleHit, ms []provider.Member) []provide
 		}
 		allowed = g.Members[:1]
 	}
-	return slices.DeleteFunc(slices.Clone(ms), func(m provider.Member) bool { return !slices.Contains(allowed, m.ID) })
+	// Each expanded model belongs to its first allowed target only.
+	// Use that location's path and order even when the model was
+	// encountered earlier under a different subgroup.
+	remaining := slices.Clone(ms)
+	var out []provider.Member
+	for _, id := range allowed {
+		out = append(out, membersNamed(id, remaining)...)
+		remaining = slices.DeleteFunc(remaining, func(m provider.Member) bool { return named(m, id) })
+	}
+	return out
 }

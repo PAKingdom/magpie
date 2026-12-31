@@ -18,7 +18,7 @@ const { reach, openPart } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
-function serve(lang, sync, imported) {
+function serve(lang, sync, imported, drops, dropFails) {
   const settings = {
     theme: "light", lang, tray: "panel", version: "test", dir: "/tmp/magpie",
     gateway: "http://127.0.0.1:3425", visionModels: [], imageGenModels: [],
@@ -36,6 +36,10 @@ function serve(lang, sync, imported) {
     if (pathname === "/api/groups") return json({ groups: [], models: [] });
     if (pathname === "/api/plugins") return json({ plugins: [] });
     if (pathname === "/api/davsync") return json(sync);
+    if (pathname === "/api/davsync/forget-picks") {
+      drops?.push(request.postDataJSON());
+      return dropFails ? route.fulfill({ status: 400, json: { error: dropFails } }) : json({ ...sync, signIn: undefined });
+    }
     if (pathname === "/api/backup/import") return json(imported);
     if (pathname.startsWith("/api/")) return json({});
     const file = path.join(assets, pathname === "/" ? "index.html" : pathname);
@@ -46,8 +50,8 @@ function serve(lang, sync, imported) {
 
 const words = {
   en: { sync: "Your synced settings use Claude, Cursor, which isn't signed in on this computer. Sync carries settings, not sign-ins", backup: "This backup's settings use Claude, Cursor, which isn't signed in on this computer. A backup carries settings, not sign-ins", added: "Plugins added: ", failed: "Couldn't add the plugin github:x/y: " },
-  zh: { sync: "同步过来的设置用到了 Claude, Cursor，但本机尚未登录。同步只带设置", backup: "这份备份的设置用到了 Claude, Cursor，但本机尚未登录。备份只带设置", added: "已添加插件：", failed: "无法添加插件 github:x/y：" },
-  "zh-TW": { sync: "同步過來的設定用到了 Claude, Cursor，但本機尚未登入。同步只帶設定", backup: "這份備份的設定用到了 Claude, Cursor，但本機尚未登入。備份只帶設定", added: null, failed: null },
+  zh: { sync: "同步的设置使用了 Claude, Cursor，但本机未登录。同步只包含设置", backup: "这份备份的设置用到了 Claude, Cursor，但本机尚未登录。备份只带设置", added: "已添加插件：", failed: "无法添加插件 github:x/y：" },
+  "zh-TW": { sync: "同步的設定使用了 Claude, Cursor，但本機未登入。同步只包含設定", backup: "這份備份的設定用到了 Claude, Cursor，但本機尚未登入。備份只帶設定", added: null, failed: null },
   ja: { sync: "同期した設定は Claude, Cursor を使っていますが、このコンピュータではまだサインインしていません。", backup: "このバックアップの設定は Claude, Cursor を使っていますが、このコンピュータではまだサインインしていません。", added: "追加したプラグイン：", failed: "プラグイン github:x/y を追加できませんでした：" },
   de: { sync: "Deine synchronisierten Einstellungen nutzen Claude, Cursor, auf diesem Computer aber nicht angemeldet.", backup: "Die Einstellungen dieser Sicherung nutzen Claude, Cursor, auf diesem Computer aber nicht angemeldet.", added: "Hinzugefügte Erweiterungen: ", failed: "Die Erweiterung github:x/y konnte nicht hinzugefügt werden: " },
 };
@@ -59,8 +63,8 @@ const imported = { Added: 3, Replaced: 0, Profiles: 0, Agents: 0, NeedKey: ["Acm
 // time stays on the computer it came from; the sync names it here.
 const stayWords = {
   en: "MiniMax Code, Qoder: signed in on another computer and not synced",
-  zh: "MiniMax Code, Qoder：在另一台电脑上登录，不会同步过来",
-  "zh-TW": "MiniMax Code, Qoder：在另一台電腦上登入，不會同步過來",
+  zh: "MiniMax Code, Qoder 已在另一台电脑上登录，同一时间只能在一台电脑上使用，因此不会同步",
+  "zh-TW": "MiniMax Code, Qoder 已在另一台電腦上登入，同一時間只能在一台電腦上使用，因此不會同步",
   ja: "MiniMax Code, Qoder：別のコンピューターでサインインしていて、同期されません。",
   de: "MiniMax Code, Qoder: auf einem anderen Computer angemeldet und nicht synchronisiert",
 };
@@ -165,4 +169,85 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       });
     }
   }
+}
+
+// CyberCaius on Discord: the subscription was removed on every computer,
+// and its settings stayed in the sync with no row under Providers to remove
+// them from. The line has a button for it, which asks first.
+const dropWords = {
+  en: ["Remove these settings…", "Remove the settings of Claude, Cursor?", "The models picked for Claude, Cursor and its other settings are removed here", "Remove settings", "Cancel"],
+  zh: ["移除这些设置…", "移除 Claude, Cursor 的设置？", "将移除 Claude, Cursor 已选的模型和其他设置", "移除设置", "取消"],
+  "zh-TW": ["移除這些設定…", "移除 Claude, Cursor 的設定？", "將移除 Claude, Cursor 已選的模型和其他設定", "移除設定", "取消"],
+  ja: ["この設定を削除…", "Claude, Cursor の設定を削除しますか？", "Claude, Cursor で選んだモデルとその他の設定を", "設定を削除", "キャンセル"],
+  de: ["Diese Einstellungen entfernen…", "Einstellungen von Claude, Cursor entfernen?", "Die für Claude, Cursor gewählten Modelle", "Einstellungen entfernen", "Abbrechen"],
+  ko: ["이 설정 제거…", "Claude, Cursor 설정을 제거할까요?", "Claude, Cursor에서 고른 모델과 그 밖의 설정을", "설정 제거", "취소"],
+};
+
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: the settings of a subscription not signed in here are removed when asked`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const open = async (lang, width, extra, drops, fails) => {
+      const page = await (await browser.newContext({ viewport: { width, height: 800 }, reducedMotion: "reduce" })).newPage();
+      page.errors = [];
+      page.on("pageerror", (e) => page.errors.push(e.message));
+      await page.route("**/*", serve(lang, { ...base, signIn: ["claude", "cursor"], ...extra }, imported, drops, fails));
+      page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
+      await page.goto("http://magpie.test/");
+      await page.locator("#prefs").click();
+      await openPart(page, "sync");
+      const line = page.locator("#syncList .row.pref").first().locator(".sync-sign-in");
+      await line.waitFor({ state: "visible" });
+      return { page, line };
+    };
+    const click = async (page, loc) => { await reach(page, loc); await loc.click(); };
+    for (const lang of Object.keys(dropWords)) {
+      for (const width of [1100, 420]) {
+        const [say, title, text, yes, no] = dropWords[lang];
+        const drops = [];
+        const { page, line } = await open(lang, width, {}, drops);
+        const drop = line.locator("button.sync-sign-in-drop");
+        assert.equal(await drop.textContent(), say);
+        await click(page, drop);
+        const dialog = page.locator("dialog.action-confirm");
+        await dialog.waitFor();
+        assert.equal(await dialog.locator("h2").textContent(), title);
+        assert.ok((await dialog.locator("p").textContent()).startsWith(text), `${lang}: ${await dialog.locator("p").textContent()}`);
+        const wide = await dialog.evaluate((d) => [...d.querySelectorAll("h2, p, button")].filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => e.textContent));
+        assert.deepEqual(wide, [], `${lang} ${width}px: cut off in the dialog`);
+        if (process.env.ARTIFACT_DIR) {
+          await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });
+          await page.screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${lang}-${width}-drop.png`) });
+        }
+        await click(page, dialog.locator("button", { hasText: no }));
+        await dialog.waitFor({ state: "detached" });
+        assert.equal(drops.length, 0, "Cancel removed the settings");
+        await click(page, drop);
+        await dialog.waitFor();
+        await click(page, dialog.locator("button", { hasText: yes }));
+        await line.waitFor({ state: "detached" });
+        assert.deepEqual(drops, [{ ids: ["claude", "cursor"] }]);
+        const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        assert.ok(over <= 0, `no sideways scroll: ${over}`);
+        assert.deepEqual(page.errors, []);
+        await page.close();
+      }
+    }
+    // a removal that fails says why, on the line
+    {
+      const { page, line } = await open("en", 900, {}, [], "Claude is used by a job");
+      await click(page, line.locator("button.sync-sign-in-drop"));
+      await click(page, page.locator("dialog.action-confirm button", { hasText: "Remove settings" }));
+      await page.waitForFunction(() => document.querySelector("#syncList .sync-sign-in")?.classList.contains("bad"));
+      assert.equal(await line.textContent(), "Claude is used by a job");
+      await page.close();
+    }
+    // a computer that follows the server would be given them again: no button
+    {
+      const { page, line } = await open("en", 900, { followServer: true }, []);
+      assert.equal(await line.locator("button").count(), 0);
+      await page.close();
+    }
+  });
 }

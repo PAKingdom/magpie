@@ -14,6 +14,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const plugin = { id: "agy-cli", pid: "agy-cli", name: "Antigravity (local agy CLI)", icon: "antigravity-color", spec: "@magpie-community/opencode-agy-cli-auth@0.1.153", models: 4, methods: [{ type: "oauth", label: "agy" }] };
@@ -47,8 +48,8 @@ function serve(lang, asked, signedIn) {
 // the sign-in's risk step, in each language's own words
 const L = {
   en: { risk: "Google may suspend an Antigravity account it sees used from another agent. Use one you can afford to lose.", anyway: "Sign in anyway" },
-  zh: { risk: "Google 可能封禁经其他 Agent 使用的 Antigravity 账号。请用丢了也不心疼的账号。", anyway: "仍然登录" },
-  "zh-TW": { risk: "Google 可能停權經其他 Agent 使用的 Antigravity 帳號。請用丟了也不心疼的帳號。" },
+  zh: { risk: "Google 可能封禁经其他 Agent 使用的 Antigravity 账号。请勿使用重要账号。", anyway: "仍然登录" },
+  "zh-TW": { risk: "Google 可能停權經其他 Agent 使用的 Antigravity 帳號。請勿使用重要帳號。" },
   ja: { risk: "Google は、他のエージェントから使われている Antigravity アカウントを停止することがあります。失っても困らないアカウントを使ってください。" },
   de: { risk: "Google kann ein Antigravity-Konto sperren, wenn es über einen anderen Agenten verwendet wird. Verwenden Sie eines, auf das Sie verzichten können." },
 };
@@ -72,7 +73,7 @@ async function open(browser, lang, asked, signedIn) {
 // steps aside while the sheet's head is in sight; otherwise it opens it
 async function addSheet(page) {
   await page.waitForFunction(() => typeof providers === "object" && providers);
-  if (await page.locator("#addSheet").isHidden()) await page.locator("#addProvider").click();
+  if (await page.locator("#addSheet").isHidden()) await openAdd(page);
   return page.locator("#addSheet");
 }
 

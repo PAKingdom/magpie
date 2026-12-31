@@ -5,7 +5,8 @@
 // known), with × that stops the download on the server; a download that
 // broke says so in plain words, in the reader's language, in the card,
 // with Try again, and × takes it away. The install that follows names the
-// same download. Find skills does the same under its line. In all five
+// same download (the market is the Skills tab's Discover part). Find
+// skills, in the library part, does the same under its line. In all five
 // languages, at 380 wide, in Chromium and WebKit. No backend: the API is
 // faked here, its answers as internal/gui/library.go and api.go's fail
 // give them.
@@ -17,6 +18,7 @@ const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const { I18N } = require("./strings.cjs").strings();
+const { skillSource } = require("./skill-find.cjs");
 const tr = (lang, s) => (lang === "en" ? s : I18N[lang][s]) || s;
 const HOME = "/Users/tester";
 const LANGS = process.env.LANGS?.split(",") || ["en", "zh", "zh-TW", "ja", "de"];
@@ -106,7 +108,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const plan = { check: [], probe: [], state: [] };
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, calls, plan, dl, held));
-      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "skills"); });
+      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "discover"); });
       t.after(async () => { for (const r of held.values()) r("cancelled"); await browser.close(); });
       await page.goto("http://magpie.test/?view=library");
       const view = page.locator("#view-library");
@@ -180,8 +182,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(calls.filter((c) => c[0] === "add"), [["add", "pdf", checks.at(-1)[2]]], "the install names its download");
       assert.equal(new Set(checks.map((c) => c[2])).size, 4, "a job named twice");
 
-      // Find skills: the download under its line, failed with Try again
-      const src = view.locator('input[data-lib="source"]');
+      // Find skills, in Discover: the download under the search, failed
+      // with Try again
+      const src = await skillSource(page);
       const box = view.locator(".lib-install .lib-dlbox");
       plan.probe.push("partway");
       await src.fill("acme/skills");

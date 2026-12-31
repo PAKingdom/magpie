@@ -12,6 +12,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { skillSource } = require("./skill-find.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/liuweifeng";
@@ -75,7 +76,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const open = async (lang, width, libTab) => {
       const posts = [];
       const ctx = await browser.newContext({ viewport: { width, height: 800 } });
-      await ctx.addInitScript((x) => { try { localStorage.setItem("magpie.libTab", x); } catch {} }, libTab);
+      // the install card and Add server are in the list parts, not the router part
+      await ctx.addInitScript((x) => { try { localStorage.setItem("magpie.libTab", x); localStorage.setItem("magpie.mcpPart", "servers"); localStorage.setItem("magpie.skillPart", "library"); } catch {} }, libTab);
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
@@ -90,7 +92,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       for (const width of [1100, 420]) {
         await t.test(`installing a skill, ${lang}, ${width}px`, async () => {
           const { ctx, page, posts } = await open(lang, width, "skills");
-          const src = page.locator('#view-library input[data-lib="source"]');
+          const src = await skillSource(page);
           await src.fill(probe.source);
           await src.press("Enter");
           const foot = page.locator("#view-library .lib-probefoot");
@@ -121,7 +123,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
     await t.test("All puts every agent back", async () => {
       const { ctx, page, posts } = await open("en", 1100, "skills");
-      const src = page.locator('#view-library input[data-lib="source"]');
+      const src = await skillSource(page);
       await src.fill(probe.source);
       await src.press("Enter");
       const foot = page.locator("#view-library .lib-probefoot");

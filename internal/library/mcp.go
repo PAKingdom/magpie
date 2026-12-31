@@ -23,11 +23,13 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/claudelock"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/imagemcp"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/tooldefaults"
 )
 
 // Server is one MCP server: a command magpie's agents start, or a URL they
@@ -47,6 +49,14 @@ type Server struct {
 	// names the server gives them, written in each agent's own way where
 	// it has one (mcp_tools_off.go)
 	DisabledTools []string `json:"disabledTools,omitempty"`
+	// ShownTools are the server's tools the user has its agents keep in
+	// front of their model whole, never behind a tool search, by the names
+	// the server gives them (nuzar_0 on X; mcp_tools_shown.go)
+	ShownTools []string `json:"shownTools,omitempty"`
+	// ToolDefaults are the arguments magpie fills in where a call leaves
+	// them out, by tool and argument (rigentei on X), for a call that goes
+	// through magpie: no agent has such a setting (mcp_tool_defaults.go)
+	ToolDefaults tooldefaults.Tools `json:"toolDefaults,omitempty"`
 	// OAuth is an OAuth app of the user's own that magpie signs in to the
 	// server as, for one whose sign-in doesn't let magpie register itself
 	// (GitHub's, 新v学员 on Discord). It is magpie's alone: the agents are
@@ -103,6 +113,10 @@ type Server struct {
 	// off, for a server that reads its project from the folder it is
 	// started in, or keeps a session's state (#4382, cuipengcx90).
 	Hub string `json:"hub,omitempty"`
+	// PassClient opts this server in to receiving _meta["magpie/client"]
+	// (the calling agent/client name, never workspace roots) on tools/call
+	// through the MCP router (#10906).
+	PassClient bool `json:"passClient,omitempty"`
 	// Note is the user's own word on what the server is for (youyo.p on
 	// Discord: with many of them, which is which). Only the library keeps
 	// it, and a sync carries it; no agent is given it (TestNoteNeverGiven).
@@ -134,6 +148,9 @@ type Server struct {
 	// the entry's own unit (callKeys), 0 for none: one the entry has
 	// otherwise is the user's, and stays (callTheirs)
 	callWrote float64
+	// directWrote are the tools magpie last declared whole in Pi's entry
+	// (piDirect), nil for none: a toolExposure otherwise is the user's
+	directWrote []string
 }
 
 // OAuthApp is an OAuth app made with a server's vendor, by the names
@@ -244,6 +261,11 @@ func (s *Server) check() error {
 			delete(s.Headers, k)
 		}
 	}
+	d, err := s.ToolDefaults.Clean()
+	if err != nil {
+		return fmt.Errorf("%s: %w", s.Name, err)
+	}
+	s.ToolDefaults = d
 	return s.checkAccounts()
 }
 
@@ -298,7 +320,7 @@ func piDirect(s *Server) []string {
 	if s.Name == HubEntry {
 		return s.direct
 	}
-	return ownDirect(s)
+	return shownDirect(s)
 }
 
 // ownDirect are the tools of magpie's own server s that are declared
@@ -323,9 +345,10 @@ const memoryKey = "magpie mcp memory"
 var memoryDirect = []string{"memory_search"}
 
 // piDirectBefore is whether old's toolExposure is one magpie wrote
-// before piDirect(s) grew: some of its tools, each "direct", and nothing
-// else (v0.1.4756 wrote publish_artifact alone). Anything else in it is
-// the user's.
+// before piDirect(s) changed: what it has down as written there
+// (directWrote), or, from before it kept that, some of today's tools, each
+// "direct", and nothing else (v0.1.4756 wrote publish_artifact alone).
+// Anything else in it is the user's.
 func piDirectBefore(s *Server, old map[string]any) bool {
 	if _, ok := old["exposure"]; ok {
 		return false
@@ -335,12 +358,47 @@ func piDirectBefore(s *Server, old map[string]any) bool {
 		return false
 	}
 	d := piDirect(s)
+	if directAre(ex, s.directWrote) {
+		return !directAre(ex, d)
+	}
 	for k, v := range ex {
 		if v != "direct" || !slices.Contains(d, k) {
 			return false
 		}
 	}
 	return len(ex) < len(d)
+}
+
+// directAre is whether ex, a toolExposure, declares just the tools of want
+// whole, and says nothing of any other.
+func directAre(ex map[string]any, want []string) bool {
+	if len(ex) != len(want) {
+		return false
+	}
+	for _, n := range want {
+		if ex[n] != "direct" {
+			return false
+		}
+	}
+	return true
+}
+
+// directWritten are the tools the entry magpie writes for s over old
+// declares whole by magpie's word: none where the toolExposure in it is the
+// user's.
+func (f *mcpFile) directWritten(s *Server, old map[string]any) []string {
+	if f.Format != fmtPiNative {
+		return nil
+	}
+	d := piDirect(s)
+	if len(d) == 0 {
+		return nil
+	}
+	ex, _ := old["toolExposure"].(map[string]any)
+	if piExposed(old) && !piDirectBefore(s, old) && (len(s.directWrote) == 0 || !directAre(ex, s.directWrote)) {
+		return nil
+	}
+	return slices.Sorted(slices.Values(d))
 }
 
 // ---- each agent's own format ----------------------------------------------
@@ -447,6 +505,13 @@ const (
 	// to remove them), a url streamable HTTP and legacy SSE unsupported
 	// (docs.antigma.ai, extend/mcp)
 	fmtAnte
+	// fmtDeepTutor is Open DeepTutor's data/user/settings/mcp.json in its
+	// runtime home, the deployment's own servers: servers of a type
+	// (stdio, sse or streamableHttp) with command/args/env or url/headers,
+	// and a tool_timeout in seconds, 1 to 600. One name or value its
+	// pydantic model refuses empties the whole file for it (DeepTutor
+	// v1.7.7 deeptutor/services/mcp/config.py load_mcp_config)
+	fmtDeepTutor
 )
 
 // mcpFile is the file an agent keeps its user-wide MCP servers in.
@@ -514,7 +579,7 @@ func (f *mcpFile) key() string {
 		return f.Key
 	}
 	switch f.Format {
-	case fmtOi:
+	case fmtOi, fmtDeepTutor:
 		return "servers"
 	case fmtCodex, fmtHermes, fmtGrok, fmtFreehand:
 		return "mcp_servers"
@@ -529,6 +594,15 @@ func (f *mcpFile) key() string {
 	}
 	return "mcpServers"
 }
+
+// deeptutorServerName is a server name DeepTutor takes
+// (services/mcp/config.py _SERVER_NAME_RE): one it refuses empties its
+// whole mcp.json, the user's own servers with it (load_mcp_config).
+var deeptutorServerName = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// errDeepTutorName is what the page says of a server whose name DeepTutor
+// can't take.
+var errDeepTutorName = errors.New("DeepTutor takes a server name that starts with a letter or digit, of at most 64 letters, digits, - and _")
 
 // supports says why the agent can't reach a server, or nil when it can.
 func (f *mcpFile) supports(s *Server) error {
@@ -562,6 +636,9 @@ func (f *mcpFile) supports(s *Server) error {
 	}
 	if f.Format == fmtDsh && s.Name != "" && !dshServerName.MatchString(s.Name) {
 		return errDshName
+	}
+	if f.Format == fmtDeepTutor && s.Name != "" && !deeptutorServerName.MatchString(s.Name) {
+		return errDeepTutorName
 	}
 	if f.Format == fmtPIDesktop {
 		if s.Name != "" && !piDesktopIDRe.MatchString(s.Name) {
@@ -784,37 +861,40 @@ func (f *mcpFile) startupBehind(s *Server, old map[string]any) bool {
 	return !isNumber(v, float64(s.StartupTimeout*f.startupPer()))
 }
 
-// timesWrote is what magpie last wrote in a server's entry of the timeouts it
-// keeps a record of: the startup timeout in seconds, and the agent's tool
-// timeout in its own unit (callKeys). One there
-// other than these is the user's.
-type timesWrote struct{ startup, call float64 }
+// entryWrote is what magpie last wrote in a server's entry of the fields it
+// keeps a record of: the startup timeout in seconds, the agent's tool
+// timeout in its own unit (callKeys), and the tools declared whole to Pi
+// (piDirect). One there other than these is the user's.
+type entryWrote struct {
+	startup, call float64
+	direct        []string
+}
 
-// withWrote is s with the timeouts magpie last wrote in its entry.
-func withWrote(s *Server, w timesWrote) *Server {
-	if s.startupWrote == w.startup && s.callWrote == w.call {
+// withWrote is s with what magpie last wrote in its entry.
+func withWrote(s *Server, w entryWrote) *Server {
+	if s.startupWrote == w.startup && s.callWrote == w.call && slices.Equal(s.directWrote, w.direct) {
 		return s
 	}
 	c := *s
-	c.startupWrote, c.callWrote = w.startup, w.call
+	c.startupWrote, c.callWrote, c.directWrote = w.startup, w.call, w.direct
 	return &c
 }
 
-// written is what of the timeouts magpie keeps a record of are its own in
+// written is what of the fields magpie keeps a record of are its own in
 // the entry it writes for s over old.
-func (f *mcpFile) written(s *Server, old map[string]any) timesWrote {
-	return timesWrote{f.startupWritten(s, old), f.callWritten(s, old)}
+func (f *mcpFile) written(s *Server, old map[string]any) entryWrote {
+	return entryWrote{f.startupWritten(s, old), f.callWritten(s, old), f.directWritten(s, old)}
 }
 
-// wroteOf is what a record by server, Startup's and Calls', says magpie
-// wrote in name's entry.
-func wroteOf(startup, calls map[string]float64, name string) timesWrote {
-	return timesWrote{startup[name], calls[name]}
+// wroteOf is what a record by server, Startup's, Calls' and Direct's, says
+// magpie wrote in name's entry.
+func wroteOf(startup, calls map[string]float64, direct map[string][]string, name string) entryWrote {
+	return entryWrote{startup[name], calls[name], direct[name]}
 }
 
-// splitWrote is w as the two records, Startup's and Calls', each nil for
-// none; a server with none is left out of each.
-func splitWrote(w map[string]timesWrote) (startup, calls map[string]float64) {
+// splitWrote is w as the three records, Startup's, Calls' and Direct's, each
+// nil for none; a server with none is left out of each.
+func splitWrote(w map[string]entryWrote) (startup, calls map[string]float64, direct map[string][]string) {
 	for k, v := range w {
 		if v.startup != 0 {
 			if startup == nil {
@@ -828,8 +908,14 @@ func splitWrote(w map[string]timesWrote) (startup, calls map[string]float64) {
 			}
 			calls[k] = v.call
 		}
+		if len(v.direct) > 0 {
+			if direct == nil {
+				direct = map[string][]string{}
+			}
+			direct[k] = v.direct
+		}
 	}
-	return startup, calls
+	return startup, calls, direct
 }
 
 // gooseOldTimeout is the timeout magpie wrote for every Goose server before
@@ -851,7 +937,7 @@ func (f *mcpFile) behind(s *Server, old map[string]any) bool {
 	if f.Format == fmtCodex && slices.ContainsFunc(codexRefused(s), func(k string) bool { _, ok := old[k]; return ok }) {
 		return true
 	}
-	if f.Format == fmtPiNative && old != nil && len(piDirect(s)) > 0 && (!piExposed(old) || piDirectBefore(s, old)) {
+	if f.Format == fmtPiNative && old != nil && (len(piDirect(s)) > 0 && !piExposed(old) || piDirectBefore(s, old)) {
 		return true
 	}
 	return old != nil && f.callBehind(s, old)
@@ -914,6 +1000,12 @@ var callKeys = map[mcpFormat]callKey{
 	// docs.antigma.ai extend/mcp: timeout, in milliseconds, how long one
 	// tool call may run (ten minutes when unset or 0)
 	fmtAnte: {key: "timeout", per: 1000},
+	// DeepTutor's tool_timeout, in seconds, how long one tool call may
+	// run: 30 unless set, 1 to 600, and a value past either end empties
+	// the whole file (services/mcp/config.py MCPServerConfig, manager.py
+	// call_tool), so magpie's own slow servers are given theirs, held to
+	// 600
+	fmtDeepTutor: {key: "tool_timeout", per: 1, most: 600, self: true},
 	// fx's operation_timeout_ms: how long a request may go without an
 	// answer, in milliseconds (mcp_host/config.zig idle_ms, five minutes
 	// unless set)
@@ -1341,6 +1433,24 @@ func (f *mcpFile) encode(s *Server) ordered {
 			add("args", list(s.Args))
 			optional("env", s.Env)
 		}
+	case fmtDeepTutor:
+		// as DeepTutor's own settings page saves one, the type named:
+		// stdio, sse or streamableHttp (services/mcp/config.py
+		// MCPServerConfig); never a null, which its model refuses
+		if s.Remote() {
+			t := "streamableHttp"
+			if s.Transport == "sse" {
+				t = "sse"
+			}
+			add("type", t)
+			add("url", s.URL)
+			optional("headers", s.Headers)
+		} else {
+			add("type", "stdio")
+			add("command", s.Command)
+			add("args", list(s.Args))
+			optional("env", s.Env)
+		}
 	case fmtLiveAgent:
 		// as LiveAgent's own MCP settings save one (K-brain's LiveServer,
 		// internal/mcp/live.go): on, stdio or http, args, env and headers
@@ -1750,6 +1860,29 @@ func (f *mcpFile) decode(name string, m map[string]any) (*Server, bool) {
 		} else {
 			local(str(m, "command"), m["args"], m["env"])
 		}
+	case fmtDeepTutor:
+		// the type DeepTutor works out (MCPServerConfig.resolved_type): the
+		// one named, else a command is stdio and a url SSE when it ends in
+		// /sse, streamable HTTP otherwise
+		t, u, c := str(m, "type"), strings.TrimSpace(str(m, "url")), strings.TrimSpace(str(m, "command"))
+		if t == "" {
+			switch {
+			case c != "":
+				t = "stdio"
+			case strings.HasSuffix(strings.TrimRight(u, "/"), "/sse"):
+				t = "sse"
+			case u != "":
+				t = "streamableHttp"
+			}
+		}
+		switch t {
+		case "stdio":
+			local(c, m["args"], m["env"])
+		case "sse":
+			remote("sse", u, m["headers"])
+		case "streamableHttp":
+			remote("http", u, m["headers"])
+		}
 	case fmtOpenClaw:
 		// streamable HTTP when the transport (or the type alias `openclaw
 		// mcp set` also takes) says so, else SSE: a url with no transport
@@ -2111,6 +2244,10 @@ var owned = map[mcpFormat][]string{
 	// description and oauth are the user's; a type or transport names
 	// only SSE to oi, which it refuses
 	fmtOi: {"type", "transport", "url", "headers", "command", "args", "env"},
+	// cwd, enabled, enabled_tools, disabled_tools, auth, catalog_entry,
+	// allow_private_network and a tool_timeout magpie didn't write are
+	// the user's, set in DeepTutor's settings
+	fmtDeepTutor: {"type", "url", "headers", "command", "args", "env"},
 	// enabled, and the id's description, docsUrl, cwd, timeoutMs,
 	// workspaceRoots, policy and auth, are the user's
 	fmtLiveAgent: {"transport", "url", "headers", "command", "args", "env"},
@@ -2210,7 +2347,8 @@ func (f *mcpFile) merged(s *Server, old map[string]any) ordered {
 			o = slices.DeleteFunc(o, func(e kv) bool { return e.k == "toolExposure" })
 		}
 	}
-	// a toolExposure magpie wrote before it named more tools is magpie's
+	// a toolExposure magpie wrote before its tools changed is magpie's, and
+	// goes when none is left to declare
 	ownExposure := f.Format == fmtPiNative && old != nil && piDirectBefore(s, old)
 	for i, e := range o {
 		if v, ok := old[e.k]; ok && !slices.Contains(mine, e.k) && !(ownExposure && e.k == "toolExposure") {
@@ -2231,7 +2369,7 @@ func (f *mcpFile) merged(s *Server, old map[string]any) ordered {
 		refused = codexRefused(s)
 	}
 	for _, k := range keys {
-		if slices.Contains(mine, k) || slices.ContainsFunc(o, func(e kv) bool { return e.k == k }) || slices.Contains(refused, k) {
+		if slices.Contains(mine, k) || slices.ContainsFunc(o, func(e kv) bool { return e.k == k }) || slices.Contains(refused, k) || ownExposure && k == "toolExposure" {
 			continue
 		}
 		o = append(o, kv{k, old[k]})
@@ -2295,12 +2433,7 @@ func (f *mcpFile) putEntry(s *Server, o ordered) error {
 		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
 			return err
 		}
-		if nf, err := os.OpenFile(f.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
-			_, werr := nf.WriteString("{}\n")
-			if err := errors.Join(werr, nf.Close()); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, fs.ErrExist) {
+		if err := appdir.WriteNew(f.Path, []byte("{}\n")); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 	}
@@ -2559,6 +2692,9 @@ type Found struct {
 	// (Codex's node_repl and cua_repl): it isn't one to bring in, and
 	// taking it out doesn't last.
 	Own bool `json:"own,omitempty"`
+	// different are the Others' servers, each with its agent, for the
+	// check (ScanFoundServer): the row is all there is of them
+	different []*Server
 }
 
 // appOwned is whether a server runs from inside the agent's own app
@@ -2635,6 +2771,8 @@ func foundServersOf(l *Library, targets []*Target) []Found {
 				f.Server.Agents = append(f.Server.Agents, t.Agent.ID)
 			default:
 				f.Others = append(f.Others, t.Agent.ID)
+				s.Agents = []string{t.Agent.ID}
+				f.different = append(f.different, s)
 			}
 		}
 	}

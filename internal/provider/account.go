@@ -107,6 +107,11 @@ type Account struct {
 	// the model it picks for the account (copilot_auto.go).
 	auto func(ctx context.Context) (copilotAutoSession, error)
 
+	// interactions is set on a Copilot account: whether its list names
+	// model on Copilot's Interactions API, asked of the list first when
+	// magpie hasn't read it since it started (CopilotInteractions).
+	interactions func(ctx context.Context, model string) bool
+
 	// retry is asked about a refusal the backend answered to a request for
 	// model: true when the account has put right what it names and the
 	// request is worth sending once more (a Factory org the server can't
@@ -115,11 +120,13 @@ type Account struct {
 	// unusable is set on a Copilot account: whether a model its list offers
 	// is one the account was refused (copilot_refused.go); and on a ZCode
 	// account on the Start Plan: whether it is one only the Coding Plan has.
+	// A pick of one isn't offered, unless the user typed it in (ByHand).
 	unusable func(model string) bool
-	// listedOnly is set on a ChatGPT account: the backend serves none of
-	// the models its list leaves out ("The 'gpt-5.5' model is not
-	// supported when using Codex with a ChatGPT account", #4772), so a
-	// pick the fetched list doesn't have isn't offered.
+	// listedOnly is set on a ChatGPT account: the backend refused a model
+	// its list had dropped ("The 'gpt-5.5' model is not supported when
+	// using Codex with a ChatGPT account", #4772), so a pick the fetched
+	// list doesn't have isn't offered, unless the user typed it in while
+	// the list lacked it (ByHand) or the list has it hidden (keptPick).
 	listedOnly bool
 	// explain adds what the user can do about a refusal the account's
 	// backend answered, "" when there is nothing to add (factory.go).
@@ -144,10 +151,10 @@ type Account struct {
 // Claude models on Chat and Anthropic's. nil is not known, and every API
 // the provider speaks may be tried. One the user set for the model
 // (SetModelAPI) is the only one.
-func (p Provider) APIs(model string) []Protocol { return p.apisAmong(p.Speaks(), model) }
+func (p *Provider) APIs(model string) []Protocol { return p.apisAmong(p.Speaks(), model) }
 
 // apisAmong is APIs with the protocols p speaks found already.
-func (p Provider) apisAmong(speaks []Protocol, model string) []Protocol {
+func (p *Provider) apisAmong(speaks []Protocol, model string) []Protocol {
 	// the one the user said it is asked on, whatever the list says
 	if proto, ok := p.apiSet(model); ok {
 		if proto, ok := p.modelAPIAmong(len(speaks), proto); ok {
@@ -159,7 +166,7 @@ func (p Provider) apisAmong(speaks []Protocol, model string) []Protocol {
 
 // ListedAPIs are the APIs model is served on as its vendor says, whatever
 // the user set: what APIs gives with nothing set (the editor's Auto).
-func (p Provider) ListedAPIs(model string) []Protocol {
+func (p *Provider) ListedAPIs(model string) []Protocol {
 	if p.IsPlugin() {
 		return p.pluginAPIs(model)
 	}
@@ -173,6 +180,16 @@ func (p Provider) ListedAPIs(model string) []Protocol {
 			}
 			return out
 		}
+	}
+	// Model Studio's Anthropic-compatible Messages API serves the models
+	// Alibaba deploys itself (kimi-k3.1-pro, glm-5.4), never those it
+	// forwards to their own vendor, named vendor/model (kimi/kimi-k3.1-pro,
+	// MiniMax/MiniMax-M4, ZHIPU/GLM-5.4): its docs give those on compatible
+	// mode's chat completions alone, and on Messages they are "does not
+	// exist" (#10597, flyyang100). The name goes out as it is either way:
+	// without its prefix it is Alibaba's own deployment, another model.
+	if p.Chat != "" && strings.Contains(model, "/") && p.DashScope() {
+		return []Protocol{Chat}
 	}
 	// the model Copilot's Auto picked may be one it lists for no picker
 	if p.ID == "copilot" {
@@ -231,7 +248,7 @@ func (p Provider) ListedAPIs(model string) []Protocol {
 
 // Sign authenticates a request to the provider, refreshing what needs it.
 // Plain providers get their key; accounts get the agent's tokens.
-func (p Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, body []byte) error {
+func (p *Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, body []byte) error {
 	if p.Account != nil && settings.AccountDiscoveryOff() && !p.publicAccount() {
 		return errAccountDiscoveryOff
 	}
@@ -245,6 +262,9 @@ func (p Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, b
 	// OpenCode's gateway routes nothing that names no session; the user's
 	// own header, below, still has the last word
 	OpenCodeSession(req.Header, req.URL.String())
+	// Command Code's Provider API requires a session id on every call
+	// (#10934); a conversation's is set before Sign, user headers after
+	CommandCodeSession(req.Header, *p, req.URL.String())
 	if p.IsVertex() {
 		// a Google token, which goes nowhere but the project's own address (a key,
 		// nowhere but where the provider is asked)
@@ -262,7 +282,14 @@ func (p Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, b
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 	}
-	for k, v := range AuthHeaders(p, proto) {
+	if p.IsCloudflareAI() {
+		// Workers AI is asked under an account, which its preset's address
+		// leaves to be found (cloudflare_ai.go)
+		if err := p.cloudflareAt(ctx, req); err != nil {
+			return err
+		}
+	}
+	for k, v := range AuthHeaders(*p, proto) {
 		req.Header.Set(k, v)
 	}
 	if proto == Gemini && p.Key != "" && p.geminiBearerAt(req.URL) {
@@ -335,11 +362,11 @@ func MergeList(h http.Header, name, add string) {
 
 // Retries is whether the account can mend a refusal (Retry), so the
 // refusal's body is worth reading before it is passed on.
-func (p Provider) Retries() bool { return p.Account != nil && p.Account.retry != nil }
+func (p *Provider) Retries() bool { return p.Account != nil && p.Account.retry != nil }
 
 // Retry is whether a request (sent) the backend refused with status and
 // body is worth sending once more, the account having mended what it named.
-func (p Provider) Retry(ctx context.Context, sent []byte, status int, body []byte) bool {
+func (p *Provider) Retry(ctx context.Context, sent []byte, status int, body []byte) bool {
 	if p.Account == nil || p.Account.retry == nil {
 		return false
 	}
@@ -348,7 +375,7 @@ func (p Provider) Retry(ctx context.Context, sent []byte, status int, body []byt
 
 // Explain is the error a refusal is passed on as: msg, with what the
 // user can do about it when the account knows.
-func (p Provider) Explain(msg string, status int, body []byte) string {
+func (p *Provider) Explain(msg string, status int, body []byte) string {
 	if hint := p.RefusalHint(status, body); hint != "" {
 		// a key at Anthropic's own API out of its organization's credit
 		// (anthropic_credit.go), or a ClinePass key Cline doesn't take
@@ -365,9 +392,14 @@ func (p Provider) Explain(msg string, status int, body []byte) string {
 }
 
 // Prepare adjusts a request body the way the backend wants it.
-func (p Provider) Prepare(body []byte) []byte {
+func (p *Provider) Prepare(body []byte) []byte {
 	if p.Account != nil && p.Account.body != nil {
-		return p.Account.body(body)
+		body = p.Account.body(body)
+		if p.Account.Agent == "codex" && p.Account.plugin == nil {
+			// Daybreak as the user set it, on what this account's list
+			// offers the model (codex_daybreak.go)
+			body = p.Account.withDaybreak(body)
+		}
 	}
 	return body
 }
@@ -427,7 +459,7 @@ func (w Words) String() string {
 func Excluded() []Exclusion {
 	var out []Exclusion
 	forgot := map[string]bool{}
-	for _, p := range storedFile().Providers {
+	for _, p := range storedProviders() {
 		forgot[p.ID] = p.Forgot
 	}
 	for _, a := range Hidden() {
@@ -1065,11 +1097,7 @@ func writeClaudeCredential(loc claudeCredentialLocation, c claudeCredentials) er
 			return err
 		}
 	} else {
-		args := []string{"add-generic-password", "-U", "-s", claudeHomeService()}
-		if loc.account != "" {
-			args = append(args, "-a", loc.account)
-		}
-		if out, err := securityAdd(keychainWait, args, string(b)); err != nil {
+		if out, err := securityAdd(keychainWait, claudeHomeService(), loc.account, string(b)); err != nil {
 			return fmt.Errorf("save Claude Code credentials: %v: %s", err, strings.TrimSpace(string(out)))
 		}
 		// a read of the item answered before, and not taken yet, is not
@@ -1158,7 +1186,7 @@ func askClaudeStatus() (user, plan string, signedOut, ok bool) {
 	// names the account from ~/.claude.json instead (#177).
 	cmd := proc.ProbeContext(ctx, path, "auth", "status", "--json")
 	cmd.Env = withoutClaudeWiring(os.Environ())
-	out, _ := cmd.Output()
+	out, _ := proc.OutputOf(cmd)
 	var status struct {
 		LoggedIn         *bool  `json:"loggedIn"`
 		Email            string `json:"email"`
@@ -1266,14 +1294,27 @@ type refreshRefused string
 
 func (e refreshRefused) Error() string { return string(e) }
 
-// refreshFailed is a refresh that didn't go through: refused when the vendor
-// turned the token down (400 invalid_grant, 401), a hiccup otherwise — a 403
-// is as likely a proxy or bot check in the way as the vendor's answer.
-func refreshFailed(status int, agent, msg string) error {
-	if status == http.StatusBadRequest || status == http.StatusUnauthorized {
-		return refreshRefused(msg)
+// codexRefreshFailed is a ChatGPT refresh answered with no new token:
+// refused only by Codex's own rule (codexRefreshGone: a 400 invalid_grant,
+// refresh_token_expired, _reused or _invalidated, or a 401 with OpenAI's
+// code in it), a hiccup otherwise, which may go through next time. Any 400
+// or 401 used to be a refusal, so a 400 with another code, or a proxy's
+// 401 page, marked the account signed out ("sign-in has expired") while
+// its refresh token was good: the JSON exported from magpie refreshed
+// elsewhere (AAAblwzw on X). A 403 is as likely a proxy or bot check in
+// the way as OpenAI's answer.
+func codexRefreshFailed(status int, b []byte) error {
+	if status != http.StatusOK && codexRefreshGone(status, b) {
+		// refused for good, by Codex's own rule (#4308)
+		return codexRefreshGoneError{refreshRefused("Codex is signed out (token refresh failed); sign in to this account again")}
 	}
-	return fmt.Errorf("%s token refresh failed (HTTP %d)", agent, status)
+	if status == http.StatusOK {
+		return errors.New("Codex token refresh: the answer had no access token")
+	}
+	if code := codexRefreshCode(b); code != "" && len(code) <= 64 {
+		return fmt.Errorf("Codex token refresh failed (HTTP %d, %s)", status, code)
+	}
+	return fmt.Errorf("Codex token refresh failed (HTTP %d)", status)
 }
 
 // Accounts lists the signed-in agents as providers.
@@ -1453,14 +1494,14 @@ func codexProvider(acct *Account) Provider {
 	acct.models = catalog.Codex
 	acct.listedOnly = true
 	acct.fetch = func(ctx context.Context) ([]catalog.Model, error) {
-		ms, ver, err := codexModelsAsked(ctx, acct.sign)
+		l, err := codexModelsAsked(ctx, acct.sign)
 		if err != nil {
 			return nil, err
 		}
-		catalog.SaveLiveAsked(accountModels("codex", acct.User), CodexBase, ver, ms)
+		l.save(acct.User)
 		codexFetchSaved(ctx)
-		ms = codexPoolModels(ms)
-		return ms, catalog.SaveLive("codex", CodexBase, ms)
+		ms := codexPoolModels(l.models)
+		return ms, catalog.SaveLiveHiding("codex", CodexBase, "", ms, codexPoolHidden(ms, l.hidden))
 	}
 	return Provider{ID: "codex", Name: "ChatGPT", Icon: "codex-color", Responses: CodexBase, Website: "https://chatgpt.com/codex", Account: acct}
 }
@@ -1506,6 +1547,16 @@ func CodexSignInAsKept() (tok, accountID string, err error) {
 // refreshed meanwhile by Codex or another request, which is returned
 // instead: its refresh token is the one spent already.
 func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID string, err error) {
+	if stale == "" {
+		// nearly every ask: a token with time left is taken as it is, with
+		// no lock, which another request may hold through a refresh and
+		// which is a file of its own (#11204). The sign-in is only ever
+		// replaced whole (writePrivate)
+		var a codexAuth
+		if b, _, err := readCodexLogin(dir, false); err == nil && json.Unmarshal(b, &a) == nil && codexTokenGood(a.Tokens.AccessToken) {
+			return a.Tokens.AccessToken, codexAccountID(a), nil
+		}
+	}
 	codexMu.Lock()
 	defer codexMu.Unlock()
 	// a refresh asked for: the store's own, not a kept read
@@ -1516,7 +1567,7 @@ func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID 
 			if a.Tokens.AccessToken != stale {
 				return a.Tokens.AccessToken, codexAccountID(a), nil
 			}
-		} else if exp, _ := jwtClaims(a.Tokens.AccessToken)["exp"].(float64); exp == 0 || time.Until(time.Unix(int64(exp), 0)) > 5*time.Minute {
+		} else if codexTokenGood(a.Tokens.AccessToken) {
 			return a.Tokens.AccessToken, codexAccountID(a), nil
 		} else if st.keychain {
 			// about to be refreshed: the store's own, not a kept read,
@@ -1524,7 +1575,7 @@ func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID 
 			b, st, err = readCodexLogin(dir, true)
 			a = codexAuth{}
 			if err == nil && json.Unmarshal(b, &a) == nil && a.Tokens.AccessToken != "" {
-				if exp, _ := jwtClaims(a.Tokens.AccessToken)["exp"].(float64); exp == 0 || time.Until(time.Unix(int64(exp), 0)) > 5*time.Minute {
+				if codexTokenGood(a.Tokens.AccessToken) {
 					return a.Tokens.AccessToken, codexAccountID(a), nil
 				}
 			}
@@ -1582,6 +1633,16 @@ func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID 
 		}
 	}
 	return tok, accountID, nil
+}
+
+// codexTokenGood says an access token has more than five minutes left, or
+// doesn't say when it runs out: sent as it is, not refreshed first.
+func codexTokenGood(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	exp, _ := jwtClaims(tok)["exp"].(float64)
+	return exp == 0 || time.Until(time.Unix(int64(exp), 0)) > 5*time.Minute
 }
 
 // codexAccountID is the ChatGPT account a sign-in's requests name.
@@ -1669,12 +1730,7 @@ func codexRefresh(ctx context.Context, raw map[string]any, reason string) (strin
 		RefreshToken string `json:"refresh_token"`
 	}
 	if res.StatusCode != 200 || json.Unmarshal(b, &fresh) != nil || fresh.AccessToken == "" {
-		err := refreshFailed(res.StatusCode, "Codex", "Codex is signed out (token refresh failed); sign in to this account again")
-		if res.StatusCode != 200 && codexRefreshGone(res.StatusCode, b) {
-			// refused for good, by Codex's own rule (#4308)
-			err = codexRefreshGoneError{err}
-		}
-		return "", err
+		return "", codexRefreshFailed(res.StatusCode, b)
 	}
 	toks["access_token"] = fresh.AccessToken
 	if fresh.IDToken != "" {
@@ -1981,6 +2037,15 @@ func copilotProvider(app copilotApp, plan string) Provider {
 		}
 		return copilotAutoResolve(ctx, app, false)
 	}
+	acct.interactions = func(ctx context.Context, model string) bool {
+		copilotTermsMu.Lock()
+		_, known := copilotTerms[app.Token]
+		copilotTermsMu.Unlock()
+		if !known {
+			copilotModels(ctx, app)
+		}
+		return CopilotInteractionsModel(model)
+	}
 	acct.retry = func(ctx context.Context, model string, status int, body []byte) bool {
 		return copilotRefused(ctx, app, model, status, body)
 	}
@@ -2012,60 +2077,6 @@ func copilotExplain(status int, body []byte) string {
 		return "Copilot doesn't serve this model on Anthropic's Messages API; it isn't about your plan"
 	}
 	return ""
-}
-
-// bodyModel is the model a request asks for.
-func bodyModel(body []byte) string {
-	var v struct {
-		Model string `json:"model"`
-	}
-	json.Unmarshal(body, &v)
-	return v.Model
-}
-
-// lastRole is the role of the last message in a chat, Anthropic or
-// Responses request. Tool results are "tool" in Anthropic's, where they
-// ride in a user message, and have none in Responses.
-func lastRole(body []byte) string {
-	var v struct {
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-		Input json.RawMessage `json:"input"`
-	}
-	if json.Unmarshal(body, &v) != nil {
-		return ""
-	}
-	if len(v.Messages) > 0 {
-		last := v.Messages[len(v.Messages)-1]
-		var blocks []struct {
-			Type string `json:"type"`
-		}
-		if last.Role == "user" && json.Unmarshal(last.Content, &blocks) == nil && len(blocks) > 0 {
-			results := 0
-			for _, b := range blocks {
-				if b.Type == "tool_result" {
-					results++
-				}
-			}
-			if results == len(blocks) {
-				return "tool"
-			}
-		}
-		return last.Role
-	}
-	var text string
-	if json.Unmarshal(v.Input, &text) == nil {
-		return "user"
-	}
-	var items []struct {
-		Role string `json:"role"`
-	}
-	if json.Unmarshal(v.Input, &items) != nil || len(items) == 0 {
-		return ""
-	}
-	return items[len(items)-1].Role
 }
 
 func copilotToken(ctx context.Context, app copilotApp) (copilotSession, error) {
@@ -2148,25 +2159,33 @@ var (
 	copilotPicks   = map[string][]string{}        // by GitHub token: models it may pick by hand, the likeliest served first
 )
 
+// copilotTermsWait is whether model's terms still wait for the account of
+// token, and whether its models were listed. The account's models are read
+// under the lock too: another request that has a model's terms accepted
+// takes it out of them, and Go ends the whole process when a map is read
+// while it is written to.
+func copilotTermsWait(token, model string) (waits, known bool) {
+	copilotTermsMu.Lock()
+	defer copilotTermsMu.Unlock()
+	models, known := copilotTerms[token]
+	return models[model], known
+}
+
 // copilotAccept enables model for the account when its terms still wait.
 // A failure is left to the request, whose answer then says why.
 func copilotAccept(ctx context.Context, app copilotApp, s copilotSession, model string) {
 	if model == "" || model == CopilotAuto {
 		return
 	}
-	copilotTermsMu.Lock()
-	waiting, known := copilotTerms[app.Token]
-	copilotTermsMu.Unlock()
+	waits, known := copilotTermsWait(app.Token, model)
 	if !known {
 		// not listed since magpie started; the list says which wait
 		if _, err := copilotModels(ctx, app); err != nil {
 			return
 		}
-		copilotTermsMu.Lock()
-		waiting = copilotTerms[app.Token]
-		copilotTermsMu.Unlock()
+		waits, _ = copilotTermsWait(app.Token, model)
 	}
-	if !waiting[model] {
+	if !waits {
 		return
 	}
 	base := s.apiBase(app.Host)
@@ -2324,6 +2343,9 @@ func copilotModels(ctx context.Context, app copilotApp) ([]catalog.Model, error)
 			continue // not the account's to enable: it answers 403
 		}
 		mm := catalog.Model{ID: m.ID, Name: m.Name, Efforts: m.Capabilities.Supports.Efforts, APIs: copilotAPIs(m.Endpoints),
+			// kept with the list, so an agent's models know it before
+			// the gateway is asked (copilotSee keeps it for the gateway)
+			Interactions: slices.Contains(m.Endpoints, "/interactions"),
 			// the prompt this account's Copilot takes for the model (936K
 			// for gemini-4-carbon), not models.dev's window for the id
 			// (1048576): over it Copilot answers 400 (codealc on X)
@@ -2472,16 +2494,20 @@ func (tp copilotTokenPrices) apply(m *catalog.Model) {
 		p.Tiers = []catalog.Tier{{Above: m.Context, Input: usd(long.Input), Output: usd(long.Output),
 			CacheRead: usd(long.cacheRead()), CacheWrite: usd(long.CacheWrite), CacheWrite1h: usd(long.CacheWrite1h)}}
 	}
+	if !p.Within(catalog.PriceMost) {
+		return
+	}
 	m.Price = p
 }
 
-// copilotListPrice is what Copilot's own /models listed the model at for
-// this account (billing.token_prices), with its long-context tier.
-func (p Provider) copilotListPrice(model string) (catalog.Price, bool) {
+// copilotListPrice is what Copilot's own /models listed its model of the
+// id own at for this account (billing.token_prices), with its long-context
+// tier.
+func (p *Provider) copilotListPrice(own string) (catalog.Price, bool) {
 	if p.ID != "copilot" {
 		return catalog.Price{}, false
 	}
-	for _, m := range p.liveByID(model) {
+	for _, m := range p.liveByOwnID(own) {
 		if m.Price != nil {
 			return *m.Price, true
 		}

@@ -81,29 +81,33 @@ type Route struct {
 	// known as it goes out, so a request still answering shows how full
 	// its window is (livePrompt) and not only once it is done
 	window        int
-	Seq           int64        `json:"seq"` // the trace's count when it last changed
-	ID            int64        `json:"id"`
-	Time          time.Time    `json:"time"`
-	Agent         string       `json:"agent"`
-	AgentHost     string       `json:"agentHost,omitempty"`     // the app that ran this Codex turn (codexHostOf): t3code, claude
-	ParentSession string       `json:"parentSession,omitempty"` // title helper's explicit originating chat; does not affect routing
-	Session       string       `json:"session,omitempty"`       // the client's session id, never inferred from its model or account
-	TitleLink     *TitleLink   `json:"titleLink,omitempty"`     // digests only; display evidence, never account affinity
-	ParentMatched bool         `json:"parentMatched,omitempty"` // parent inferred for this view, not supplied by Codex
-	Usage         []RouteUsage `json:"usage,omitempty"`         // token tiers of billable tries; priced when read
-	Kind          string       `json:"kind,omitempty"`          // what the call is for, as Call's
-	For           *CallFor     `json:"for,omitempty"`           // the request it was made for, as Call's
-	Model         string       `json:"model"`                   // as the agent asked
-	Effort        string       `json:"effort,omitempty"`        // the reasoning the agent asked for; "" for none
-	Tier          string       `json:"tier,omitempty"`          // the service tier the agent asked for (bodyTier); "" for none
-	Provider      string       `json:"provider"`                // the provider the model resolved to
-	Group         *GroupRef    `json:"group,omitempty"`         // the routing group the agent asked for
-	Rule          *RuleHit     `json:"rule,omitempty"`          // the group's rules for it, when it has any
-	SealedTask    bool         `json:"sealedTask,omitempty"`    // only ChatGPT accounts can read this subagent's task
-	LeadAccount   string       `json:"leadAccount,omitempty"`   // the parent account put first for a sealed task
+	Seq           int64            `json:"seq"` // the trace's count when it last changed
+	ID            int64            `json:"id"`
+	Time          time.Time        `json:"time"`
+	Agent         string           `json:"agent"`
+	AgentHost     string           `json:"agentHost,omitempty"`     // the app that ran this Codex turn (codexHostOf): t3code, claude
+	ParentSession string           `json:"parentSession,omitempty"` // title helper's explicit originating chat; does not affect routing
+	Session       string           `json:"session,omitempty"`       // the client's session id, never inferred from its model or account
+	TitleLink     *TitleLink       `json:"titleLink,omitempty"`     // digests only; display evidence, never account affinity
+	ParentMatched bool             `json:"parentMatched,omitempty"` // parent inferred for this view, not supplied by Codex
+	Usage         []RouteUsage     `json:"usage,omitempty"`         // token tiers of billable tries; priced when read
+	Kind          string           `json:"kind,omitempty"`          // what the call is for, as Call's
+	For           *CallFor         `json:"for,omitempty"`           // the request it was made for, as Call's
+	Model         string           `json:"model"`                   // as the agent asked
+	Effort        string           `json:"effort,omitempty"`        // the reasoning the agent asked for; "" for none
+	Persistent    bool             `json:"persistent,omitempty"`    // Effort's "disabled" was asked on Responses: Codex's Persistent (NamedLevels)
+	Tier          string           `json:"tier,omitempty"`          // the service tier the agent asked for (bodyTier); "" for none
+	Provider      string           `json:"provider"`                // the provider the model resolved to
+	Group         *GroupRef        `json:"group,omitempty"`         // the routing group the agent asked for
+	Rule          *RuleHit         `json:"rule,omitempty"`          // the group's rules for it, when it has any
+	Dynamic       *DynamicDecision `json:"dynamic,omitempty"`       // dynamic routing decision, when the group routes dynamically
+	SealedTask    bool             `json:"sealedTask,omitempty"`    // only ChatGPT accounts can read this subagent's task
+	LeadAccount   string           `json:"leadAccount,omitempty"`   // the parent account put first for a sealed task
 	// Compaction: the key or account that sealed the native compaction
-	// the request carries, the only one it went to (#1099): Routing says
-	// so, not that it is the only one on for the model (#2639)
+	// the request carries (#1099); it goes to that one alone, or with a
+	// ChatGPT account's, to the subscription's other ChatGPT accounts too
+	// (#7384). Alone, Routing says so, not that it is the only one on for
+	// the model (#2639)
 	Compaction string `json:"compaction,omitempty"`
 	// Subagent is a Codex, Claude Desktop or Antigravity CLI subagent's
 	// request put on the model set for its subagents, or kept on the one
@@ -130,8 +134,15 @@ type Route struct {
 	Affinity *Affinity    `json:"affinity,omitempty"` // its conversation, and whether it stayed put
 	Pinned   string       `json:"pinned,omitempty"`   // the account AccountHeader named: only it was tried
 	Order    []Weighed    `json:"order"`              // who was to try it, first first
-	Left     []Weighed    `json:"left,omitempty"`
-	Tries    []Try        `json:"tries"`
+	// Media: an image, a video, an embedding, a rerank or a recording,
+	// weighed as those are (candidate.media): by the requests answered,
+	// not the tokens, and by no speed, as nothing times them
+	Media bool `json:"media,omitempty"`
+	// Skydive: a session's offer, its accounts asked by their plans first
+	// (skydiveOrder), whatever routing Order's rows say
+	Skydive bool      `json:"skydive,omitempty"`
+	Left    []Weighed `json:"left,omitempty"`
+	Tries   []Try     `json:"tries"`
 	// Masked: what masking swapped in the request before it went, nil
 	// for nothing (noteMasked)
 	Masked *Masked `json:"masked,omitempty"`
@@ -295,6 +306,9 @@ type GroupRef struct {
 	// Paused: the models a pause rule left out of the request, so not in
 	// Members (provider.PausedOut)
 	Paused []provider.Paused `json:"paused,omitempty"`
+	// RuleOnly: the models kept for the group's rules, none of which sent
+	// them the request, so not in Members (provider.RuleOnlyOut)
+	RuleOnly []provider.RuleOnly `json:"ruleOnly,omitempty"`
 }
 
 // SubGroup is a routing group in the group a request asked for.
@@ -358,6 +372,13 @@ type SeatPrice struct {
 	Output    float64 `json:"output"`
 	CacheRead float64 `json:"cacheRead,omitempty"`
 	Peak      bool    `json:"peak,omitempty"`
+	// a media request's: Each is a Unit's price ("image", "megapixel",
+	// "second", "minute", or a million "character"s or "token"s) when it
+	// isn't priced by the token of text, Free when its model is said to
+	// cost nothing there
+	Unit string  `json:"unit,omitempty"`
+	Each float64 `json:"each,omitempty"`
+	Free bool    `json:"free,omitempty"`
 }
 
 // Weighed is one account or key as routing weighed it.
@@ -406,10 +427,12 @@ type Weighed struct {
 	Pace     float64           `json:"pace,omitempty"`     // remaining allowance per hour until its window resets
 	Due      *time.Time        `json:"due,omitempty"`      // when the allowance window used for pace resets
 	Tokens   float64           `json:"tokens,omitempty"`   // least used: tokens it served lately
+	Calls    *float64          `json:"calls,omitempty"`    // least used, of a media request: those it answered lately, none being a 0 told
 	Free     bool              `json:"free,omitempty"`     // its model costs nothing there (free first)
 	Expires  *time.Time        `json:"expires,omitempty"`  // free quota by expiry: when a free one's quota is first lost (free, then cheapest: a paid one's too)
 	LateTTFT float64           `json:"lateTtft,omitempty"` // speed first: its ms to the first token lately, 0 if not measured (speed.go)
 	LateTPS  float64           `json:"lateTps,omitempty"`  // speed first: its tokens a second lately, 0 if not told
+	LateUp   float64           `json:"lateUp,omitempty"`   // speed first: its upload's bytes a second lately, where this request's size counted (uploadOf)
 	Price    *SeatPrice        `json:"price,omitempty"`    // cheapest first: what its model costs on it now, nil if not known
 	Context  int               `json:"context,omitempty"`  // small context first: its model's context window there, 0 if not known
 	Turn     bool              `json:"turn,omitempty"`     // in turn: it was this one's turn
@@ -485,6 +508,10 @@ type Weighed struct {
 	CapWindow string `json:"capWindow,omitempty"`
 	CapOwn    bool   `json:"capOwn,omitempty"`
 	CapSpends string `json:"capSpends,omitempty"`
+	// CapPace: held as CapWindow is kept to its pace and more of it is
+	// used than its time gone by (provider/cap_pace.go): Capped is then
+	// the share of its time gone by, CapBack when time has caught up
+	CapPace bool `json:"capPace,omitempty"`
 	// PastCap: at or past the usage cap set on it, and not held there as
 	// the request is one the caps don't hold, Claude Code's auto mode
 	// check (capsPass, maoye_eth on X)
@@ -496,6 +523,10 @@ type Weighed struct {
 	// not to spend extra usage, or its extra usage is at the cap set on
 	// its Usage credits (provider.ClaudeExtraUsage)
 	ExtraUsage bool `json:"extraUsage,omitempty"`
+	// Wallet: beside NoCredits, a plugin's account held so as it isn't let
+	// spend its vendor's wallet balance past the plan, Open Design's
+	// (provider.HoldsWallet)
+	Wallet bool `json:"wallet,omitempty"`
 	// Unread: held (Capped) by a careful provider as its usage can't be
 	// told, why: not read yet, the read failed, or too old near its cap
 	// (provider.Provider.CapCareful)
@@ -514,11 +545,20 @@ type Weighed struct {
 	SpendRate   float64    `json:"spendRate,omitempty"`
 	// Budget: the SpendCap is the provider's budget for SpendPeriod (day,
 	// week or month, #1410), not a key's; SpendFlight is what its
-	// requests under way are held at besides Spent, BudgetUnread that
-	// what it spent can't be read, so it is held rather than guessed
-	Budget       bool    `json:"budget,omitempty"`
-	BudgetUnread bool    `json:"budgetUnread,omitempty"`
-	SpendFlight  float64 `json:"spendFlight,omitempty"`
+	// requests under way are held at besides Spent
+	Budget      bool    `json:"budget,omitempty"`
+	SpendFlight float64 `json:"spendFlight,omitempty"`
+	// SpendUnread: why what the key or the provider spent can't be told,
+	// so it is held rather than guessed: which file of the usage log can't
+	// be read
+	SpendUnread string `json:"spendUnread,omitempty"`
+	// BudgetTokens: the Budget is one of tokens (SpendCap 0): TokensUsed
+	// of BudgetTokens over SpendPeriod, TokensFlight held by requests
+	// under way, BudgetCacheReads that cache reads count
+	BudgetTokens     int64 `json:"budgetTokens,omitempty"`
+	TokensUsed       int64 `json:"tokensUsed,omitempty"`
+	TokensFlight     int64 `json:"tokensFlight,omitempty"`
+	BudgetCacheReads bool  `json:"budgetCacheReads,omitempty"`
 	// Credits: an account that goes on past its allowance on its credits
 	// (spendsCredits: a Codex account let spend them, a plugin's holding a
 	// trial's): all but used up, it still answers, and goes before those
@@ -529,6 +569,15 @@ type Weighed struct {
 	// them only after everything else (restLast), or a plugin's, after its
 	// provider's other accounts (creditsBehind)
 	CreditsLast bool `json:"creditsLast,omitempty"`
+	// SignedOut: an account its own code marks signed out
+	// (provider.SignedOut), tried after every other candidate (restLast)
+	SignedOut bool `json:"signedOut,omitempty"`
+	// SessionsFull: its provider's Sessions at once, when this request, new
+	// to it, was passed over as it served that many already; SessionsFree is
+	// when the first of them will have been idle long enough to give its
+	// place up, nil while each has a request out (saidSessionsFull)
+	SessionsFull int        `json:"sessionsFull,omitempty"`
+	SessionsFree *time.Time `json:"sessionsFree,omitempty"`
 	// Busy: the load its plugin reported for the model, a percent over
 	// the user's settings.BusyLoad, so it was tried after every ready
 	// candidate that isn't (restLast)
@@ -544,6 +593,9 @@ type Weighed struct {
 	// Aside: a key made for another protocol than the keys routed over,
 	// tried only after them
 	Aside bool `json:"aside,omitempty"`
+	// Refused: it turned this conversation away earlier (refusedConvs),
+	// so it is tried only after the others
+	Refused bool `json:"refused,omitempty"`
 	// Reserve: an account or key held back, its provider's accounts at
 	// once (provider.AtOnce, this many) taken by those before it in the
 	// user's order: tried, aside, only after they all failed
@@ -640,6 +692,9 @@ type Try struct {
 	// Upstream: the provider an aggregator said answered behind it
 	// (OpenRouter's DeepInfra, Novita …)
 	Upstream string `json:"upstream,omitempty"`
+	// Remote: what a Remote magpie that answered it said of its own
+	// routing: the member there, and its route's id (remote_route.go)
+	Remote *RemoteRoute `json:"remote,omitempty"`
 	// Counted: the model its reply's usage says the request was counted
 	// against, when that names one (Usage.Counted)
 	Counted string `json:"counted,omitempty"`
@@ -692,7 +747,8 @@ type Try struct {
 	// row's kind is that failure's and not the later try's
 	errType string
 	// Queued: ms it waited for one of its key's or account's slots, the
-	// provider's MaxConcurrency out already (concurrency.go)
+	// provider's MaxConcurrency out already (concurrency.go), or for the
+	// account's one turn near its usage cap (cap_near.go, #10763)
 	Queued int64 `json:"queued,omitempty"`
 	// Net: where its time went up to its reply's first byte (TryNet)
 	Net *TryNet `json:"net,omitempty"`
@@ -742,6 +798,9 @@ type planned struct {
 	// dry: planned for a preview (PlanGroup), every pool's state left as
 	// it was
 	dry bool
+	// media, decides, size: what the request is, as each candidate has it
+	media, decides bool
+	size           int
 }
 
 // shown is the account or key w is of as a message names it: an account
@@ -755,6 +814,12 @@ func (w Weighed) shown() string {
 }
 
 func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from provider.Protocol) Weighed {
+	return weighedAt(&c, &p, &wg, fallback, from)
+}
+
+// weighedAt is weighed without a copy of each: 4.5 KB on the stack of
+// every caller.
+func weighedAt(c *candidate, p *provider.Provider, wg *weighing, fallback bool, from provider.Protocol) Weighed {
 	w := Weighed{ID: c.rest, Provider: p.ID, Name: p.Name, Icon: p.Icon, Preset: p.Preset, Model: c.model, Fixed: c.effort, Fast: c.fast, Ultra: c.fast && c.ultra,
 		Routing: p.Routing, Fallback: fallback, Shared: c.rest != p.ID, Rank: c.rank, NoURL: c.noURL, Reserve: c.reserve, UseFirst: c.p.UseFirst, PastCap: c.pastCap}
 	switch {
@@ -767,7 +832,7 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		}
 	case c.rest != p.ID:
 		w.Kind, w.Who = "key", provider.KeyShown(c.p.KeyName, c.p.Key)
-		w.Fit, w.Speaks = keyFit(c.p, c.model, from), c.p.KeyProtocol
+		w.Fit, w.Speaks = keyFit(&c.p, c.model, from), c.p.KeyProtocol
 	default:
 		w.Kind = "provider"
 	}
@@ -816,6 +881,10 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 	if wg.tokens != nil {
 		w.Tokens = wg.tokens[c.rest]
 	}
+	if wg.calls != nil {
+		n := wg.calls[c.rest]
+		w.Calls = &n
+	}
 	if wg.free != nil {
 		w.Free = wg.free[c.rest]
 	}
@@ -823,10 +892,10 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		w.Expires = &t
 	}
 	if sp, ok := wg.speed[c.restID()]; ok {
-		w.LateTTFT, w.LateTPS = math.Round(sp[0]), math.Round(sp[1]*10)/10
+		w.LateTTFT, w.LateTPS, w.LateUp = math.Round(sp[0]), math.Round(sp[1]*10)/10, math.Round(sp[2])
 	}
 	if pr, ok := wg.price[c.restID()]; ok {
-		w.Price = &SeatPrice{Input: pr.in, Output: pr.out, CacheRead: pr.cache, Peak: pr.peak}
+		w.Price = pr.tell()
 	}
 	if n, ok := wg.window[c.restID()]; ok {
 		w.Context = n
@@ -968,6 +1037,7 @@ func (t *trace) beginFor(req *http.Request, r Route) *Route {
 	if r.Agent == "codex" {
 		r.AgentHost = codexHostOf(req.Header)
 	}
+	r.Persistent = strings.EqualFold(r.Effort, "disabled") && strings.HasSuffix(req.URL.Path, "/responses")
 	rt := t.begin(r)
 	noteRoute(req.Context(), rt)
 	return rt
@@ -983,6 +1053,7 @@ func callerKeyOf(ctx context.Context) (id, name string) {
 }
 
 func (t *trace) begin(r Route) *Route {
+	keepNames(&r)
 	// the body is read for its folder before the lock: a long one takes
 	// a while, and every route waits on the lock
 	if r.dirOf != nil {
@@ -1127,6 +1198,7 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 	done := r.Done
 	before := activityOf(r)
 	f(r)
+	keepNames(r)
 	if r.Done && !done {
 		t.totals.Requests++
 		for i, try := range r.Tries {
@@ -1151,7 +1223,10 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 			c.Left = append([]Weighed(nil), r.Left...)
 			c.Tries = append([]Try{}, r.Tries...)
 			c.Usage = append([]RouteUsage(nil), r.Usage...)
-			go saveRoute(c)
+			go func() {
+				defer contained("the saving of a request's route")
+				saveRoute(c)
+			}()
 		}
 	}
 	t.changed()

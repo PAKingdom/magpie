@@ -88,10 +88,12 @@ func SystemOneTakesImages(p provider.Provider, model string) bool {
 
 // takesAudio is whether the model takes a System One request's audio
 // (its "audio", data: URLs or URLs, beside "images"): Google's
-// gemini-decision-<n> do, as audio blocks of its input (#7790), and
-// another magpie passes it on. No other decision API has a place for it.
+// gemini-decision-<n> do, as audio blocks of its input (#7790), Clef Omni
+// on Workers AI does, as it is (data: URLs), and another magpie passes it
+// on. No other decision API has a place for it.
 func (t systemOneTarget) takesAudio() bool {
-	return t.p.IsRemoteMagpie() || t.p.DecideVia() == provider.ViaGoogle
+	return t.p.IsRemoteMagpie() || t.p.DecideVia() == provider.ViaGoogle ||
+		t.p.DecideVia() == provider.ViaCloudflare && t.model == provider.CloudflareClefOmni
 }
 
 // systemOneAudio says whether a System One request carries audio, and a
@@ -113,7 +115,7 @@ func systemOneAudio(body []byte) (bool, string) {
 // noAudioError is the 400 a System One request with audio gets from
 // magpie, sent nowhere, when the model it asked can't take audio.
 func noAudioError(asked string) string {
-	return fmt.Sprintf("%s can't take audio: magpie's System One carries \"audio\" only to Google's decision models (gemini-decision-2, gemini-decision-1) and to another magpie. Ask one of those, or send the request without audio", asked)
+	return fmt.Sprintf("%s can't take audio: magpie's System One carries \"audio\" only to Google's decision models (gemini-decision-2, gemini-decision-1), Cloudflare's Clef Omni and another magpie. Ask one of those, or send the request without audio", asked)
 }
 
 func (t systemOneTarget) String() string { return t.p.ID + "/" + t.model }
@@ -154,7 +156,7 @@ func (s *Server) decideBySystemOne(w http.ResponseWriter, r *http.Request, req m
 // shape. false when no provider serves the model there, and the caller
 // says so as it would.
 func (s *Server) systemOneByDecisions(w http.ResponseWriter, r *http.Request, body []byte, asked string) bool {
-	if _, _, ok := resolveRetrievalModel(asked, kindDecision); !ok {
+	if _, _, ok := resolveRetrievalModel(asked, KindDecision); !ok {
 		return false
 	}
 	req, keys, err := provider.SystemOneAsDecisions(body)
@@ -239,18 +241,22 @@ func decisionsAsSystemOne(req map[string]json.RawMessage, asked string, ts []sys
 		qs[i] = decisionQ{name: q.Name, kind: q.Type}
 	}
 	sq := map[string]any{}
+	last := 0 // the number the unnamed question before was named with
 	for i, q := range asks {
 		d := &qs[i]
 		if d.name != nil {
 			d.key = *d.name
 		} else {
-			// an unnamed question is named for System One, as no named one is
-			for n := i + 1; ; n++ {
-				if d.key = "question_" + strconv.Itoa(n); !named[d.key] {
-					named[d.key] = true
+			// an unnamed question is named for System One, as no named one
+			// is. The numbers up to last are gone through already: from its
+			// own place again for each, 50,000 unnamed questions after
+			// 50,000 named question_1 and on went through them all each time
+			for last = max(last, i) + 1; ; last++ {
+				if d.key = "question_" + strconv.Itoa(last); !named[d.key] {
 					break
 				}
 			}
+			named[d.key] = true
 		}
 		instr, refusal, err := decisionsText(q.Instructions, fmt.Sprintf("questions[%d].instructions", i), nil)
 		if err != nil {
@@ -372,7 +378,7 @@ func decisionsText(raw json.RawMessage, where string, image func(where, url stri
 		Text     string          `json:"text"`
 		Refusal  string          `json:"refusal"`
 		Data     json.RawMessage `json:"data"`
-		ImageURL string          `json:"image_url"`
+		ImageURL json.RawMessage `json:"image_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return "", "", untranslated("%s is neither text nor a list of parts", where)
@@ -395,7 +401,8 @@ func decisionsText(raw json.RawMessage, where string, image func(where, url stri
 			if image == nil {
 				return "", "", untranslated("%s is an image (input_image), which System One has no counterpart for in a question's instructions", at)
 			}
-			if err := image(at, p.ImageURL); err != nil {
+			u, _ := imageURL(p.ImageURL)
+			if err := image(at, u); err != nil {
 				return "", "", err
 			}
 		default:

@@ -2,6 +2,8 @@ package oidc_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,6 +174,58 @@ func TestUnreadKeysLetNothingIn(t *testing.T) {
 	}
 	if _, _, err := oidc.Match(context.Background(), is.Sign(t, "k1", claims(is, r.Audience, nil))); err == nil || !strings.Contains(err.Error(), "can't be read") {
 		t.Fatal(err)
+	}
+}
+
+// An issuer's keys are read over https to the last hop: sent on to http,
+// they would be whatever somebody on the way wrote.
+func TestKeysSentOnOnlyOverTLS(t *testing.T) {
+	for _, plain := range []bool{false, true} {
+		is := oidctest.New(t)
+		var asked atomic.Bool
+		to := is.URL + "/moved"
+		if plain {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				asked.Store(true)
+				is.Keys(w)
+			}))
+			t.Cleanup(srv.Close)
+			to = srv.URL
+		}
+		is.SendOn.Store(&to)
+		r, err := oidc.Add(oidc.Rule{Key: issuerKey(t), Issuer: is.URL, Claims: map[string]string{"repository": "acme/app"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = oidc.Match(context.Background(), is.Sign(t, "k1", claims(is, r.Audience, nil)))
+		if plain && (err == nil || !strings.Contains(err.Error(), "isn't https") || asked.Load()) {
+			t.Fatalf("keys sent on to http: %v, asked there: %v", err, asked.Load())
+		}
+		if !plain && err != nil {
+			t.Fatalf("keys sent on to https: %v", err)
+		}
+	}
+}
+
+// A caller who hangs up doesn't cut the issuer's keys short: a made-up token
+// needs no key, and the read it starts is the one every token waits for.
+func TestHungUpCallerKeepsKeysRead(t *testing.T) {
+	is := oidctest.New(t)
+	r, err := oidc.Add(oidc.Rule{Key: issuerKey(t), Issuer: is.URL, Claims: map[string]string{"repository": "acme/app"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, hangUp := context.WithCancel(context.Background())
+	hangUp()
+	stray := is.AddKey(t, "spare")
+	if _, _, err := oidc.Match(gone, is.Sign(t, "made-up", claims(is, r.Audience, nil), stray)); err == nil {
+		t.Fatal("a made-up token matched")
+	}
+	if _, _, err := oidc.Match(context.Background(), is.Sign(t, "k1", claims(is, r.Audience, nil))); err != nil {
+		t.Fatal("a real token after it:", err)
+	}
+	if n := is.Fetches.Load(); n != 1 {
+		t.Fatalf("keys read %d times, want 1", n)
 	}
 }
 

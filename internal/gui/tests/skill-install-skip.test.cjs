@@ -10,6 +10,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { skillSource } = require("./skill-find.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/summit";
@@ -60,7 +61,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const install = async (lang, width) => {
       const posts = [];
       const ctx = await browser.newContext({ viewport: { width, height: 800 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
@@ -68,7 +69,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.route("**/*", server(lang, posts));
       await page.goto("http://magpie.test/");
       await page.locator('button[data-view="library"]').click();
-      const src = page.locator('#view-library input[data-lib="source"]');
+      const src = await skillSource(page);
       await src.fill("JuliusBrussee/caveman");
       await src.press("Enter");
       const go = page.locator("#view-library .lib-probefoot button.primary");

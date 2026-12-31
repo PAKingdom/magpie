@@ -464,7 +464,7 @@ var openCodeVersion = func() string {
 	defer cancel()
 	cmd := proc.ProbeContext(ctx, bin, "--version")
 	cmd.Stdin = nil
-	out, err := cmd.Output()
+	out, err := proc.OutputOf(cmd)
 	if err != nil {
 		return ""
 	}
@@ -920,7 +920,7 @@ func rtkGain(bin string) (*RTKGain, []RTKDay, string) {
 	cmd.Stdin = nil
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := proc.RunOf(cmd); err != nil {
 		said := installerSaid(stderr.String()+"\n"+stdout.String(), 3)
 		if said == "" {
 			said = err.Error()
@@ -1110,7 +1110,7 @@ func rtkInstall(bin string, a *agent.Agent) error {
 	}
 	var env []string
 	if sp.withClaude {
-		tmp, err := os.MkdirTemp("", "magpie-rtk-")
+		tmp, err := appdir.MkdirTemp("", "magpie-rtk-")
 		if err != nil {
 			return err
 		}

@@ -48,6 +48,13 @@ credentials are not forwarded to the hook. Query extraction keeps original model
 input intact while excluding client environment/instruction notices from recall.
 Empty identity fields must not be interpreted as authenticated user identity.
 
+`cwd` and `query` come with the facts the gateway reads of a request for
+itself (`hookSaid`), which are read on from the conversation's last request
+(`facts_past.go`, [gateway sessions](gateway-sessions.md)), so a hook costs no
+parse of the whole conversation (`TestHookSaidReadsLittle`). Words of the user
+longer than 16 KB (`factsAsked`) aren't kept with the facts; that request is
+parsed for them.
+
 `caller` is `{agent, name, via}`, the agent the request came from through
 any magpies that passed it on: the JS middleware's `ctx.caller` and
 `chat.headers`' `input.caller`, from one function (`pluginCaller` in
@@ -102,9 +109,15 @@ person: the key can be shared or renamed. `TestAsyncGatewayOrigin` checks
 it in both callbacks for every origin and that no hook's context holds the
 key's secret.
 
-The `gatewayTimeoutMs` option is an integer from 100 to 30000 ms (default
-1000 ms); a value outside the range is clamped to the nearer bound, and one that
-isn't an integer gets the default. The request hook chain's budget is the hooks'
+The `gatewayTimeoutMs` option is an integer from 100 to 300000 ms, five minutes
+(default 1000 ms); a value outside the range is clamped to the nearer bound, and
+one that isn't an integer gets the default. Until the user saves one, the
+package's own `magpie.options.gatewayTimeoutMs` applies, the value its options
+editor shows (plugins#2864: Hindsight declared 5000 and was cut at 1000), up to
+30000: only the user can give a hook minutes. The gateway's own limit on a
+request with no route yet (`unroutedMost`) leaves out the time the hooks were
+given (`noteHooks`, [gateway-routing.md](gateway-routing.md)). The agent waits as
+long, and its own timeout has to allow it. The request hook chain's budget is the hooks'
 timeouts summed within two to ten seconds, or the longest hook's own timeout when
 that is longer, so a slow deep recall configured for 15 seconds gets them (#5890,
 plugins#926). Starting the host, including waiting for one already starting
@@ -178,7 +191,20 @@ installed later hears of an account already signed out. Delivery
 to start loses it. An older host never calls `onSignIn`, and fails
 to load a hooks file without `onRequest`.
 
-Host request state is limited to 128 runs and expires after 15 minutes. The
+Every request asks whether a plugin has hooks at all (`plugin.HasGateway`),
+which reads `plugins.json` and each plugin's `package.json`, one it read
+before only when the file changed since (`hookPackageOf`). The requests in
+flight share one look (`gatewayLook` in `internal/plugin/gateway.go`): it is
+gone by for a second after it ends, and while the next one is made for up to
+five more (`lookFor`, `lookLate`); past that they wait for it. A change this
+magpie makes (a plugin added, updated, switched or removed: `lookAgain`) is
+looked at by the next request, one made by hand or by another magpie within
+that second, or six when the disk is slow. magpie's other files, a sign-in
+or a reading saved, cause no look, and neither does a reply's end: the run
+keeps the budget its request began with (`GatewayRun.wait`).
+
+Host request state is limited to 128 runs and expires 15 minutes after the
+hooks' budget. The
 response RPC has the request RPC's limit (the budget plus one second, at least
 eleven seconds); each callback uses the configured bounded hook timeout. Request-owned state is released after notification.
 

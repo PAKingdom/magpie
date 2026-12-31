@@ -16,7 +16,15 @@ clone a working tree or synchronize arbitrary files.
   blob SHA. S3's conditions (`If-Match`, `If-None-Match`) go outside the
   SigV4 signature ([`unsigned`](../../internal/davsync/s3.go)): a server that
   reads one back otherwise than it arrived refused the signed request with
-  403 SignatureDoesNotMatch once a sync had an ETag to ask with. [`github.go`](../../internal/davsync/github.go)
+  403 SignatureDoesNotMatch once a sync had an ETag to ask with.
+  `Config.UserAgent` ([`useragent.go`](../../internal/davsync/useragent.go),
+  zxg1350480 on X, #11241) names an app to an S3 or WebDAV server that takes
+  a key only from the app it was made for. It is set in the transport, under
+  the signing, so every request of the remote has it (the archive's and
+  usage's too, through `SyncBucket` and the same remote) and S3's signature
+  doesn't cover it; empty leaves each request as Go sends it. A 401 or 403
+  from a `cstcloud.cn` host with none set says so (`appBound`), except for
+  an S3 code that names the fault itself. [`github.go`](../../internal/davsync/github.go)
   interprets `github://owner/repo[/prefix]`, with `Config.Branch` selecting a
   branch or using the repository's default.
 - [`azblob.go`](../../internal/davsync/azblob.go) keeps it in an Azure Blob
@@ -80,7 +88,9 @@ clone a working tree or synchronize arbitrary files.
 - [`usage.go`](../../internal/davsync/usage.go) shares separately sealed usage
   and quota files through a remote's `files` interface. Each computer keeps
   its last `usage.SharedDays` (90) days on the server and removes the day
-  past them. The others keep a day they brought in after its owner removed
+  past them, or a year or every day where that is asked for
+  ([below](#how-much-usage-the-server-keeps)). The others keep a day they
+  brought in after its owner removed
   it, so Usage's All never loses another computer's oldest days (maoye_eth
   on X). Only a day inside the window, two days of room left for the
   owner's time zone, goes here when the server no longer lists it
@@ -88,7 +98,36 @@ clone a working tree or synchronize arbitrary files.
   A day also carries `served`, the rids of the calls a plugin listed as its
   own (`usage.ServedDays`, plugins#1835); a day older than yesterday whose
   list changed is put again (`usageState.Served`,
-  `TestUsageServedCallsShared`). After each sync `usage.SettleShared`
+  `TestUsageServedCallsShared`).
+  A call names the Git repository it was made in (`SharedCall.Repo`,
+  `host/owner/name`; cheez_ai on X), so the Projects chart counts one
+  across computers. It is what the agent's session file says, else what
+  [`gitrepo`](../../internal/gitrepo/known.go) knows of the session's
+  folder, always through `gitrepo.Key`, which gives nothing for a path, a
+  `file:` URL, this computer's own address, a path in someone's home on an
+  SSH server or one with a query or a token in it, and drops the user,
+  password and port. The folder is never in a day
+  (`TestSharedCallsNameTheRepositoryAlone`). A sync never looks in a
+  folder macOS asks about (Desktop, Documents, Downloads, other volumes):
+  it takes what the Sessions tab found there. Days put before, or with a
+  folder not known yet (`usageState.Repos.Unsure`), are filled in by
+  `shareRepos`, `repoDays` (10) a round and the newest first
+  (`TestDaysSharedBeforeGetTheirRepositories`,
+  `TestARepositoryKnownLaterReachesItsDays`), and all of them again once
+  magpie may read an agent's sessions it wasn't allowed to
+  (`usageState.Repos.Unread`, `TestAnAgentReadLaterReachesItsDays`): the day's
+  own file is read back, the repositories written into it and the rest left
+  as it was, and it is put only if that changed it. The other computers'
+  days an older magpie kept here are fetched again the same way
+  (`Repos.Again`, `TestOthersDaysKeptWithoutRepositoriesComeAgain`). An
+  older magpie reads a day with `repo` in it and skips the field; a day
+  without one counts under no project. A computer writes only its own days,
+  so an older one never writes another's. An older magpie sharing from the
+  same computer (a second gateway, an older command line) puts yesterday
+  and today without them: such days are named again once a day (`namedOn`
+  in `usageState.Sent`, which it leaves), so the two don't write over each
+  other's files at every share
+  (`TestAnOlderMagpieSharingFromHereToo`). After each sync `usage.SettleShared`
   ([`shared_settle.go`](../../internal/usage/shared_settle.go)) counts each
   reported call once across the kept days: this computer's own row first,
   then a gateway that served it, then the largest copy (cost, tokens, then
@@ -96,6 +135,60 @@ clone a working tree or synchronize arbitrary files.
   `held`, which no reader reads, and comes back when what counted it goes
   (`TestReportedCallCountedOnceAcrossComputers`,
   `TestReportedCopiesKeptBeforeSettledOnce`).
+  The labels put on sessions go the same way, in one sealed file a computer,
+  `usage/<computer>.magpie-labels` (`shareLabels`, cheez_ai on X): this
+  computer's whole `session-labels.json` as merged
+  ([package `labels`](gateway-sessions.md#session-labels)), put when it
+  changed, and the others' read when theirs did. Of two changes to one label
+  of a session the later stands, and a tie keeps the label on. A label taken
+  off stays in the file for a year as taken off, so a computer that was off
+  doesn't bring it back; a computer off for longer does. Turning usage off
+  stops both ways: this computer's file stays on the server, as its days
+  do, and the labels brought in are kept here. A labels file that can't be
+  read, here or another computer's, fails the labels alone, never the days or
+  the quota history. An older magpie doesn't list the file, so it neither
+  reads nor removes it (`TestSessionLabelsSharedBetweenComputers`).
+  Session titles go only when picked beside the usage (`Config.SessionTitles`,
+  `session-titles=yes`, off by default; cheez_ai on X): one more sealed file a
+  computer, `usage/<computer>.magpie-titles`
+  ([`titles_share.go`](../../internal/davsync/titles_share.go)), with the
+  titles of the sessions its shared calls are of, at most 160 characters each,
+  and nothing else of them. Every title is masked first by the user's own
+  masking kinds and model (`masking.Titles`), secrets even with masking off,
+  and a kind set to warn is masked in a title too. One holding what a kind
+  blocks isn't sent. A masking error, or a masking model that isn't ready,
+  sends none, and takes back the ones sent before until it works again: the
+  round says so as a usage error and the days go on. The
+  others' titles are brought in whether this computer shares its own or not,
+  kept in `shared/` and shown on their calls in Usage > Requests. Turned off
+  (or with the usage off), the next sync takes the file off the server, and
+  the following ones try again until the server no longer lists it; the
+  other computers drop the titles when they next sync, so one that is
+  switched off keeps them until then. Sync turned off, or moved to another
+  server, leaves the file on the old one. A store that keeps versions, a
+  GitHub repository's history first, still holds the sealed file as it was.
+  The setup text a user copies to another computer leaves the pick out, and
+  an older magpie doesn't list the file (`TestSessionTitlesShared`,
+  `TestSessionTitlesNotMaskedDontGo`, `TestSessionTitlesMaskingFails`,
+  `TestSessionTitlesMaskedAnew`, `TestSessionTitlesTakenOffUntilGone`,
+  `TestSetupTextLeavesTheTitlesOut`).
+  A call another magpie passed on here (a Remote magpie provider) is the
+  agent's computer's: `usage.OwnDays` leaves this computer's row of it
+  (`Via` set) out of the days it puts, and once the passing computer's days
+  are kept here, the pages that list rows beside the other computers'
+  (`keepsRow`: Requests, the heatmap, the ledger) leave that row out too,
+  from that computer's first call kept here on, so each synced computer
+  counts the call once (`clearSet.passedOn` in
+  [`cleared.go`](../../internal/usage/cleared.go), rgb_cn on X,
+  `TestUsagePassedOnCountedOnce`). The passing magpie sends its stable computer id (`X-Magpie-Via-ID`,
+  stored in `usage.Extra.ViaID` without touching `rowSource`), which
+  matches the kept computer's id directly even when its display name was
+  set by hand or `Via` fell back to the caller's IP address (#10790).
+  `SharedDay.Host` also carries the sender's OS host name when it differs
+  from `Name`, so historical `Via` rows without `ViaID` still match
+  against `Name` or `Host` (whole or up to the first dot). The Overview,
+  this computer's alone, still counts the row, and so do a key's limit
+  and the allowances.
 - [`agents.go`](../../internal/davsync/agents.go) puts this computer's
   agents, with where each keeps its instructions, MCP servers, skills and
   subagents (`library.Mine`), at `usage/<id>.magpie-agents`, gzipped and
@@ -114,6 +207,109 @@ clone a working tree or synchronize arbitrary files.
   again at once. The record is no part of the backup, nor of a
   sync's hash: a tick for another computer's agent goes in the library as
   any tick does (`TestAgentOnAnotherComputerThroughSync`).
+- [`locals.go`](../../internal/davsync/locals.go) carries the plugins added
+  from a folder or a file, which no registry has (cheez_ai on X), whenever
+  the providers part is synced: one gzipped, sealed file a plugin,
+  `usage/<id>.magpie-plugin`, written only by the computer it comes from
+  (`plugin.Local`: its files, switch and options, through
+  `provider.CarriedOptions`). The id is made of that computer, the path there
+  and when it was added. The others keep a copy in `plugins/synced`
+  ([`plugin/locals.go`](../../internal/plugin/locals.go), `PutLocal`, which
+  installs its dependencies again); the author's folder is only ever read.
+  It is no part of the backup, a sync's hash, `Preview` or Undo, and an older
+  magpie passes the files by.
+  - A removal, of one's own or of a copy, writes
+    `usage/<id>.magpie-plugin-gone`, which wins over the record and stays. So
+    a record, a list or a gone file that is missing or can't be read is
+    unknown and takes nothing away (`TestSyncLocalPluginUnknown`). The
+    author's computer takes a plugin removed elsewhere off its list and
+    leaves the folder. A computer that follows the server puts nothing and
+    remembers what was removed on it (`NotHere`); so does any computer for a
+    copy that came switched off beside its own of the name, as telling of it
+    would take the plugin from the computer that uses it
+    (`TestSyncLocalPluginSameNameRemoved`).
+  - A copy whose code was changed isn't written over (`plugin.ErrEdited`);
+    the status says so, and `TakePlugin` (Update; `update-plugin` in the CLI)
+    takes the newer version, with the changed files kept in `sync/plugins`.
+    One whose plugin is removed elsewhere stays, no sync's any more
+    (`LetGoLocal`).
+  - The same name with other code comes switched off (`Twin`); the same code as
+    a plugin of this computer's own makes no copy.
+  - `node_modules`, dot folders, logs and databases are left out without a
+    word; files that look like secrets, over 16 MiB (or the biggest past
+    32 MiB in all), or that another system can't have are named
+    (`LocalPlugins.Stays`). When a file too big is code, or there are more than
+    5,000 files, the plugin isn't put, and the status says so (`TooBig`).
+  - What a copy's package.json needs is installed in its folder. When that
+    fails, the status has one line for it (`inOneLine`): the last one in which
+    Bun says why, "timed out" or "no network", and Bun's exit status only when
+    it printed nothing. The log has the rest
+    (`TestPutLocalInstallSaid`, with what Bun 1.5.0 printed). It is tried
+    again after an hour, or on a forced sync
+    (`TestSyncLocalPluginInstallRetried`).
+  - It is looked at every 15 minutes (`localsEvery`), and at once on a forced
+    sync or after plugins.json's path entries changed. Its failure is
+    the status's own line and never the sync's.
+- [`pages.go`](../../internal/davsync/pages.go) carries the Artifacts pages
+  (cheez_ai and Sn0wl3r0ker on X), when `Config.Pages` is on: off unless the
+  user turns it on, on each computer. Under `artifacts/`, all sealed:
+  `lists/<computer>.magpie-pages`, a computer's own list, which it alone
+  writes, and `<letter>/<print>.magpie-page`, one version, written once,
+  before a list names it, and never changed. What a page is comes from all the
+  lists together ([`artifact/lines.go`](../../internal/artifact/lines.go),
+  `PlanLines`), what it holds from
+  [`artifact/carry.go`](../../internal/artifact/carry.go).
+  - A version is named by its print, a hash of all it holds and of the version
+    it was made of. So two computers publishing one page without seeing each
+    other make two lines of it: both are kept, one at the page's address and
+    one at an address worked out from the version, the same on every computer
+    in whatever order they sync (`TestPlanLinesAnyOrder`). No clock decides.
+  - What goes is an allow-list: the versions, the page's title, description,
+    icon, folder and session memo, and the capabilities a shared page may have
+    (`carriedCaps`, `TestCarriedCapsAreNamed`). Its data, comments,
+    permissions, secrets, shared link, its link on the local network and its
+    agents' folders stay, and so does
+    any field or file nobody named there (`TestPageCarriesOnlyWhatIsNamed`,
+    `TestSyncPagesOnlyWhatIsNamed`). A version that waits for Update link says
+    so (`record.Asked`, `TestPageCarriedWaitsForUpdateLink`): a link of the
+    page from another computer waits too. A new store
+    beside a page has to be in its folder, or it is left behind when the page
+    moves (`TestPageStoresAreInItsFolder`).
+  - A page removed is said to be, by a line in every list from then on; one
+    that is only missing, from a list or from a disk, is removed nowhere
+    (`TestSyncPagesStoreLost`, `TestSyncPagesNewComputer`,
+    `TestSyncPagesServerLost`). A computer whose store lost pages keeps them in
+    its list until they have come in again (`awaited`), so the files stay on
+    the server. One with data, comments or a shared link where it arrives, one
+    on the local network too, is archived there instead, once; the latter link
+    stops. A version published after the one removed brings the page back.
+  - A list that can't be read says nothing: no page goes for it and no file
+    leaves the server while there is one. A computer whose own list is gone
+    from the server looks for each of its files there again and puts the ones
+    that are missing (`TestSyncPagesServerEmptied`); one lost by itself is put
+    by the look-through every 12 hours (`sweep`).
+  - A version with more than 32 MiB of files that no version before it had
+    (`MaxCarried`) stays on its computer; its place in the line is known, and
+    the next version holds what only that one had. `Config.PageMB` raises the
+    32 to one of `PageMBChoices` for the pages of this computer
+    (`SetPageMB`: Settings' row, `magpie webdav page-size`), and what was left
+    behind for its size is looked at again. A version that was offered once
+    stays offered when the limit is lowered.
+  - A version over `MaxCarried` goes in parts of `PartSize` (8 MiB), files of
+    their own beside the version's (`<print>.<i>-<n>.magpie-part`), as every
+    server's reads end at 64 MiB. The version's own file goes last, so one
+    that is there is whole. Parts put or taken in one round aren't again in
+    the next: `pagesState.Parts` on the way up, `.incoming` in the artifacts'
+    folder on the way down. Taking one asks nothing of the taker's own limit.
+    Parts without their version's file leave the server after `partsKept`.
+  - A file that no list needs is taken off a day after it was first seen so.
+    Turned off, a computer's list goes at once, with the files no other list
+    needs. On GitHub both are commits: the history keeps what was there.
+  - It is no part of the backup, a sync's hash, `Preview` or Undo. Its failure
+    is the status's own line (`Pages`) and never the sync's.
+  - It is looked at every 15 minutes (`pagesEvery`), and at once on a forced
+    sync or after a page changed here. A round begins no other version after a
+    minute; the next sync goes on, and the status says how many are left.
 - [`restore.go`](../../internal/davsync/restore.go) replaces local parts from
   the remote bundle, first keeping the local setup for Undo.
 - [`backup.go`](../../internal/gui/backup.go), the Settings form in
@@ -129,6 +325,14 @@ clone a working tree or synchronize arbitrary files.
   global one. A request whose context already names a proxy keeps it.
   `TestSyncTakesItsOwnProxy`, `TestSyncProxySaved`,
   `settings-sync-proxy.test.cjs`.
+- A redirect on the server's own origin is followed as it is. One to
+  another origin is followed for a read alone, as a WebDAV drive answers one
+  with a signed address of its storage, and with no sign-in, header of the
+  user's or `Referer` (`redirect.Bare` in
+  [`redirect.go`](../../internal/redirect/redirect.go)). Any other request
+  isn't sent on: Go would resend a PUT's body with a 307 and turn it into a
+  GET with a 302, whose 200 read as uploaded. WebDAV's error names the
+  address it points to. `TestDAVSignInStaysAtItsServer`.
 
 ## What stays on each computer
 
@@ -142,7 +346,10 @@ network (`LAN`) and the addresses let in to it (`AllowIPs`), the private
 hosts magpie may download from (`FetchPrivate`), the Dock, gateway
 mode, keeping awake, lightweight windows, WSL lookups, account discovery, when
 allowances are read, recording gateway conversations, the Mac terminal a
-session resumes in (`SessionTerminal`), what the menu bar shows and a
+session resumes in (`SessionTerminal`), what the menu bar shows, which
+lines the routing groups' cards show (`NoSavings`, `NoSavingsCard`,
+`NoSavingsPanel`, `NoGroupSavings`, `NoGroupTokens` and `NoNameLinks`: a
+line hidden on one computer came back from another's copy) and a
 container's update webhook (`UpdateHook` and its token, which `Collect`
 leaves out of every bundle, its keys or not). Launch at
 login is the system's own setting (`internal/autostart`) and the listen
@@ -222,7 +429,18 @@ with a key still syncs: its URLs and API, the header it is sent in, the
 account behind it (AWS, Vertex, Zhipu's team), a client certificate and the
 server's pin, and a secret header (`SecretHeader`) among the headers.
 Which providers there are, their names and icons, their order and the
-routing groups sync too. `TestProviderFieldsSortedForSync` fails on a new
+routing groups sync too, and so do the choices about the groups magpie finds
+on its own (huipeng on Discord: a provider synced unlisted lost its models'
+auto/* groups on the other computer, where "of one" was still off): found
+groups off, a model one provider serves a group too, and the providers kept
+out of them, as `Bundle.AutoGroups` ([`provider.AutoGroupChoices`](../../internal/provider/auto_group_choices.go)).
+A bundle from a magpie before them has none and leaves the choices here
+alone; at magpie's defaults they aren't hashed, so updating is no change to
+push; a provider kept here stays kept out when the other computer's choices
+come in (`MirrorAutoGroupChoices`); changed on one side they are that side's,
+on both the part's time decides (`joinAutoGroups`). See
+`TestBackupCarriesAutoGroupChoices`, `TestSyncAutoGroupChoices` and
+`TestAutoGroupDefaultsHashAsBefore`. `TestProviderFieldsSortedForSync` fails on a new
 field of `Provider` until it is put on one side. On, `withSettings` adds the
 `settingsOwn` sentinel to the own set: `withoutOwn` blanks every provider's
 settings in the hashes (`provider.WithoutSettings`), so a setting here is no
@@ -272,6 +490,23 @@ member shows as not ready on a computer without it. A file backup
 (`backup.Collect`) still carries the provider, with the mark, and a Restore
 keeps the mark a provider here has.
 
+A subscription, signed in with a built-in or served by a plugin, can be kept
+here the same way (chenxiang on Discord, Dunqing in #7229; the mark was
+dropped without a word before, `TestAccountThisDeviceKept`). What it needs
+travels apart from its record, so that stays too
+([`kept_here.go`](../../internal/davsync/kept_here.go)). Its sign-ins are left
+out both ways, as an unticked subscription's are (`signInsOut`). The plugin
+that serves it (`provider.PluginsKeptHere`: by the plugins' listing, or the
+move that put the subscription on it; one the listing says nothing of counts
+while a provider kept here has no plugin known to be its own) isn't removed
+here when another computer removes it, and doesn't go back up
+(`pluginsStaying`, kept in the state as `PluginsStay`); one added from a
+folder likewise (`localsSync.stays`). Once the provider syncs again, its
+npm plugin goes up as a new one would; the folder's stays this computer's.
+Removing the plugin on the computer that keeps the provider still removes it
+from the others (`TestKeptHereKeepsPluginAndSignIns`,
+`TestKeptHereKeepsLocalPlugin`, `TestPluginsKeptHere`).
+
 Sharing turned on at one computer never turns it on or off at another
 (Lullaby on Discord). A backup restored onto a new computer leaves sharing as
 that computer has it, off on a fresh one: sharing opens the gateway to the
@@ -295,6 +530,56 @@ there a key missing from the store was taken away
 (`TestFileImportKeepsKeysHere`, `TestBackupImportKeepsGatewayKeysHere`,
 `TestRestoreCLIKeepsGatewayKeysHere`). A first sync join still drops this
 computer's default key for the folder's (`keepUnseenGatewayKeys`).
+
+## How much usage the server keeps
+
+`Config.UsageDays` (#8034, #11423, #10458;
+[`usage_older.go`](../../internal/davsync/usage_older.go)) is how many of a
+computer's own days stay on the server: 0 for the 90 of the window, 365, or
+-1 for all (`UsageDaysChoices`). Settings has it as a row once usage is
+shared, the command line as `magpie webdav usage-days 90|365|all` (the same
+for `s3`, `azure`, `drive` and `github`); both end in `SetUsageDays`. Setting
+the sync up again keeps it.
+
+- **It is each computer's own choice, about its own files.** What another
+  computer keeps there is read whatever is chosen here
+  (`takeOlder`), so a computer set up later has the whole history of one that
+  keeps all (`TestEveryDayOfUsageReachesANewComputer`). An older magpie on
+  another computer reads the window only, and leaves the older files alone.
+  One sharing from the same computer takes them away again, and this one puts
+  them back at its next share.
+- **More days put only what the server lacks** (`putOlder`): a day listed
+  there is left as it is, unless it doesn't open with the passphrase in use.
+  **Fewer take this computer's own older files away** and nobody else's
+  (`removePast`, `TestFewerDaysOfUsageTakeOnlyOwnAway`); the history here
+  stays. Settings asks first.
+- **A share does a part of it**: at most `olderReads` (300) files read and
+  `olderWrites` (100) put or removed, 30 seconds each way, the newest days
+  first. The next sync goes on (`TestOlderUsageGoesOnAtTheNextShare`). On
+  GitHub every file put is a commit, which is what the 100 is for.
+- **A share goes on from the last one's day** (`usageState.goesOn`; `madeOn`,
+  kept among `Sent` so an older magpie sharing from the same computer leaves
+  it): the day it was on, put while it still went on, every day since, and
+  yesterday at the least. After days without a sync only yesterday and today
+  went up before, and the ones between never did
+  (`TestDaysWithoutASyncAreSharedToo`). A state with no `madeOn` has its
+  window looked through once for days that never went up
+  (`TestDaysAnOlderMagpieLeftOutAreShared`). Away for longer than the window,
+  `putOlder` puts the days that left it meanwhile
+  (`TestLongerWithoutASyncThanTheWindow`).
+- **An older day never holds up the others.** One that can't be read is asked
+  for again at the next share and is the status's usage error meanwhile; one
+  that doesn't open is left out until its file changes
+  (`TestAnOldDayThatWontOpen`). Nothing older is put from a usage log that
+  was read only in part (`TestNoOlderUsageFromALogReadInPart`).
+- Days past the window are put as they were counted: they are not named again
+  with their Git repositories (`usageState.Repos`), and session titles stay
+  within the 90 days.
+- The folder outgrows one listing: WebDAV's further pages are followed
+  through `Link: rel="next"` on the same host (`TestWebDAVListsEveryPage`),
+  and a GitHub folder of 1,000 entries or more, where the contents API stops,
+  is read as a tree (`TestGitHubListsPastAThousandFiles`). A listing that
+  can't be had whole fails the share: a day missing from it would look gone.
 
 ## Runtime and state
 
@@ -383,7 +668,8 @@ The Library page says so above its Instructions, MCP, Skills, Hooks,
 Subagents and Plugins tabs (and Memory while memory is synced), with a link
 to that setting (`followNote` in `plugins/library/client.js`,
 `library-follow-server.test.cjs`).
-`Configure` keeps the choice, as it keeps `AutoEvery`. The computer
+`Configure` keeps the choice, as it keeps `AutoEvery` (`AutoChoices`: off,
+3/15/30 min, 1/6/12 hours; #847, #10960). The computer
 followed is an ordinary two-way one (`TestFollowServer`,
 `TestFollowServerSendsNoSignIn`, `sync-follow-server.test.cjs`).
 
@@ -395,7 +681,8 @@ repository and `magpie github upload`, rather than WebDAV's recovery path.
 
 A WebDAV write over a whole backup never goes straight to the real name
 when the server can help it (`dav.put`). The sealed backup goes up as
-`magpie.magpie-backup.<head>.part`, named by its head so no other write
+`magpie.magpie-backup.<head>.tmp` (`.part` in older versions, a name Nextcloud
+refuses with 400, #8863), named by its head so no other write
 shares it, is checked whole there, and is moved over the real file (`MOVE`,
 `Overwrite: T`). A write cut off on the way leaves the last whole backup in
 place, and the writer's next sync removes the temporary file
@@ -407,9 +694,11 @@ straight write; with none, the next sync reads the file in full. When the
 version isn't the one read, the write goes straight with `If-Match`, and a
 412 is another computer's write as before. A first write (no version read)
 goes straight, as there is no backup to keep. A server that answers MOVE as
-not allowed or not done, or that tells no version, is written straight from
-then on; `version.NoMove` keeps that, so later writes go up once
-(`TestCutUploadKeepsTheLastBackup`, `TestNoMoveServerIsWrittenStraight`).
+not allowed or not done, that refuses the temporary file's name
+(`nameRefused`), or that tells no version, is written straight from then on; `version.NoMove` keeps that, so later writes go up once
+(`TestCutUploadKeepsTheLastBackup`, `TestNoMoveServerIsWrittenStraight`,
+`TestNextcloudTakesTheTemporaryName`,
+`TestRefusedTemporaryNameIsWrittenStraight`).
 
 A file cut short under the real name (a server written straight, or one
 written by a magpie before the move) is rebuilt, without a stop, by the
@@ -652,7 +941,35 @@ clock.
   (`ICloudGone`; `icloud_test.go`, `auto-backup-icloud.test.cjs`).
 - **Sign-ins:** off unless picked (`SignIns`, with `Passphrase`); see
   [Sign-ins, when picked](#sign-ins-when-picked).
-- **Plugins:** ride the providers part. `AddPlugins` only adds, so a removal is
+- **Plugins:** ride the providers part. A restore of a file the user picked
+  names the ones that aren't here before it installs them
+  (`Bundle.NewPlugins`, what `provider.AddPlugins` would install, a git one by
+  its address). Import asks `POST /api/backup/look`, which opens the file and
+  puts nothing in, shows them under a ticked tick and waits for a second
+  Import; another file or passphrase, or the file saved over since (it is
+  read again at each Import), is looked at afresh. `magpie restore` asks once
+  on a terminal; `--plugins` and `--no-plugins` answer without one.
+  `Parts.Plugins` is the answer: the list that was shown, by the names
+  `NewPlugins` gave, and what is installed is those of it that are in the file
+  and still not here. Not given, it is none, and `Result.PluginsSkipped` names
+  them: `POST /api/backup/import` without `plugins`, and `magpie restore` with
+  no terminal and no flag (its passphrase piped in), where no one has seen the
+  list. Restoring one of magpie's own automatic backups installs them and says
+  which were added or failed. A plugin here is told from the file's by its
+  package (`plugin.Name`): the same one from npm at another version, or the
+  same repository at another ref, stays as it is and isn't named. A
+  repository's package is known only once it is fetched, so one that is a
+  plugin here from another address is named, then refused before `plugins/` is
+  touched (`plugin.KeepHere`, `TestKeepHere`). A name is shown on one line, as
+  text: one with a character other than printable ASCII is quoted
+  (`shownSpec`, `ShownNames`).
+  A plugin added from a folder or a file isn't in a file (`Carried`; a sync
+  carries it beside the backup, see `locals.go` above):
+  `WithPluginsLeft` names those in one the user makes
+  (`Bundle.PluginsLeft`, names only, never a path; not in a sync's or an
+  automatic backup's), so making it and restoring it both say so
+  (`TestRestoreNamesPlugins`, `import-plugins.test.cjs`). In a sync,
+  `AddPlugins` only adds, so a removal is
   `syncOnce`'s: it keeps the names both sides had after the last sync
   (`state.Plugins`), and a name one side has since lost is removed on the other
   (`pluginPlan`, `removePlugin`), however the providers part came out. One that
@@ -691,13 +1008,19 @@ A backup file made by `magpie backup` or Settings → Sync → Export carries th
 usage history unless `--no-usage` (or the Export form's tick) leaves it out
 (JasonLeeForOnly on Discord: a server moved by backup and restore lost every
 call). [`WithUsage`](../../internal/backup/backup.go) puts in `Bundle.Usage`:
-usage.jsonl's whole lines, gzipped ([`LogBackup`](../../internal/usage/backup_log.go);
-a line still being written is left out), their count, and the gzipped quota
-history (`provider.QuotaHistoryData`). `Collect` never adds it, so a sync, a
+the log's whole lines, its parts in `usage-archive/` and then usage.jsonl
+([the log on disk](gateway-sessions.md#the-log-on-disk)), gzipped
+([`LogBackup`](../../internal/usage/backup_log.go); a line still being
+written is left out, and a part that can't be read fails the backup), their count, and the gzipped quota
+history (`provider.QuotaHistoryData`), and the gzipped labels on sessions
+(`labels.Data`; labels that can't be read fail the backup, as they would be
+missing from it unsaid). `Collect` never adds it, so a sync, a
 join and an automatic backup carry no usage: sync shares usage by day files
 (`usage.go`), and an automatic backup would hold the whole log every day.
-Routing history (debug data) and `usage-others` (the other computers' days)
-are never in a backup file.
+Routing history (debug data), `usage-others` (the other computers' days),
+`usage-remote` (the days read through a Remote magpie) and
+`repo-folders.json` (which repository each folder here belongs to) are never
+in a backup file.
 
 `Restore` with `Parts.Usage` (on in `All`; `magpie restore --no-usage` and
 the Import form's tick turn it off) merges, never replaces:
@@ -705,7 +1028,8 @@ the Import form's tick turn it off) merges, never replaces:
 this log doesn't have, compared byte for byte as a multiset, so a line here
 is passed over as often as it is here. Restoring the same file twice adds
 nothing; two calls the old log had as the same bytes both arrive; a line
-that isn't a JSON object is passed over. Most of the log is read before the
+that isn't a JSON object is passed over. The labels are merged as sync
+merges them (`labels.Merge`). Most of the log is read before the
 gateway's log lock is taken, the rest under it, and the new lines are
 appended with O_APPEND a few MB at a time after a newline if the log ends
 in an unfinished line. Rows keep `Computer == ""`: they are this computer's
@@ -766,6 +1090,31 @@ moves magpie's own files and cache to another disk, and back.
   into place. The empty `magpie` folder on the disk is then removed. The
   config moves first: a cache that fails after it says so and leaves the
   config moved.
+- **Other accounts (Windows):** a drive other than the profile's lets every
+  account on the computer read and change what is made on it.
+  `makePrivate` makes the `magpie` folder there with permissions of its own
+  (the user, administrators, SYSTEM), before anything is copied into it; an
+  empty one another account made is made anew. `KeepPrivate`
+  ([`private_windows.go`](../../internal/appdir/private_windows.go)), at
+  every start and after a move, takes from the config and cache folders,
+  wherever they are (a portable magpie's `data`, `XDG_CONFIG_HOME`), what
+  the folder above gives everyone. What the user gives an account by hand
+  stays. exFAT and FAT32 keep no permissions, and a share is its server's
+  to guard: both are used as they are. The temporary folder is the user's
+  own to place too (`TEMP=D:\Temp`): what magpie puts there (the Claude
+  bridge's callback token, requests and replies on their way, the script an
+  update runs as administrator) is made by `appdir.MkdirTemp` and
+  `appdir.CreateTemp` ([`temp_windows.go`](../../internal/appdir/temp_windows.go)),
+  the user's alone from the moment it is there, never by `os`'s
+  (`TestTempsAreMadeHere`). The Claude bridge's work folder, whose name can
+  be guessed, is `claude-work-<account's number>` there and used only when
+  no other account made it or was let in (`appdir.OnlyMine`).
+  The program itself is kept the same way
+  ([`program_windows.go`](../../internal/appdir/program_windows.go)): see
+  the installed copy in [gui-shell.md](gui-shell.md). A portable magpie takes
+  `data`, `.portable` and `webview-profile` beside its exe only when no other
+  account of the computer put them there (`appdir.TrustBeside`); otherwise it
+  logs so and uses its usual folders.
 - **Disk gone:** a link that leads nowhere is `UnreachableError`. `cli.Main`
   stops on it, with a native alert from the app (as #989), rather than
   starting an empty magpie that would write a new config over the link.
@@ -926,6 +1275,18 @@ switch that anyone with the file and the passphrase can use those accounts.
   (`TestRestoreSignInsNeverWritesAnOlderTokenOver`,
   `TestRestoreSignInsLeavesAnAmbiguousAccount`,
   `TestRestoreSignInsSignsCodexInOnlyWhereSignedOut`).
+- **Settings left of a subscription nobody is signed in to.** The line that
+  names a subscription the synced settings use with no account here
+  (`View.SignIn`, `provider.NotSignedIn`) ends with **Remove these
+  settings…**: with no account it has no row under Providers to remove it
+  from, so its model picks stayed in the sync for ever (CyberCaius on
+  Discord). `davsync.ForgetPicks` (`forget-picks` on `/api/davsync`,
+  `magpie <kind> forget <id>`) removes them here (`provider.ForgetPicks`,
+  only of ids `NotSignedIn` names) and syncs, which takes them from the
+  other computers as any change to the providers does; one signed in to it
+  goes back to the default models. No sign-in is touched. A computer that
+  follows the server is refused (`TestForgetPicksReachesEveryComputer`,
+  `TestForgetPicks`, `sync-sign-in.test.cjs`).
 - **Sync** merges per record against the hashes of the last sync
   (`SyncState.SignIns`, [`MergeSignIns`](../../internal/provider/signins_carry.go)):
   the later renewal wins; a record one side removed is removed on the other
@@ -966,8 +1327,8 @@ switch that anyone with the file and the passphrase can use those accounts.
 
 @Elizabe38532427 on X asked for Claude Code's and Codex's own settings to
 go with a sync. [`library.CollectAgentFiles`](../../internal/library/agent_files.go)
-reads Claude Code's `settings.json`, Codex's `config.toml` and Pi's
-`settings.json` as leaf keys (`AgentFile`, `AgentKey`), and
+reads Claude Code's `settings.json`, Codex's `config.toml`, Pi's
+`settings.json` and omp's `config.yml` (or `config.yaml`) as leaf keys (`AgentFile`, `AgentKey`), and
 `PutAgentFiles` writes them in. Each place picks them on its own: Sync's
 **Agents' own settings** under Advanced (`Config.AgentFiles`, `set
 agent-settings=yes`), Export's **With the agents' own settings**
@@ -983,7 +1344,10 @@ with them (`Parts.AgentFiles`). Back up by itself doesn't carry them.
   `awsAuthRefresh`, `otelHeadersHelper`…). So is what magpie writes and
   works out again on each computer: Claude's `env` and model keys, and a
   status line that runs magpie; Codex's `model*`, base URLs, profiles,
-  providers and its status line feature; Pi's default provider and model.
+  providers and its status line feature; Pi's default provider and model;
+  omp's `modelRoles`, `retry.fallbackChains`, `enabledModels`,
+  `task.agentModelOverrides`, `defaultThinkingLevel`, `advisor`, `providers`,
+  and `models` (`models.yml` is separate).
   A status line of the user's own goes as its command; the script it runs
   is not copied. Any value naming magpie, its
   data folder or the gateway's address is left out (`namesMagpie`), judged
@@ -1140,6 +1504,25 @@ with them (`Parts.AgentFiles`). Back up by itself doesn't carry them.
   nothing on one without (`TestArchiveNeverOnDiskUnasked`,
   `TestRequestArchiveLocalIsThisComputers`).
 
+Calls are saved one after another, each masked first, so a burst (refusals
+tried again, requests an agent gives up on) waits its turn: up to
+`archiveQueue` (512) calls and `archiveQueueBytes` (1 GiB) of bodies, each
+body's file closed while it waits (`spool.park`). Those files, and the others
+the gateway makes in the temporary folder, hold bodies not masked yet. A
+magpie quit or killed leaves them there, so the next one removes those a day
+old as it starts and each hour (`gatewayTemps` in
+[`temp_sweep.go`](../../internal/gateway/temp_sweep.go), which
+`TestEveryGatewayTempIsSwept` holds to every such file). It was 16 calls, and the
+rest of a burst was dropped with only a line in the log while their rows
+named an archive (cxzlw on Discord). `ArchiveMissing` says of a name whether
+it is waiting, was dropped or failed to save (the last 512 lost are
+remembered, until magpie restarts), and a row's archive that can't be opened
+says that (`archiveMissing` in
+[`internal/gui/archive.go`](../../internal/gui/archive.go)). A failed or
+canceled call is archived as one that went well (`TestArchiveKeepsABurst`,
+`TestArchiveSaysWhyACallIsMissing`,
+`TestArchiveKeepsFailedAndCanceledCalls`).
+
 A library skill turned off on one computer (`OffHere`, see
 [library](library.md)) stays off there alone: the library part never carries
 it, and putting another computer's library keeps it, so the others keep the
@@ -1248,7 +1631,9 @@ was changed here). `Status` gives them as the view's `libraryLeft` and
 `libraryProblems`, dropping a problem settled since (`library.Unsettled`:
 Update fetched the skill), and Settings › Sync shows them in red under the
 status (`askPreviewRows` in syncfiles.js; `TestSyncSkillsBySourceAndLeftOut`,
-`sync-library-left.test.cjs`). A restore (`backup.Restore` through the
+`sync-library-left.test.cjs`). `magpie webdav` (and `s3`, `azure`, `drive`,
+`github`) prints both under its status too (`libraryLines` in
+webdav_cli.go), for a computer with no window. A restore (`backup.Restore` through the
 restore and plan paths) doesn't record them yet.
 
 Skill and local plugin files carried by `readSkillsMax` leave dependency

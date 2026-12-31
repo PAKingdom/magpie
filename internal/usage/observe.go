@@ -45,6 +45,13 @@ type Request struct {
 	// Agent the agent that sent it, Session its native session when it
 	// names one, else magpie's
 	Agent, Session string
+	// Conversation answers the id an agent's own turns of one conversation
+	// share: Session, else, for an agent that sends no session (agy), one
+	// made from how the conversation opens; "" when nothing tells. It reads
+	// the body, so only an observer that wants it asks, and only during
+	// Begin. Only Session names a transcript of the agent's. nil in a
+	// Request the gateway didn't make.
+	Conversation func() string
 	// Kind its call kind ("web_search", "vision", …), "auxiliary" for
 	// Claude's tool-less small helper calls, "" for an agent's own turn
 	Kind string
@@ -151,10 +158,12 @@ func ObservedBodies() Bodies {
 	return b
 }
 
+// observeLedger is the first of Append's steps, before r's line is written.
 func observeLedger(r Record) {
 	for _, o := range Observers() {
 		o.Ledger(r)
 	}
+	spentWriting(r)
 }
 
 // BodyCut ends a body the gateway captured only the start of.

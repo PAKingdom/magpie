@@ -72,7 +72,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, false));
         await page.goto("http://magpie.test/?view=usage");
-        await page.waitForSelector("#subscriptionUsage .subscription-card");
+        await page.waitForSelector("#subscriptionUsage > .subscription-card[data-provider]");
 
         // cards until the reader picks the table
         assert.equal(await page.locator(".qt").count(), 0);
@@ -138,13 +138,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // the page itself never scrolls sideways; the table scrolls in its box
         const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         assert.ok(over <= 0, `the page scrolls sideways by ${over}px`);
+        // every window's bar is as long as the others, whatever its
+        // column's width (chen on Discord: a 1 day bar longer than the 7
+        // days one, each stretched to its column)
+        const bars = await page.$$eval(".qt .quota-track", (ts) => ts.map((x) => x.getBoundingClientRect().width));
+        assert.ok(bars.length > 10, `bars: ${bars.length}`);
+        assert.ok(Math.max(...bars) - Math.min(...bars) < 0.5, `bar widths: ${[...new Set(bars)].join(", ")}`);
         const box = await page.$eval(".qt-wrap", (b) => ({ w: b.clientWidth, s: b.scrollWidth, page: document.documentElement.clientWidth, right: b.getBoundingClientRect().right }));
         assert.ok(box.right <= box.page + 1, "the table's box stays inside the page");
         if (width === 420) assert.ok(box.s > box.w, "a narrow table scrolls in its box");
 
         // back to the cards
         await page.locator("#quotaView .opt", { hasText: CARDS[lang] }).click();
-        await page.waitForSelector("#subscriptionUsage .subscription-card");
+        await page.waitForSelector("#subscriptionUsage > .subscription-card[data-provider]");
         assert.equal(await page.locator(".qt").count(), 0);
         assert.equal(await page.evaluate(() => document.querySelector("#subscriptionUsage").classList.contains("tabled")), false);
         assert.deepEqual(errors, []);

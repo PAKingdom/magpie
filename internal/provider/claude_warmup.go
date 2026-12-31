@@ -159,7 +159,7 @@ func claudeWarmedNow(user string) {
 		c.m[key] = e
 	}
 	c.Unlock()
-	StaleAllowance("claude", user)
+	allowanceHeard(user)
 }
 
 // ClaudeWarmed is when magpie last started a window of each Claude account,
@@ -169,7 +169,7 @@ func ClaudeWarmed() map[string]time.Time { return codexWarmedIn(claudeWarmPath()
 // KeepClaudeWindowsWarm starts the Claude accounts' windows as they reset,
 // while settings say to, each with one request send makes.
 func KeepClaudeWindowsWarm(ctx context.Context, send func(ctx context.Context, configDir string) error) {
-	keepWarm(ctx, "claude", claudeWarmer(send), func() (string, []string) { s := settings.Load(); return s.ClaudeWarmup, s.ClaudeWarmAts })
+	keepWarm(ctx, "claude", claudeWarmer(send), func() (string, []string) { s := settings.Load(); return string(s.ClaudeWarmup), s.ClaudeWarmAts })
 }
 
 // claudeWarmer is the scheduled Claude warm-up, each account at its own
@@ -177,9 +177,14 @@ func KeepClaudeWindowsWarm(ctx context.Context, send func(ctx context.Context, c
 // set in.
 func claudeWarmer(send func(ctx context.Context, configDir string) error) codexWarmer {
 	return codexWarmer{path: claudeWarmPath(), now: time.Now, usage: claudeWarmUsage, send: warmClaudeLogin(send),
-		expect: claudeWindowsExpected, warmed: claudeWarmedNow, held: claudeHeldFull, ownAt: claudeWarmAtOf,
-		zone: warmZone(settings.ClockClaudeWarm, settings.ClockClaudeWarmOf), pause: warmSpacing}
+		expect: claudeWindowsExpected, warmed: claudeWarmedNow, unread: claudeReadsHeld, held: claudeHeldFull, ownAt: claudeWarmAtOf,
+		zone: warmZone(settings.ClockClaudeWarm, settings.ClockClaudeWarmOf), pause: warmSpacing,
+		quiet: warmQuiet(settings.ClockClaudeQuiet, func(s settings.Settings) string { return s.ClaudeWarmQuiet })}
 }
+
+// claudeReadsHeld is whether no reading follows a warm-up by itself:
+// Claude's allowance, or every one, read only when the user asks.
+func claudeReadsHeld() bool { return ClaudeReadsAsked() || readsAsked() }
 
 // claudeWarmAtOf is the Claude accounts' own times of day (settings'
 // ClaudeWarmAtOf), "" for one that has none.
@@ -191,7 +196,7 @@ func claudeWarmAtOf() map[string]string {
 // its 5-hour window at, "off" for none; false when it follows settings'
 // ClaudeWarmAts.
 func ClaudeWarmAtOf(user string) (string, bool) {
-	at, ok := settings.Shared().ClaudeWarmAtOf[strings.ToLower(strings.TrimSpace(user))]
+	at, ok := settings.Ref().ClaudeWarmAtOf[strings.ToLower(strings.TrimSpace(user))]
 	return at, ok
 }
 
@@ -232,8 +237,5 @@ func forgetClaudeAccountSettings(user string) error {
 // account (ClaudeExtraUsage), or its extra usage at the cap set on its
 // Usage credits (Allowance.extraCapped).
 func claudeHeldFull(user string, q SubscriptionQuota, now time.Time) bool {
-	if !ClaudeExtraUsage() {
-		return true
-	}
-	return allowanceOf(q.Windows, now).extraCapped("", AccountCapsOf("claude", user), now).Credits
+	return ClaudeExtraHeld(user, allowanceOf(q.Windows, now), now)
 }

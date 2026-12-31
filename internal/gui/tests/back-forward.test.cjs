@@ -101,7 +101,7 @@ async function open(browser, lang, url) {
   p.setDefaultTimeout(5000);
   p.setDefaultNavigationTimeout(60000);
   const errors = [];
-  p.on("pageerror", (e) => { if (!/due to access control checks/.test(e.message)) errors.push(e.message); });
+  p.on("pageerror", (e) => errors.push(e.message));
   await p.route("**/*", server(lang));
   await p.goto(url);
   return { p, ctx, errors };
@@ -203,6 +203,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // an editor with a change: Back asks; kept, the page stays as it was
         await groupsView.locator(".rt-gnew").click();
+        await p.locator(".row-menu .rm-item").nth(1).click(); // its menu's Standard
         const name = groupsView.locator(".rt-gedit input").first();
         await name.fill("Typed");
         assert.equal(await p.evaluate(() => !!magpie.call("routing", "dirty")), true, "the editor holds a change");

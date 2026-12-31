@@ -54,6 +54,15 @@ type updater struct {
 	// the start of its download (updateNow); how far behind the newest it
 	// can be is counted from it (givesWay)
 	stagedFound time.Time
+	// stagedIn: when staged's download came in (updateNow); with downloads
+	// on a click it gives way to a newer version only freshAfter after it
+	// (lapsed)
+	stagedIn time.Time
+	// passedBy: ready, a newer version out than staged, which the
+	// restart doesn't go into (held, wait or keep); the version row offers
+	// it (Moer on Discord: each update was two, into the one downloaded
+	// and then into the newest)
+	passedBy string
 	// channel: the channel latest was found on, Settings' Stable or Daily
 	// ("" every version); newest, the newest release on every version when
 	// that is newer than this one and the channel has nothing newer
@@ -68,6 +77,9 @@ type updater struct {
 	// under way is the clock's
 	blocked *update.Blocked
 	byClock bool
+	// onHeld tells the user that newer versions need a newer macOS than
+	// this Mac has (tellHeld)
+	onHeld func(update.Held)
 	// fetch: the check under way is a click on Download update, which
 	// downloads what it finds whatever Settings' NoAutoDownload says; with
 	// it on, any other check stops at found (#2296)
@@ -179,8 +191,12 @@ type updateJSON struct {
 	// it, and "up to date on Daily" read as an update that never came
 	// (realfxw on X: 0.1.4445 on Daily, whose pick was 0.1.4395, restarted
 	// again and again)
-	Ahead bool  `json:"ahead,omitempty"`
-	Done  int64 `json:"done,omitempty"` // downloading: bytes so far
+	Ahead bool `json:"ahead,omitempty"`
+	// PassedBy: ready, a newer version is out than the one downloaded
+	// (Latest), which Restart to update doesn't go into (givesWay); a
+	// Check, asked, downloads it
+	PassedBy string `json:"passedBy,omitempty"`
+	Done     int64  `json:"done,omitempty"` // downloading: bytes so far
 	// downloading: the step under way, "" before the first
 	// (update.StepDownload, StepRetry, StepVerify, StepUnpack,
 	// StepSignature), and how fast the bytes came over the last seconds,
@@ -189,6 +205,9 @@ type updateJSON struct {
 	Speed int64  `json:"speed,omitempty"`
 	// blocked: the version this computer wouldn't start, and why (#894)
 	Blocked *update.Blocked `json:"blocked,omitempty"`
+	// Held: latest or blocked, a newer version this Mac's macOS is too old
+	// for, which magpie doesn't install
+	Held *update.Held `json:"held,omitempty"`
 
 	// Quiet: a newer version is out but the header's pill was dismissed
 	// less than update.Quiet ago, and none is urgent, so the pill stays out
@@ -372,6 +391,7 @@ func (u *updater) place(goos string, gui bool) {
 				u.bundleExe = exe
 				u.self, _ = os.Stat(exe)
 			}
+			u.blocked = update.ReadBlocked(Version)
 		}
 	} else if goos != "darwin" || !gui {
 		if exe, err := executable(); err == nil {
@@ -587,13 +607,18 @@ func (u *updater) asking() bool {
 // that shows the update before it is put in.
 const freshAfter = 5 * time.Minute
 
-// freshen asks the feed again when a version downloaded waits and the
-// feed was last asked over freshAfter ago (#910), for the notes. recheck
-// leaves the one waiting, which is what the dialog then names and the
-// restart goes into (canlee886, sakamotokurome on X).
+// freshen asks the feed again when a version downloaded waits, or one
+// is found (downloads on a click), and the feed was last asked over
+// freshAfter ago (#910), for the notes. recheck leaves the one waiting,
+// which is what the dialog then names and the restart goes into
+// (canlee886, sakamotokurome on X), unless downloads are on a click and a
+// newer one is out (lapsed): the dialog names that one, found, and its
+// Restart to update downloads it. A found one is the newest the feed
+// names, which the dialog asks about before anything is downloaded
+// (噜噜噜~ on Discord).
 func (u *updater) freshen() {
 	u.mu.Lock()
-	stale := u.state == "ready" && u.staged != "" && time.Since(u.asked) >= freshAfter
+	stale := (u.state == "ready" && u.staged != "" || u.state == "found") && time.Since(u.asked) >= freshAfter
 	u.mu.Unlock()
 	if stale {
 		// the dialog asks for nothing to be downloaded; it names the one
@@ -737,14 +762,36 @@ func (u *updater) run() {
 	// Discord: "能否先重启用已经下载好的版本…除非相差 > 3 天").
 	newer := err == nil && u.latest != nil && update.Newer(rel.Version, u.latest.Version)
 	held := u.staged != "" && newer && !hold && !wait && !u.keep && !(u.waiting && !u.restarting) && !u.givesWay(rel)
+	// With downloads on a click (hold), a version downloaded and left
+	// there (the ask's Later, or Settings' Download update and no restart)
+	// gives way to a newer one out since, as found: nothing is downloaded,
+	// and the pill and the ask name the newest, which a click then
+	// downloads. It was the one restarted into, by the ask's check too
+	// (keep), while newer ones came out, so each update left the user one
+	// more to do (噜噜噜~ on Discord). It stays while a restart waits to go
+	// into it, and for freshAfter after it came in: a click's download
+	// restarts into it at once, and a check that came meanwhile (again)
+	// isn't to take it away.
+	lapsed := hold && newer && u.staged != "" && !u.waiting && !updateNow().Before(u.stagedIn.Add(freshAfter))
+	if lapsed {
+		u.staged = ""
+	}
 	if held {
 		// an urgent release between the one waiting and the newest isn't
 		// in the newest's notes: once one is known (u.behind.Urgent) the next
 		// check downloads it
-		go u.urgentBetween(rel.Version, lang)
+		go u.urgentBetween(Version, rel.Version, lang)
 	}
 	if u.staged != "" && u.latest != nil && (err != nil || !newer || hold || wait || u.keep || u.waiting && !u.restarting || held) {
 		u.state = "ready" // what was downloaded is still the latest
+		if err == nil {
+			// with downloads on a click (hold) the newer one is found once
+			// staged has lapsed
+			u.passedBy = ""
+			if newer && !hold {
+				u.passedBy = rel.Version
+			}
+		}
 		if u.restarting {
 			// a restart's answer, in after the restart stopped waiting for
 			// it (a slow feed): the page's restart once it is in doesn't
@@ -772,7 +819,7 @@ func (u *updater) run() {
 		if u.behind.Urgent == "" {
 			// an urgent release between this one and the latest: its
 			// notes aren't the latest's
-			go u.urgentBetween(rel.Version, lang)
+			go u.urgentBetween(Version, rel.Version, lang)
 		}
 	}
 	switch {
@@ -781,6 +828,7 @@ func (u *updater) run() {
 		return
 	case !update.Newer(rel.Version, Version):
 		u.state = "latest"
+		go u.tellHeld()
 		return
 	case u.bundle == "" && u.exe == "":
 		u.state = "available" // the user fetches it from the release page
@@ -834,12 +882,17 @@ func (u *updater) run() {
 	u.mu.Lock()
 	again := u.again
 	u.again = false
+	if errors.As(err, new(*update.BlockedError)) {
+		u.wontStart(err) // this Mac's macOS is too old for it (update.Stage)
+		go u.tellHeld()
+		return
+	}
 	if err != nil {
 		log.Println("update:", err)
 		u.state, u.err, u.retry, u.mirror, u.network = "error", err.Error(), true, update.MirrorOf(err), update.Network(err)
 		return
 	}
-	u.state, u.staged, u.stagedFound = "ready", staged, found
+	u.state, u.staged, u.stagedFound, u.stagedIn = "ready", staged, found, updateNow()
 	if u.restarting {
 		u.restartGot = rel.Version // the restart goes into it as it is
 	}
@@ -912,6 +965,29 @@ func (u *updater) wontStart(err error) {
 	u.err = err.Error()
 }
 
+// heldBack is the newer version this Mac's macOS is too old for, nil when
+// there is none or something else is to be said. Called with u.mu held.
+func (u *updater) heldBack() *update.Held {
+	switch {
+	case u.state == "latest" && u.latest != nil:
+		return u.latest.Held
+	case u.state == "blocked" && u.blocked != nil:
+		return u.blocked.Held
+	}
+	return nil
+}
+
+// tellHeld tells the user, once, that this Mac gets no newer version until
+// its macOS is (update.SayHeld).
+func (u *updater) tellHeld() {
+	u.mu.Lock()
+	h, tell := u.heldBack(), u.onHeld
+	u.mu.Unlock()
+	if h != nil && tell != nil && update.SayHeld(h) {
+		tell(*h)
+	}
+}
+
 // assetSize is the size of rel's file this app downloads to update
 // itself, 0 when the feed doesn't say.
 func (u *updater) assetSize(rel *update.Release) int64 {
@@ -966,6 +1042,9 @@ func (u *updater) jsonIn(lang string) updateJSON {
 	if u.state == "error" {
 		j.Mirror, j.Network = u.mirror, u.network
 	}
+	if u.state == "ready" && u.latest != nil && update.Newer(u.passedBy, u.latest.Version) {
+		j.PassedBy = u.passedBy
+	}
 	if u.state == "checking" && u.staged != "" && !(u.waiting && u.waitAsked) {
 		// what was downloaded can still be restarted into; not when a
 		// click's restart waits on this check, which the page shows
@@ -991,6 +1070,9 @@ func (u *updater) jsonIn(lang string) updateJSON {
 	}
 	if u.state == "blocked" {
 		j.Blocked = u.blocked
+	}
+	if j.State == u.state {
+		j.Held = u.heldBack()
 	}
 	switch j.State {
 	case "ready", "found", "available":
@@ -1041,18 +1123,18 @@ func hookIn(h update.Hook, latest string) *hookJSON {
 	return j
 }
 
-// urgentBetween notes it when a release after this one up to latest is
+// urgentBetween notes it when a release after from, this one, up to latest is
 // urgent: a security fix a few releases back isn't in the latest's notes.
-func (u *updater) urgentBetween(latest, lang string) {
+func (u *updater) urgentBetween(from, latest, lang string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	notes, err := update.NotesBetween(ctx, Version, latest, lang)
+	notes, err := update.NotesBetween(ctx, from, latest, lang)
 	if err != nil {
 		return
 	}
 	for _, n := range notes {
 		if update.UrgentIn(n.Notes) {
-			b := update.NoteUrgent(Version, n.Version)
+			b := update.NoteUrgent(from, n.Version)
 			u.mu.Lock()
 			u.behind = b
 			u.mu.Unlock()

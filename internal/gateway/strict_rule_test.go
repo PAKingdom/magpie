@@ -30,3 +30,16 @@ func TestStrictRuleScope(t *testing.T) {
 		}
 	}
 }
+
+func TestStrictOverlap(t *testing.T) {
+	g := provider.Group{Rules: []provider.Rule{{Use: "group/B", More: []string{"group/A"}, Strict: true}}}
+	ms := []provider.Member{
+		{ID: "group/A", Model: "shared", At: 1, Also: []provider.Member{{ID: "group/B", Model: "shared", At: 3}}},
+		{ID: "group/B", Model: "first", At: 2},
+		{ID: "other", Model: "outside"},
+	}
+	got := strictMembers(g, &RuleHit{N: 1}, ms)
+	if len(got) != 2 || got[0].At != 2 || got[1].At != 3 || got[1].ID != "group/B" {
+		t.Fatalf("wrong strict order or scope: %v", got)
+	}
+}

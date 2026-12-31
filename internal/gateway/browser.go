@@ -18,7 +18,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/browserext"
+	"github.com/yetone/magpie/internal/budget"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/uncpath"
 )
 
 // Magpie Browser: the agents magpie serves use the user's own browser,
@@ -79,11 +81,20 @@ type browserRelay struct {
 	mu      sync.Mutex
 	conns   []*browserConn
 	chosen  map[string]*browserConn // session → the browser it picked
-	pending map[string]chan json.RawMessage
+	pending map[string]browserAsked
 	next    uint64
 	ids     uint64
 }
 
+// browserAsked is a call waiting for its result, and the browser it was
+// handed to: no other's answer is its result.
+type browserAsked struct {
+	of *browserConn
+	ch chan json.RawMessage
+}
+
+// browserConn is a connected extension, its version and agent as its hello
+// said them.
 type browserConn struct {
 	c       *websocket.Conn
 	id      string // b1, b2: in the order they connected, while magpie runs
@@ -373,14 +384,63 @@ func (b *browserRelay) remove(c *browserConn) {
 	b.mu.Unlock()
 }
 
-func (b *browserRelay) answered(id string, result json.RawMessage) {
+// answered hands c's result to the call that waits for it. The ids are
+// counted, so a browser connected with someone's gateway key can name
+// another's call: that one isn't its to answer, or what it said would be
+// read as the user's own page by the user's agent.
+func (b *browserRelay) answered(c *browserConn, id string, result json.RawMessage) {
 	b.mu.Lock()
-	ch := b.pending[id]
-	delete(b.pending, id)
-	b.mu.Unlock()
-	if ch != nil {
-		ch <- result
+	asked, ok := b.pending[id]
+	ok = ok && asked.of == c
+	if ok {
+		delete(b.pending, id)
 	}
+	b.mu.Unlock()
+	if ok {
+		asked.ch <- result
+	}
+}
+
+// browserUploadRefusal is why the files browser_upload's args name aren't
+// handed to the browser, which opens them as the user (uncpath). They are
+// read as the extension reads them: "paths" and no other case of it, and
+// what isn't a list of strings, which it would make strings of, is
+// refused. The browser may be Windows' where magpie runs in WSL.
+func browserUploadRefusal(args json.RawMessage) string {
+	var a map[string]json.RawMessage
+	if json.Unmarshal(args, &a) != nil || a["paths"] == nil {
+		return "" // no files: the extension says so
+	}
+	var paths []string
+	if json.Unmarshal(a["paths"], &paths) != nil {
+		return "paths is a list of strings: the files' full paths on this computer"
+	}
+	for _, p := range paths {
+		if why := uncpath.OnWindows(p); why != "" {
+			return "Magpie Browser " + why
+		}
+	}
+	return ""
+}
+
+// browserAddressRefusal is why the address browser_navigate's or
+// browser_tabs's args name isn't opened in the browser: a file: address on
+// another computer, which Windows would sign the user in to (uncpath). An
+// address that isn't a string, which the extension would make one of, is
+// refused.
+func browserAddressRefusal(args json.RawMessage) string {
+	var a map[string]json.RawMessage
+	if json.Unmarshal(args, &a) != nil || a["url"] == nil {
+		return "" // no address: the extension says so
+	}
+	var url string
+	if json.Unmarshal(a["url"], &url) != nil {
+		return "url is a string: the address to open"
+	}
+	if why := uncpath.AddressOnWindows(url); why != "" {
+		return "Magpie Browser " + why
+	}
+	return ""
 }
 
 // call hands a tool call to the extension and waits for its MCP result.
@@ -397,12 +457,12 @@ func (b *browserRelay) call(ctx context.Context, session, tool string, args json
 	}
 	b.mu.Lock()
 	if b.pending == nil {
-		b.pending = map[string]chan json.RawMessage{}
+		b.pending = map[string]browserAsked{}
 	}
 	b.next++
 	id := strconv.FormatUint(b.next, 10)
 	ch := make(chan json.RawMessage, 1)
-	b.pending[id] = ch
+	b.pending[id] = browserAsked{c, ch}
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
@@ -419,6 +479,9 @@ func (b *browserRelay) call(ctx context.Context, session, tool string, args json
 	defer t.Stop()
 	select {
 	case r := <-ch:
+		if tooManyValues(r, valuesMost) != nil {
+			return nil, fmt.Errorf("Magpie Browser's answer holds more than %d JSON values, so it isn't read", valuesMost)
+		}
 		return r, nil
 	case <-t.C:
 		return nil, errors.New("Magpie Browser didn't answer in " + browserCallWait.String() + ": the page may be stuck; take a snapshot or a screenshot to see where it is")
@@ -479,6 +542,11 @@ var browserKeyCheck = 5 * time.Second
 // a browser has connected is ordered after that read, never beside it
 // (#5569).
 func (c *browserConn) watchKey(ctx context.Context, each time.Duration) {
+	defer func() {
+		if panicked("the look at a browser's key", recover()) {
+			c.drop() // nothing looks from here
+		}
+	}()
 	t := time.NewTicker(each)
 	defer t.Stop()
 	for {
@@ -530,7 +598,12 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	for {
-		_, data, err := ws.Read(ctx)
+		// a picture is most of a megabyte, read into a buffer of its size
+		_, rd, err := ws.Reader(ctx)
+		if err != nil {
+			return
+		}
+		data, err := readSized(rd, 0)
 		if err != nil {
 			return
 		}
@@ -541,22 +614,24 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 			Version string          `json:"version"`
 			Agent   string          `json:"agent"`
 		}
-		if json.Unmarshal(data, &m) != nil {
+		// Result is data's own bytes, which nothing writes again
+		if decodeJSONView(data, &m) != nil {
 			continue
 		}
 		switch {
 		case m.Type == "hello":
-			c.version, c.agent = m.Version, m.Agent
-			if !added {
-				s.browser.add(c)
-				added = true
-				if key != "" {
-					log.Printf("Magpie Browser %s connected with gateway key %s", m.Version, key)
-				} else {
-					log.Printf("Magpie Browser %s connected", m.Version)
-				}
+			if added {
+				continue // said once: other calls read them from here on
 			}
-			if browserext.Older(m.Version, browserext.Version()) {
+			c.version, c.agent = strings.Clone(budget.Name(m.Version)), strings.Clone(budget.Name(m.Agent))
+			s.browser.add(c)
+			added = true
+			if key != "" {
+				log.Printf("Magpie Browser %q connected with gateway key %s", c.version, key)
+			} else {
+				log.Printf("Magpie Browser %q connected", c.version)
+			}
+			if browserext.Older(c.version, browserext.Version()) {
 				// an older extension: its folder gets this magpie's, which
 				// the browser reads when it starts again (or the extension's
 				// reload on chrome://extensions). The extension isn't told
@@ -568,7 +643,7 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 		case m.Type == "ping":
 			c.send(ctx, map[string]string{"type": "pong"})
 		case m.ID != "":
-			s.browser.answered(m.ID, m.Result)
+			s.browser.answered(c, m.ID, m.Result)
 		}
 	}
 }
@@ -687,12 +762,22 @@ func (s *Server) browserToolCall(r *http.Request, name string, raw json.RawMessa
 			return said(toolResult("Calls now go to "+c.id+" ("+c.name()+"). browser_tabs lists its tabs.", false))
 		}
 	}
+	why := ""
+	switch p.Name {
+	case "browser_upload":
+		why = browserUploadRefusal(p.Arguments)
+	case "browser_navigate", "browser_tabs":
+		why = browserAddressRefusal(p.Arguments)
+	}
+	if why != "" {
+		return said(toolResult(why, true))
+	}
 	out, err := s.browser.call(r.Context(), session, p.Name, p.Arguments)
 	if err != nil {
 		return said(toolResult(err.Error(), true))
 	}
-	var result map[string]any
-	if json.Unmarshal(out, &result) != nil || result["content"] == nil {
+	result := browserResult(p.Name, out)
+	if result["content"] == nil {
 		return toolResult("Magpie Browser answered with something that isn't a tool result: update it (magpie's Library → Magpie Browser)", true)
 	}
 	// with two browsers connected, the list of tabs says whose they are
@@ -774,6 +859,53 @@ func browserReloadHow(c *browserConn) string {
 	return "it is reloaded on chrome://extensions (edge://extensions in Edge): magpie has put the new one in its folder already"
 }
 
+// browserResult is out, the extension's answer to tool, nil for one that
+// isn't an object, as encoding/json reads it. A screenshot's picture is
+// out's own bytes, not a copy of most of a megabyte; everything else is a
+// copy, for what is kept of a page doesn't keep the picture beside it.
+func browserResult(tool string, out json.RawMessage) (result map[string]any) {
+	var top map[string]json.RawMessage
+	var parts []map[string]json.RawMessage
+	if tool != "browser_screenshot" || decodeJSONView(out, &top) != nil ||
+		len(top["content"]) == 0 || top["content"][0] != '[' || decodeJSONView(top["content"], &parts) != nil {
+		if json.Unmarshal(out, &result) != nil {
+			return nil
+		}
+		return result
+	}
+	result = make(map[string]any, len(top))
+	for name, raw := range top {
+		if name != "content" {
+			result[name] = owned(raw)
+		}
+	}
+	content := make([]any, len(parts))
+	for i, p := range parts {
+		if p == nil {
+			continue // null
+		}
+		part := make(map[string]any, len(p))
+		for name, raw := range p {
+			var data string
+			if name == "data" && raw[0] == '"' && decodeJSONFacts(raw, &data) == nil {
+				part[name] = data
+				continue
+			}
+			part[name] = owned(raw)
+		}
+		content[i] = part
+	}
+	result["content"] = content
+	return result
+}
+
+// owned is raw, a valid JSON value, as encoding/json reads it, sharing
+// nothing with raw.
+func owned(raw json.RawMessage) (v any) {
+	json.Unmarshal(raw, &v)
+	return v
+}
+
 // browserPicture is a picture of session's window (base64), at size (nil
 // for the window's), or why there is none.
 func (s *Server) browserPicture(r *http.Request, session string, size json.RawMessage) (data, why string) {
@@ -785,7 +917,7 @@ func (s *Server) browserPicture(r *http.Request, session string, size json.RawMe
 		Content []struct{ Type, Data string }
 		IsError bool
 	}
-	if json.Unmarshal(out, &shot) == nil && !shot.IsError {
+	if decodeJSONFacts(out, &shot) == nil && !shot.IsError {
 		for _, c := range shot.Content {
 			if c.Type == "image" && c.Data != "" {
 				return c.Data, ""

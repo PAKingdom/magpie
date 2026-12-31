@@ -65,7 +65,7 @@ func DecisionGroup(ms []Member) bool {
 // cleanDecisionGroup checks a decision group as SaveGroup is to keep it,
 // and a chat group for decision models or decision groups in it; all is
 // every group magpie has.
-func cleanDecisionGroup(g *Group, all []Group) error {
+func cleanDecisionGroup(entries []Entry, g *Group, all []Group) error {
 	var deciders, others []string
 	for _, m := range g.Members {
 		model, _ := memberEffortIn(nil, m)
@@ -86,7 +86,7 @@ func cleanDecisionGroup(g *Group, all []Group) error {
 		// says)
 		for _, m := range g.Members {
 			if gid, ok := strings.CutPrefix(m, GroupPrefix); ok {
-				if sub, ok := groupOf(all, gid); ok && sub.Decides() {
+				if sub, ok := linkedSub(entries, all, gid); ok && sub.Decides() {
 					return fmt.Errorf("%s holds decision models, which answer System One, not a conversation: it can be %s's classifier, not one of its models", sub.Name, g.Name)
 				}
 			}
@@ -99,7 +99,9 @@ func cleanDecisionGroup(g *Group, all []Group) error {
 	switch {
 	case len(g.Match) > 0:
 		return fmt.Errorf("%s is of decision models: it takes them by name, not by a pattern", g.Name)
-	case len(g.Rules) > 0, g.Classifier != "", g.Effort != "":
+	case g.Routing == Dynamic:
+		return fmt.Errorf("%s is of decision models, asked at /v1/systemone: it has no conversation for dynamic routing", g.Name)
+	case len(g.Rules) > 0, len(g.RuleOnly) > 0, g.Classifier != "", g.Effort != "":
 		return fmt.Errorf("%s is of decision models, asked at /v1/systemone: it has no conversation for rules, a classifier or an effort to pick for", g.Name)
 	case len(g.Levels) > 0, len(g.Fast) > 0, g.Speed != "":
 		return fmt.Errorf("%s is of decision models: they take no reasoning level or fast mode", g.Name)

@@ -30,13 +30,24 @@ magpie.plugin("usage", (ctx) => {
     <span class="usage-cost" id="usageCost"></span>
   </div>
   <div class="usage-pane" id="usagePane">
+    <div class="us-year" id="usageYear" hidden>
+      <button id="usageStory" type="button" aria-haspopup="dialog">
+        <span class="us-year-title"><b></b><small></small></span>
+        <span class="us-year-play"><span data-t>Play recap</span><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 8h13M9 3l5 5-5 5"/></svg></span>
+      </button>
+      <button id="usageRecap" type="button" aria-haspopup="dialog" hidden>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M5 5v6m3-4v4m3-7v7"/></svg>
+      </button>
+      <button id="usageYearFold" type="button"><svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m3 3 8 8M3 11l8-8"/></svg></button>
+    </div>
     <div class="row-head quota-head" id="quotaHead" hidden>
       <span class="label" data-t>Allowances</span>
       <span class="grow"></span>
       <button class="sess-pick quota-trend" id="quotaTrend" type="button" hidden></button>
       <button class="text us-ciall" type="button" id="usageCheckinAll" hidden></button>
       <button class="text us-toset" type="button" id="usageToSet"><span data-t>Settings</span> ›</button>
-      <button class="text rt-mask" id="usageMask" aria-pressed="false" data-tt="Mask the accounts on every page — email addresses, account names, and the addresses you gave providers — for a screenshot to share"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.9 4.2A10.4 10.4 0 0 1 12 4c6.5 0 10 8 10 8a17.6 17.6 0 0 1-2.2 3.2M6.6 6.6C3.9 8.4 2 12 2 12s3.5 8 10 8a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M2 2l20 20"/></svg><span data-t>Hide accounts</span></button>
+      <button class="text rt-mask" id="usageMask" aria-pressed="false" data-tt="Mask the accounts on every page — email addresses, account names, and the names and addresses you gave providers — for a screenshot to share"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.9 4.2A10.4 10.4 0 0 1 12 4c6.5 0 10 8 10 8a17.6 17.6 0 0 1-2.2 3.2M6.6 6.6C3.9 8.4 2 12 2 12s3.5 8 10 8a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M2 2l20 20"/></svg><span data-t>Hide accounts</span></button>
+      <button class="text us-fold-all" id="usageFoldAll" type="button" hidden></button>
       <div class="segs" id="quotaView" hidden></div>
       <div class="segs" id="quotaMode" hidden></div>
     </div>
@@ -69,6 +80,7 @@ magpie.plugin("usage", (ctx) => {
       <button class="sess-pick" id="ledModel" type="button" hidden></button>
       <button class="sess-pick" id="ledAccount" type="button" hidden></button>
       <button class="sess-pick" id="ledKey" type="button" hidden></button>
+      <button class="sess-pick" id="ledLabel" type="button" hidden></button>
       <div class="segs" id="ledStatus"></div>
       <span id="ledRoute" hidden><span id="ledRouteLabel"></span><button class="text" id="ledRouteClear" type="button" data-tt="Clear filter" aria-label="Clear filter">×</button></span>
       <span class="grow"></span>
@@ -120,6 +132,7 @@ magpie.plugin("usage", (ctx) => {
       <button class="sess-pick" id="sessAgent" type="button" hidden></button>
       <button class="sess-pick" id="sessModel" type="button" hidden></button>
       <button class="sess-pick" id="sessFolder" type="button" hidden></button>
+      <button class="sess-pick" id="sessLabel" type="button" hidden></button>
     </div>
     <p class="usage-note" id="sessScope" data-t>The agents' own sessions, through magpie or not, and calls through magpie that carry a session ID.</p>
     <section class="stats" id="sessStats"></section>
@@ -158,6 +171,6 @@ magpie.plugin("usage", (ctx) => {
     tabs() { return USAGE_TABS.map(([id, name]) => [id, t(name)]); },
     // the reader goes to another page: the Requests give back what a
     // click lent them (ledLeave)
-    leave() { if (usageTab === "requests") ledLeave(true); },
+    leave() { closeUsageStory(); if (usageTab === "requests") ledLeave(true); },
   });
 });

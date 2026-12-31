@@ -1,7 +1,8 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // ADabbler (#896): the Library gives skills as links to its folder, and
 // some want each agent to have a copy of its own. The Skills tab says how
-// they're given, Links or Copies, and switching posts the library's way;
+// they're given, Links or Copies (in the Skill router part's Advanced),
+// and switching posts the library's way;
 // By agent lists the agents that take skills, each with Library's way /
 // Links / Copies (Claude Desktop only ever takes copies, says why, and
 // has no switch; one reading the folder of an agent given copies says
@@ -17,8 +18,8 @@ const path = require("node:path");
 const { reach } = require("./reader.cjs");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-// what the bar is under: Advanced below the list, folded while every
-// setting in it is its default (jtbbtnt54249 on X)
+// what the bar is under: the tab's Advanced, in the Skill router part,
+// folded while every setting in it is its default (jtbbtnt54249 on X)
 const openMore = async (page) => {
   const more = page.locator("#view-library .lib-skillmore");
   if (!(await more.evaluate((d) => d.open))) await more.locator("> summary").click();
@@ -105,18 +106,18 @@ const words = {
     sharedCodex: "Gets copies: it reads the same folder as Codex, which gets copies",
   },
   zh: {
-    label: "Skills 启用方式", links: "符号链接", copies: "副本", byAgent: "按 Agent", byAgentOne: "按 Agent（1）",
-    linkNote: "符号链接跟着资源库里的 Skill 走：一更新，各 Agent 立刻就用上。",
-    copyNote: "每个 Agent 拿到一份独立的文件夹，资源库里的 Skill 变了就重新复制。在副本里做的修改会收进资源库，再给其他 Agent。",
-    copied: "现在各 Agent 拿到的是 Skills 的副本", behind: "副本已落后", behindTip: "Codex 里的副本和资源库里的 Skill 不一样了。点一下重新复制。",
-    synced: "副本已更新", sheet: "各 Agent 的 Skills 启用方式", libWay: "跟随资源库", only: "只能用副本", getsCopies: "用副本", getsLinks: "用符号链接",
+    label: "技能启用方式", links: "符号链接", copies: "副本", byAgent: "按 Agent", byAgentOne: "按 Agent（1）",
+    linkNote: "符号链接跟着资源库里的技能走：一更新，各 Agent 立刻就用上。",
+    copyNote: "每个 Agent 拿到一份独立的文件夹，资源库里的技能变了就重新复制。在副本里做的修改会收进资源库，再给其他 Agent。",
+    copied: "现在各 Agent 拿到的是技能的副本", behind: "副本已落后", behindTip: "Codex 里的副本和资源库里的技能不一样了。点一下重新复制。",
+    synced: "副本已更新", sheet: "各 Agent 的技能启用方式", libWay: "跟随资源库", only: "只能用副本", getsCopies: "用副本", getsLinks: "用符号链接",
     codexLinks: "Codex 现在用的是符号链接",
-    desktopOnly: "只能用副本：Cowork 会跳过链接进来的 Skill",
-    agyOnly: "只能用副本：它不读链接进来的 Skill",
+    desktopOnly: "只能用副本：Cowork 会跳过链接进来的技能",
+    agyOnly: "只能用副本：它不读链接进来的技能",
     sharedCodex: "用副本：它和 Codex 读同一个文件夹，而 Codex 用副本",
   },
   "zh-TW": {
-    only: "只能用副本", desktopOnly: "只能用副本：Cowork 會跳過連結進來的 Skill", agyOnly: "只能用副本：它不讀連結進來的 Skill",
+    only: "只能用副本", desktopOnly: "只能用副本：Cowork 會跳過連結進來的技能", agyOnly: "只能用副本：它不讀連結進來的技能",
     sharedCodex: "用副本：它和 Codex 讀同一個資料夾，而 Codex 用副本",
   },
   ja: {
@@ -140,7 +141,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, posts) => {
       const ctx = await browser.newContext({ viewport: { width: 900, height: 700 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "router"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
@@ -149,7 +150,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.route("**/*", server(lang, posts));
       await page.goto("http://magpie.test/");
       await page.locator('button[data-view="library"]').click();
-      await page.locator("#view-library .lib-body:not(.lib-skel) .lib-row").first().waitFor();
+      await page.locator("#view-library .lib-skillrouter").waitFor();
       await openMore(page);
       return page;
     };
@@ -165,7 +166,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal((await bar.locator(".segs .opt.on").textContent()).trim(), w.links);
         assert.equal((await bar.locator(".note").textContent()).trim(), w.linkNote);
         assert.equal((await bar.locator(".lib-howagent").textContent()).trim(), w.byAgent);
-        const before = await scrolled(page);
+        let before = await scrolled(page);
 
         // the library's way: copies
         await press(page, segs.nth(1));
@@ -176,7 +177,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal((await bar.locator(".note").textContent()).trim(), w.copyNote);
         assert.equal(await scrolled(page), before, "the switch scrolls nothing");
 
-        // a copy behind the library's says so, and a click syncs
+        // a copy behind the library's says so, and a click syncs: on the
+        // list, the library part
+        await press(page, page.locator('#view-library .lib-skillparts .opt[data-seg="library"]'));
+        await page.locator("#view-library .lib-groups").waitFor();
+        assert.equal(await bar.count(), 0, "the way skills are given is the router part's, not the list's");
+        before = await scrolled(page);
         const pdf = page.locator("#view-library .lib-skill", { hasText: "pdf" });
         const behind = pdf.locator(".lib-behind");
         assert.equal((await behind.textContent()).trim(), w.behind);
@@ -192,7 +198,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await page.locator("#modal .lib-editor").count(), 0, "the tag's click doesn't open the skill");
         assert.equal(await scrolled(page), before, "the sync scrolls nothing");
 
-        // one agent its own way
+        // one agent its own way: back in the router part's Advanced
+        await press(page, page.locator('#view-library .lib-skillparts .opt[data-seg="router"]'));
+        await openMore(page);
+        before = await scrolled(page);
         await press(page, bar.locator(".lib-howagent"));
         const sheet = page.locator("#modal .lib-howsheet");
         await sheet.waitFor();
@@ -242,7 +251,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await page.getByRole("alertdialog").count(), 0, "Escape and page changes keep already saved choices");
 
         assert.equal(await page.locator("select").count(), 0, "no native select");
-        assert.deepEqual(await leftBorders(page, "#lib-skillhow, #view-library .lib-skill"), []);
+        assert.deepEqual(await leftBorders(page, "#lib-skillhow"), []);
+        // the list, the library part: back on the Library first where the
+        // page was changed
+        if (lang !== "en") await page.evaluate(() => { show("library"); });
+        await press(page, page.locator('#view-library .lib-skillparts .opt[data-seg="library"]'));
+        await page.locator("#view-library .lib-skill").first().waitFor();
+        assert.deepEqual(await leftBorders(page, "#view-library .lib-skill"), []);
       });
     }
 
@@ -267,7 +282,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(lang, async () => {
         const w = words[lang];
         const ctx = await browser.newContext({ viewport: { width: 420, height: 760 } });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "router"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
@@ -275,7 +290,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.route("**/*", server(lang, [], { codex: "copy" }));
         await page.goto("http://magpie.test/");
         await page.locator('button[data-view="library"]').click();
-        await page.locator("#view-library .lib-body:not(.lib-skel) .lib-row").first().waitFor();
+        await page.locator("#view-library .lib-skillrouter").waitFor();
         await openMore(page);
         await press(page, page.locator("#lib-skillhow .lib-howagent"));
         const sheet = page.locator("#modal .lib-howsheet");

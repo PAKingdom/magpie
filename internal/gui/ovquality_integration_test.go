@@ -2,6 +2,7 @@ package gui
 
 import (
 	"encoding/json"
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/settings"
 	"net/http/httptest"
 	"os"
@@ -13,7 +14,7 @@ import (
 
 // Explicitly opt into a trusted local checkout. No real user data or remote publication.
 func TestOVQualityLocalPlugin(t *testing.T) {
-	dir := os.Getenv("OVQ_TEST_CHECKOUT")
+	dir := appdir.Getenv("OVQ_TEST_CHECKOUT")
 	if dir == "" {
 		t.Skip("set OVQ_TEST_CHECKOUT to a trusted built checkout")
 	}

@@ -38,7 +38,7 @@ func toolPatterns(body []byte, fix func(string) string) []byte {
 	}
 
 	var targets []patternTarget
-	collectPatterns(toolsRes, false, fix, &targets)
+	collectPatterns(newSchemaWork(body), toolsRes, false, fix, &targets)
 	if len(targets) == 0 {
 		return body
 	}
@@ -69,8 +69,11 @@ type patternTarget struct {
 	replacement string
 }
 
-func collectPatterns(node gjson.Result, inSchema bool, fix func(string) string, targets *[]patternTarget) {
-	if !node.Exists() {
+// collectPatterns adds what each pattern of a schema under node is written
+// as instead. Each depth reads all that is beneath it anew, so w bounds it:
+// past that the patterns left go as they came.
+func collectPatterns(w *schemaWork, node gjson.Result, inSchema bool, fix func(string) string, targets *[]patternTarget) {
+	if !node.Exists() || !w.take(node.Raw) {
 		return
 	}
 	if node.IsObject() {
@@ -93,25 +96,25 @@ func collectPatterns(node gjson.Result, inSchema bool, fix func(string) string, 
 				case "properties", "$defs", "definitions", "dependentSchemas", "patternProperties":
 					if value.IsObject() {
 						value.ForEach(func(_, schema gjson.Result) bool {
-							collectPatterns(schema, true, fix, targets)
+							collectPatterns(w, schema, true, fix, targets)
 							return true
 						})
 					}
 				case "items", "additionalProperties", "contains", "propertyNames", "not", "if", "then", "else", "allOf", "anyOf", "oneOf", "prefixItems", "unevaluatedProperties", "unevaluatedItems", "contentSchema":
-					collectPatterns(value, true, fix, targets)
+					collectPatterns(w, value, true, fix, targets)
 				}
 			} else {
 				if k == "input_schema" || k == "parameters" {
-					collectPatterns(value, true, fix, targets)
+					collectPatterns(w, value, true, fix, targets)
 				} else if k == "function" {
-					collectPatterns(value, false, fix, targets)
+					collectPatterns(w, value, false, fix, targets)
 				}
 			}
 			return true
 		})
 	} else if node.IsArray() {
 		node.ForEach(func(_, item gjson.Result) bool {
-			collectPatterns(item, inSchema, fix, targets)
+			collectPatterns(w, item, inSchema, fix, targets)
 			return true
 		})
 	}
@@ -192,12 +195,14 @@ func deepseekModel(id string) bool {
 // with max_completion_tokens (packages/ai/src/protocols/openai-chat.ts,
 // detectMaxTokensField names max_tokens for DeepSeek's own provider and
 // deepseek.com, not opencode.ai), and the body openCodeChatBody shapes as
-// OpenCode's goes with it, not renamed after.
+// OpenCode's goes with it, not renamed after. Cloudflare Workers AI's older
+// models name max_tokens alone too, and give 256 without it
+// (Provider.CloudflareShort).
 func deepseekTokenField(p provider.Provider, to provider.Protocol, body []byte) []byte {
 	if provider.OpenCodeURL(p.Base(to)) {
 		return body
 	}
-	if to != provider.Chat || p.VendorPreset() != "deepseek" && provider.HostOf(p.Base(to)) != "api.deepseek.com" && p.VendorHost() != "api.deepseek.com" && !deepseekModel(topGet(body, "model").String()) {
+	if to != provider.Chat || p.VendorPreset() != "deepseek" && provider.HostOf(p.Base(to)) != "api.deepseek.com" && p.VendorHost() != "api.deepseek.com" && !deepseekModel(topGet(body, "model").String()) && !p.CloudflareShort(topGet(body, "model").String()) {
 		return body
 	}
 	if !bodyHas(body, `"max_completion_tokens"`) || topGet(body, "max_tokens").Exists() {

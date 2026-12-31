@@ -118,6 +118,11 @@ type codexWarmer struct {
 	// warmed, when set, is told of an account a request went to, so what
 	// it has left is read again rather than taken from before.
 	warmed func(user string)
+	// unread, when set, says no reading will tell what a request started
+	// (Claude's allowance read only when the user asks): each window it was
+	// for is taken as running its span from then, where the run didn't say
+	// when it renews, or the same week was started again every few hours.
+	unread func() bool
 	// ownAt, when set, is the accounts that have a time of day of their
 	// own, by name in lower case, "" for none: theirs in place of the ones
 	// warmNow is given (#957).
@@ -133,6 +138,10 @@ type codexWarmer struct {
 	// q at now: it is sent nothing while used up (usedUp), as the vendor
 	// would bill the request past the plan (spentPast).
 	held func(user string, q SubscriptionQuota, now time.Time) bool
+	// quiet, when set, says now is in the hours the user wants no window
+	// started in on its reset (settings' CodexWarmQuiet): it waits for
+	// their end.
+	quiet func(now time.Time) bool
 	// pause, when set, is waited on before each request a round sends, i
 	// the ones it sent before it: the scheduled warm-up's spacing
 	// (warmSpacing), so accounts on one computer aren't started all in
@@ -214,6 +223,7 @@ func (c codexWarmer) warmNow(ctx context.Context, which string, dayAts []string)
 		var due []string
 		onReset, days := map[string]bool{}, map[string]string{}
 		unstarted, long := map[string]bool{}, map[string]bool{}
+		spans := map[string]time.Duration{}
 		waitDay := false
 		for _, w := range withExpected(q.Windows, c.expect) {
 			// the weekly windows on their reset while it is on, the 5-hour
@@ -261,7 +271,7 @@ func (c codexWarmer) warmNow(ctx context.Context, which string, dayAts []string)
 				// any request now would start it, to run past the day's start
 				waitDay = true
 			}
-			long[w.Name] = !short
+			long[w.Name], spans[w.Name] = !short, w.Span
 			if reset || daily {
 				due = append(due, w.Name)
 				onReset[w.Name] = reset
@@ -278,6 +288,21 @@ func (c codexWarmer) warmNow(ctx context.Context, which string, dayAts []string)
 		if waitDay {
 			// the weekly windows wait for the day's start too, kept as they were
 			due = slices.DeleteFunc(due, func(name string) bool { return long[name] })
+		}
+		if len(due) > 0 && len(days) == 0 && c.quiet != nil && c.quiet(now) {
+			// the hours nothing is started in: the windows wait for their
+			// end, due still (kept as they were), but one running already,
+			// which the user started meanwhile, is noted as it runs. With
+			// a time of day in those hours the request goes anyway, and
+			// starts them all
+			for _, name := range due {
+				if !unstarted[name] {
+					n := windowSeen(q, name, now)
+					n.Warmed, n.Daily = prev[name].Warmed, prev[name].Daily
+					next[name] = n
+				}
+			}
+			due = nil
 		}
 		if len(due) > 0 && c.spentPast(user, q, now) {
 			// held, as a request would go on the credits or extra usage
@@ -314,6 +339,8 @@ func (c codexWarmer) warmNow(ctx context.Context, which string, dayAts []string)
 							r.Resets = map[string]time.Time{}
 						}
 						r.Resets[name] = at
+					} else if unstarted[name] && c.unread != nil && c.unread() {
+						n.ResetsAt, n.Told, started[name] = now.Add(spans[name]), true, true
 					}
 				case !onReset[name]:
 					// the day's start only: tried again while it is due
@@ -642,6 +669,16 @@ func warmZone(list string, ownKey func(user string) string) func(user string) *t
 	}
 }
 
+// warmQuiet is codexWarmer's quiet as the settings have it now: the hours
+// span reads from them, on the clock they were set in (settings.ClockIn
+// of key).
+func warmQuiet(key string, span func(settings.Settings) string) func(now time.Time) bool {
+	return func(now time.Time) bool {
+		s := settings.Shared()
+		return settings.InClockSpan(span(s), now.In(s.ClockIn(key, time.Local)))
+	}
+}
+
 // codexWarmAtOf is the ChatGPT accounts' own times of day (settings'
 // CodexWarmAtOf), "" for one that has none.
 func codexWarmAtOf() map[string]string {
@@ -664,7 +701,7 @@ func ownWarmAts(of map[string]string) map[string]string {
 // CodexWarmAtOf is user's own time of day to start its 5-hour window at,
 // "off" for none; false when it follows settings' CodexWarmAts.
 func CodexWarmAtOf(user string) (string, bool) {
-	at, ok := settings.Shared().CodexWarmAtOf[strings.ToLower(strings.TrimSpace(user))]
+	at, ok := settings.Ref().CodexWarmAtOf[strings.ToLower(strings.TrimSpace(user))]
 	return at, ok
 }
 
@@ -701,8 +738,9 @@ func withOwnWarmAt(of map[string]string, user, at string) map[string]string {
 func KeepCodexWindowsWarm(ctx context.Context) {
 	w := codexWarmer{path: codexWarmPath(), now: time.Now, usage: codexWarmUsage, send: warmCodexLogin,
 		warmed: func(user string) { StaleAllowance("codex", user) }, ownAt: codexWarmAtOf, zone: warmZone(settings.ClockCodexWarm, settings.ClockCodexWarmOf),
-		held: func(user string, _ SubscriptionQuota, _ time.Time) bool { return !CodexCredits(user) }, pause: warmSpacing}
-	keepWarm(ctx, "codex", w, func() (string, []string) { s := settings.Load(); return s.CodexWarmup, s.CodexWarmAts })
+		held: func(user string, _ SubscriptionQuota, _ time.Time) bool { return !CodexCredits(user) }, pause: warmSpacing,
+		quiet: warmQuiet(settings.ClockCodexQuiet, func(s settings.Settings) string { return s.CodexWarmQuiet })}
+	keepWarm(ctx, "codex", w, func() (string, []string) { s := settings.Load(); return string(s.CodexWarmup), s.CodexWarmAts })
 }
 
 // keepWarm runs w while prefs (the settings: which windows on their
@@ -741,7 +779,7 @@ func keepWarm(ctx context.Context, name string, w codexWarmer, prefs func() (whi
 		}
 		// the wall clock, which goes on while the machine sleeps
 		now := w.now().Round(0)
-		if which, at := prefs(); !leftAlone(name) && warmLook(which, at, w.owned(), now1, last, now, w.dayNow) {
+		if which, at := prefs(); !leftAlone(name) && warmLook(which, at, w.owned(), now1 || which != "" && w.quietOver(last, now), last, now, w.dayNow) {
 			last = now
 			for _, r := range w.timed(warmWait).warmNow(ctx, which, at) {
 				if r.Err != "" {
@@ -759,6 +797,12 @@ func keepWarm(ctx context.Context, name string, w codexWarmer, prefs func() (whi
 			t.Reset(time.Minute)
 		}
 	}
+}
+
+// quietOver says whether the hours nothing is started in ended between
+// last and now: what reset in them is started then.
+func (c codexWarmer) quietOver(last, now time.Time) bool {
+	return c.quiet != nil && !last.IsZero() && c.quiet(last) && !c.quiet(now)
 }
 
 // warmWait is how long a scheduled warm-up waits on its usage read, and

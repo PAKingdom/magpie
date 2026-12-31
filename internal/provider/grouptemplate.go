@@ -45,10 +45,14 @@ const (
 	// serves it (up to four), taken in turn over all their keys and
 	// accounts (Rotate).
 	TemplateEven = "even"
+	// TemplateDynamic pools every served chat model with "*", routed
+	// dynamically by live telemetry, cache warmth and the auto-picked
+	// classifier.
+	TemplateDynamic = "dynamic"
 )
 
 // TemplateKinds are the templates, in the order they are offered.
-var TemplateKinds = []string{TemplateSmart, TemplateThrifty, TemplateSteady, TemplatePlan, TemplateFast, TemplateEven}
+var TemplateKinds = []string{TemplateSmart, TemplateThrifty, TemplateSteady, TemplatePlan, TemplateFast, TemplateEven, TemplateDynamic}
 
 // The intents TemplateSmart's classifier chooses between. Hard comes
 // first, so a turn the classifier can't place stays on the strong model,
@@ -131,6 +135,9 @@ type rated struct {
 	maker bool
 	small bool // its id says it is a small model
 	tiny  bool
+	// review: Amazon Bedrock may refuse the account it: until its data
+	// retention mode is changed, or as one found since (AWSMayRefuse)
+	review bool
 }
 
 // templateModels are the models a template may be made of: every model
@@ -150,7 +157,7 @@ func ratedIn(entries []Entry) []rated {
 			continue
 		}
 		r := rated{e: e}
-		if pr, ok := MakerPrice(e.Model); ok {
+		if pr, ok := makerPriceIn(s, e.Provider.ID, e.Model); ok {
 			r.out, r.maker = pr.Output, true
 		} else if pr, ok := priceOf(s, *e.Provider, true, e.Model, time.Time{}); ok {
 			// without a rate window's rate (#2463): a template weighs how
@@ -158,6 +165,7 @@ func ratedIn(entries []Entry) []rated {
 			r.out = pr.Output
 		}
 		r.small, r.tiny = sizeOf(e.Model)
+		r.review = e.Provider.AWSMayRefuse(e.Model)
 		out = append(out, r)
 	}
 	return out
@@ -165,7 +173,10 @@ func ratedIn(entries []Entry) []rated {
 
 // strongest are the models ranked strongest first: a known maker's
 // before the rest, those priced as a flagship before the rest, a small one
-// last; within each the newest, then the dearest. A model past tooDear is
+// last; within each the newest, then the dearest, one Amazon Bedrock may
+// refuse (rated.review) after those it answers: a group following a
+// template is made again as models are listed, and its strong model would
+// have moved to one the account can't be served. A model past tooDear is
 // left out.
 func strongest(ms []rated) []rated {
 	var out []rated
@@ -179,6 +190,7 @@ func strongest(ms []rated) []rated {
 			-cmp.Compare(btoi(a.maker), btoi(b.maker)),
 			-cmp.Compare(btoi(a.out >= frontierOut), btoi(b.out >= frontierOut)),
 			cmp.Compare(btoi(a.small), btoi(b.small)),
+			cmp.Compare(btoi(a.review), btoi(b.review)),
 			-cmp.Compare(a.e.Released, b.e.Released),
 			-cmp.Compare(a.out, b.out))
 	})
@@ -269,11 +281,12 @@ var TemplateNames = map[string]string{
 	TemplatePlan:    "Plan first",
 	TemplateFast:    "Fastest first",
 	TemplateEven:    "Spread evenly",
+	TemplateDynamic: "Dynamic pool",
 }
 
 // TemplateIDs are the ids agents pick a template's group as, before a
 // number when one is in use.
-var TemplateIDs = map[string]string{TemplateSmart: "smart-split", TemplateThrifty: "cheap-first", TemplateSteady: "never-stuck", TemplatePlan: "plan-first", TemplateFast: "fastest-first", TemplateEven: "spread-evenly"}
+var TemplateIDs = map[string]string{TemplateSmart: "smart-split", TemplateThrifty: "cheap-first", TemplateSteady: "never-stuck", TemplatePlan: "plan-first", TemplateFast: "fastest-first", TemplateEven: "spread-evenly", TemplateDynamic: "dynamic-pool"}
 
 // templateOf is the template kind made of ms, its classifier a decider of
 // ds when there is one.
@@ -358,6 +371,15 @@ func (r *templateRanks) of(kind string) Template {
 			}
 		}
 		t.Group.Routing = Rotate
+		return t
+	case TemplateDynamic:
+		low := strong[len(strong)-1]
+		if cheap := r.cheapest(best); len(cheap) > 0 {
+			low = cheap[0]
+		}
+		t.Group.Match = []string{"*"}
+		t.Group.Routing = Dynamic
+		t.Group.Classifier = classifierFor(ms, ds, low)
 		return t
 	}
 	cheap := r.cheapest(best)
@@ -454,14 +476,16 @@ func followTemplate(g Group, ms []rated, ds []Entry) Group {
 		return g
 	}
 	t := templateOf(g.Template, ms, ds)
-	if t.Why != "" || len(t.Group.Members) == 0 {
+	if t.Why != "" || len(t.Group.Members) == 0 && len(t.Group.Match) == 0 {
 		return g
 	}
-	g.Members, g.Routing, g.Rules = t.Group.Members, t.Group.Routing, t.Group.Rules
+	g.Members, g.Match, g.Routing, g.Rules = t.Group.Members, t.Group.Match, t.Group.Routing, t.Group.Rules
+	g.Dynamic = t.Group.Dynamic.Clone()
 	g.SetClassifiers(t.Group.Classifiers())
 	// what named the members it had: a change to any of them made the
 	// picks the user's, so these are empty while it follows
-	g.Match, g.Placed, g.Off, g.Fast, g.Ultra, g.Standard, g.Weights, g.Caps, g.EffortMaps = nil, nil, nil, nil, nil, nil, nil, nil, nil
+	g.RuleOnly = nil
+	g.Placed, g.Off, g.Fast, g.Ultra, g.Standard, g.Weights, g.WeightTenths, g.Caps, g.EffortMaps, g.GroupEfforts = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
 	return g
 }
 
@@ -486,7 +510,7 @@ func followsAfter(g Group, own []string, stored []Group, entries []Entry) string
 	}
 	was.Template = kind
 	now := followTemplate(was, ratedIn(entries), OfferedDeciders(nil))
-	if len(now.Members) == 0 {
+	if len(now.Members) == 0 && len(now.Match) == 0 {
 		return "" // a new group whose template can't be made now
 	}
 	for i, m := range now.Members {
@@ -515,13 +539,16 @@ func followsAfter(g Group, own []string, stored []Group, entries []Entry) string
 // are the same.
 func picksOf(g Group) string {
 	b, _ := json.Marshal(struct {
-		Members, Match, Off, Fast, Ultra, Standard, Classifiers []string
-		Routing                                                 string
-		Rules                                                   []Rule
-		Weights, Caps                                           map[string]int
-		EffortMaps                                              map[string]map[string]string
-	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Off), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Standard), nonEmpty(g.Classifiers()),
-		g.Routing, nonEmptyRules(g.Rules), nonEmptyMap(g.Weights), nonEmptyMap(g.Caps), nonEmptyMap(g.EffortMaps)})
+		Members, Match, Exclude, Off, RuleOnly, Fast, Ultra, Standard, Classifiers []string
+		Routing                                                                    string
+		Dynamic                                                                    *DynamicConfig
+		Rules                                                                      []Rule
+		Weights                                                                    map[string]float64
+		Caps                                                                       map[string]int
+		EffortMaps                                                                 map[string]map[string]string
+		GroupEfforts                                                               map[string]string
+	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Exclude), nonEmpty(g.Off), nonEmpty(g.RuleOnly), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Standard), nonEmpty(g.Classifiers()),
+		g.Routing, g.Dynamic, nonEmptyRules(g.Rules), nonEmptyMap(joinWeights(g.Weights, g.WeightTenths)), nonEmptyMap(g.Caps), nonEmptyMap(g.EffortMaps), nonEmptyMap(g.GroupEfforts)})
 	return string(b)
 }
 

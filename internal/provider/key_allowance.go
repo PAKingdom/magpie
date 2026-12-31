@@ -98,7 +98,7 @@ func accountPlanOf(p Provider) string {
 		return ""
 	}
 	keyed := p.AccessKeyID != "" && p.SecretAccessKey != ""
-	if _, _, _, ok := volcPlanOf(p); ok {
+	if _, _, _, ok := volcPlanOf(&p); ok {
 		// the key's own account's access key, else the provider's
 		// (key_access_key.go)
 		if v := withKeyAccessKey(p); v.AccessKeyID != "" && v.SecretAccessKey != "" {
@@ -130,7 +130,7 @@ func accountPlanWindows(ctx context.Context, q Provider) (keyReading, error) {
 	var c SubscriptionQuota
 	switch accountPlanOf(q) {
 	case "volc":
-		action, plan, region, _ := volcPlanOf(q)
+		action, plan, region, _ := volcPlanOf(&q)
 		q = withKeyAccessKey(q) // the key's own account's, if it has one
 		c = volcPlanQuota(q.Via(ctx), q, action, plan, region)
 	case "tencent":
@@ -149,7 +149,8 @@ func accountPlanWindows(ctx context.Context, q Provider) (keyReading, error) {
 		}
 		c = stepPlanQuota(q.Via(ctx), q, stepPlanSessionFor(q))
 	case "qianwen":
-		if !QianwenSignedIn(q.ID) {
+		// the key's own account's sign-in, else the provider's
+		if _, _, ok := qianwenSessionOf(q); !ok {
 			return keyReading{}, nil
 		}
 		c = qianwenPlanQuota(q.Via(ctx), q)
@@ -214,7 +215,8 @@ func KeyAllowance(p Provider) (Allowance, bool) {
 	if !e.loading && time.Since(e.at) > age && (e.refused || !readsAsked()) {
 		e.loading = true
 		gen := c.gen
-		goRead(func() { readKeyAllowance(p, id, gen) })
+		asked := p // a copy of its own: p itself, some 3 KB, would be made on the heap by every call
+		goRead(func() { readKeyAllowance(asked, id, gen) })
 	}
 	return e.a, len(e.a) > 0
 }
@@ -237,7 +239,7 @@ func readKeyAllowance(p Provider, id string, gen int) {
 	now := time.Now()
 	var a Allowance
 	if err == nil {
-		a = keyAllowanceOf(p, r.ws, now) // before the lock: it reads p's list
+		a = keyAllowanceRead(p, SubscriptionQuota{Windows: r.ws}, now, true) // before the lock: it reads p's list
 	}
 	c.Lock()
 	e := c.m[id]
@@ -253,6 +255,8 @@ func readKeyAllowance(p Provider, id string, gen int) {
 	if err == nil {
 		r.at, r.seq = now, seq
 		e.read = r
+	} else {
+		e.a = e.a.unread() // held by its pace no longer than an hour
 	}
 	if e.stale {
 		e.stale, e.loading, e.at = false, true, time.Time{}
@@ -366,7 +370,7 @@ func keyCardTag(p Provider) string {
 		case "volc":
 			// the access key it is read with: its own account's, if it
 			// has one (key_access_key.go)
-			action, _, _, _ := volcPlanOf(p)
+			action, _, _, _ := volcPlanOf(&p)
 			return keyTag("volc "+action, withKeyAccessKey(p).AccessKeyID)
 		case "tencent":
 			return keyTag("tencent", p.AccessKeyID)
@@ -380,7 +384,10 @@ func keyCardTag(p Provider) string {
 			}
 			return keyTag("stepfun", p.ID)
 		case "qianwen":
-			return keyTag("qianwen", p.ID)
+			// the sign-in it is read with: its own account's, if it has
+			// one (qianwenPlanQuotas)
+			account, _, _ := qianwenSessionOf(p)
+			return qianwenCardTag(account)
 		case "qianfan":
 			// the sign-in it is read with: its own account's, if it has
 			// one (qianfanPlanQuotas)
@@ -397,6 +404,13 @@ func keyCardTag(p Provider) string {
 // keyAllowanceOf is the allowance routing goes by from ws, p's key's
 // windows read at now: each counts the models that draw on it (paidOnly).
 func keyAllowanceOf(p Provider, ws []QuotaWindow, now time.Time) Allowance {
+	return keyAllowanceRead(p, SubscriptionQuota{Windows: ws}, now, false)
+}
+
+// keyAllowanceRead is keyAllowanceOf of q, a reading of p's key: with
+// keep one just made, kept for the next to be judged by (aheadWindows).
+func keyAllowanceRead(p Provider, q SubscriptionQuota, now time.Time, keep bool) Allowance {
+	ws := aheadWindows(q, paceWho(p.ID, keyID(p.Key)), now, keep)
 	return allowanceOf(p.paidOnly(ws), now)
 }
 
@@ -410,8 +424,8 @@ func keyAllowanceOf(p Provider, ws []QuotaWindow, now time.Time) Allowance {
 // up on the Routing page (Winnie7572 on X, #7496). The free models are
 // p's list's as it is now (costsNothing); ws as it is at any other
 // vendor, or with none free. A window still counts model "", the key.
-func (p Provider) paidOnly(ws []QuotaWindow) []QuotaWindow {
-	if len(ws) > 0 && clineKeyCard(p) {
+func (p *Provider) paidOnly(ws []QuotaWindow) []QuotaWindow {
+	if len(ws) > 0 && clineKeyCard(*p) {
 		return clinePassOnly(ws)
 	}
 	if len(ws) == 0 || !p.atOpenCodeGo() {
@@ -470,7 +484,7 @@ func lastKeyAllowance(p Provider) Allowance {
 	if !ok || len(q.Windows) == 0 {
 		return nil
 	}
-	return keyAllowanceOf(p, q.Windows, time.Now())
+	return keyAllowanceRead(p, q, time.Now(), false)
 }
 
 // noteKeyAllowance keeps the windows the key's card just read, for
@@ -479,7 +493,7 @@ func noteKeyAllowance(p Provider, ws []QuotaWindow, now time.Time) {
 	if !readsKeyWindows(p) {
 		return
 	}
-	a := keyAllowanceOf(p, ws, now)
+	a := keyAllowanceRead(p, SubscriptionQuota{Windows: ws}, now, true)
 	c := &keyAllowances
 	c.Lock()
 	if c.m == nil {

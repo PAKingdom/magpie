@@ -1,8 +1,9 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // #3608 (MYCF711): a repository tagged magpie-plugin that says what it is
 // in its own package.json (magpie.name, magpie.summary) shows that on its
-// card under Discover → Unofficial, said as the package's own words: a
-// chip whose tip says nobody reviewed them, and no community badge. A
+// card under Discover → Unofficial, and the tip of its "Unreviewed"
+// says they are the package's own; no chip beside the kind says it, which
+// read as a fault (LockUrLep on X), and no community badge. A
 // package that says nothing keeps the repository's name and GitHub's
 // description; one whose summary has no English keeps GitHub's
 // description in English (zh-TW reads zh, as every listing's summary
@@ -54,7 +55,6 @@ function server(lang) {
   };
 }
 
-const OWN = "Its own words";
 const TIP = "Its name and summary are what the package says of itself in its package.json: nobody reviewed them";
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -70,8 +70,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang));
         await page.goto("http://magpie.test/?view=plugins");
-        const [own, tip] = await page.evaluate(([l, a, b]) => l === "en" ? [a, b] : [I18N[l][a], I18N[l][b]], [lang, OWN, TIP]);
-        assert.ok(own && tip, "both words are translated");
+        const tip = await page.evaluate(([l, a]) => l === "en" ? a : I18N[l][a], [lang, TIP]);
+        assert.ok(tip, "the tip is translated");
         const cardSel = (repo) => `#view-plugins .pm-card[data-pkg="github:someone/${repo}"]`;
         const card = (repo) => page.locator(cardSel(repo)).first();
 
@@ -79,9 +79,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await office.waitFor();
         assert.equal((await office.locator(".pm-name b").textContent()).trim(), "OfficeAce");
         assert.equal((await office.locator(".pm-sum").textContent()).trim(), lang.startsWith("zh") ? "非官方：OfficeAce" : "Unofficial: OfficeAce");
-        const chip = office.locator(".pm-chip", { hasText: own });
-        assert.equal(await chip.count(), 1);
-        assert.equal(await chip.getAttribute("title"), tip);
+        const said = (c) => c.locator(".pm-by .warn").getAttribute("title");
+        assert.equal((await said(office)).split("\n")[1], tip);
+        // beside its kind stands nothing but its stars
+        assert.equal(await office.locator(".pm-meta .pm-chip").count(), await card("magpie-plain").locator(".pm-meta .pm-chip").count());
         // the package's own words are never the community's: no badge
         assert.equal(await office.locator(".pm-verified").count(), 0);
         // read in one look at the card as drawn last: Discover draws its
@@ -97,7 +98,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const plain = card("magpie-plain");
         assert.equal((await plain.locator(".pm-name b").textContent()).trim(), "magpie-plain");
         assert.equal((await plain.locator(".pm-sum").textContent()).trim(), "a repository description");
-        assert.equal(await plain.locator(".pm-chip", { hasText: own }).count(), 0);
+        assert.ok(await said(plain) && !(await said(plain)).includes(tip), "a repository's own name isn't said to be the package's");
 
         // a summary with no English keeps GitHub's description in English
         const zh = card("magpie-zhonly");
@@ -110,10 +111,20 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await plain.locator(".pm-source").count(), 0);
         assert.equal(await office.locator(".pm-by .warn").count(), 1);
         assert.equal(await community.locator(".pm-verified").count(), 1);
-        for (const [item, source] of [[office, repos[0].repo], [second, repos[3].repo], [community, listings[0].package]]) {
+        for (const [item, source] of [[office, repos[0].repo], [second, repos[3].repo]]) {
           assert((await item.innerText()).includes(source), `missing source: ${source}`);
-          assert(await item.locator(".pm-source").evaluate((el) => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+          assert.equal(await item.locator(".pm-source").getAttribute("title"), source);
+          assert(await item.locator(".pm-source").evaluate((el) => el.clientWidth > 0 && el.scrollHeight <= el.clientHeight));
         }
+        // The community's own is told by its badge, and a card that says
+        // where it is from is no taller than one that doesn't (chen on
+        // Discord: a row with a WorkBuddy in it stood taller than the next).
+        assert.equal(await community.locator(".pm-source").count(), 0);
+        const tall = await page.evaluate((sels) => sels.map((s) => {
+          const c = document.querySelector(s), top = c.querySelector(".pm-top"), meta = c.querySelector(".pm-meta");
+          return Math.round((meta.getBoundingClientRect().top - top.getBoundingClientRect().bottom) * 10) / 10;
+        }), [cardSel("magpie-officeace"), cardSel("magpie-officeace-for-other-workspaces"), cardSel("magpie-plain"), '#view-plugins .pm-card[data-pkg="@magpie-community/officeace"]']);
+        assert.ok(tall.every((h) => Math.abs(h - tall[2]) <= 0.5), `every card's words take the same room: ${tall}`);
         await page.locator("#view-plugins .pm-find input").fill("other-workspaces");
         await office.waitFor({ state: "detached" });
         assert.equal(await second.locator(".pm-source").innerText(), repos[3].repo);

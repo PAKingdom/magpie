@@ -15,6 +15,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { overSockets } = require("./artifact-streams.cjs");
 
 const dir = path.resolve(__dirname, "../../artifact");
 const runtime = fs.readFileSync(path.join(dir, "runtime.js"), "utf8").replace(/\n+$/, "");
@@ -133,6 +134,7 @@ async function fakeMagpie(t, lang, caps) {
     res.end();
   });
   t.after(() => { for (const s of streams) s.destroy(); server.close(); });
+  overSockets(server);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   site.base = `http://127.0.0.1:${server.address().port}`;
   return site;
@@ -157,6 +159,7 @@ async function open(t, engine, opts) {
   const page = await browser.newPage({ viewport: opts.viewport || { width: 1200, height: 800 } });
   await page.addInitScript(MIC);
   if (opts.inert) await page.addInitScript(INERT);
+  if (opts.deaf) await page.addInitScript("delete window.MediaRecorder;");
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(site.base + "/a/x/");
@@ -165,6 +168,17 @@ async function open(t, engine, opts) {
   const frame = await (await page.waitForSelector("#page")).contentFrame();
   await frame.waitForFunction(() => window.out && (window.out.ready || window.out.crash || window.out.served === false), null, { timeout: 15000 });
   return { page, frame, errors, site };
+}
+// Playwright's WebKit on Linux has no MediaRecorder (#8755): a page there is
+// told dictation isn't served, and only the tests of that can run
+const recorders = new Map();
+function records(engine) {
+  if (!recorders.has(engine)) {
+    recorders.set(engine, launch(engine).then(async (browser) => {
+      try { return await (await browser.newPage()).evaluate(() => typeof MediaRecorder === "function"); } finally { await browser.close(); }
+    }));
+  }
+  return recorders.get(engine);
 }
 const bar = (page) => page.locator(".reading.listening.in");
 const ask = (page) => page.locator(".pop.save.in[role=alertdialog]");
@@ -194,7 +208,11 @@ async function speakUntilIdle(page, frame) {
 }
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
-  test(`a page takes the viewer's words, asked once (${engine})`, async (t) => {
+  const dictating = (name, run) => test(name, async (t) => {
+    if (!await records(engine)) return t.skip("this engine has no MediaRecorder");
+    await run(t);
+  });
+  dictating(`a page takes the viewer's words, asked once (${engine})`, async (t) => {
     const { page, frame, errors, site } = await open(t, engine);
     const out = await frame.evaluate(() => window.out);
     assert.equal(out.crash, undefined);
@@ -248,7 +266,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.deepEqual(errors, []);
   });
 
-  test(`Escape stops it, unless a field or the page claims it (${engine})`, async (t) => {
+  dictating(`Escape stops it, unless a field or the page claims it (${engine})`, async (t) => {
     const { page, frame } = await open(t, engine, { grant: "granted" });
     await start(frame);
     await bar(page).waitFor();
@@ -265,7 +283,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.deepEqual((await states(frame)).slice(-1), ["idle:viewer_stopped"]);
   });
 
-  test(`Don't allow is kept, and Permissions changes it (${engine})`, async (t) => {
+  dictating(`Don't allow is kept, and Permissions changes it (${engine})`, async (t) => {
     const { page, frame } = await open(t, engine);
     await start(frame);
     await ask(page).waitFor();
@@ -304,7 +322,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(await page.evaluate(() => localStorage.getItem("magpie.artifact.x.dictation")), "granted");
   });
 
-  test(`a bad call is refused, and nothing listens before a click (${engine})`, async (t) => {
+  dictating(`a bad call is refused, and nothing listens before a click (${engine})`, async (t) => {
     const { page, frame, site } = await open(t, engine, { grant: "granted", inert: true });
     assert.equal((await frame.evaluate(() => window.ans(d.start()))).code, "no_gesture");
     await frame.locator("#box").click();
@@ -319,7 +337,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.deepEqual(await states(frame), []);
   });
 
-  test(`magpie's refusals and the microphone's reach the page (${engine})`, async (t) => {
+  dictating(`magpie's refusals and the microphone's reach the page (${engine})`, async (t) => {
     const { page, frame, site } = await open(t, engine, { grant: "granted" });
     site.fail = [503, "unavailable"];
     await start(frame);
@@ -344,7 +362,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(await frame.evaluate(() => p.manage().then(() => "opened", (e) => e.code)), "unavailable");
   });
 
-  test(`the bar and the question fit a narrow window (${engine})`, async (t) => {
+  test(`a browser that can't record gets null (${engine})`, async (t) => {
+    const { frame, errors } = await open(t, engine, { deaf: true });
+    assert.deepEqual(await frame.evaluate(() => [window.out.served, window.out.crash]), [false, undefined]);
+    assert.deepEqual(errors, []);
+  });
+
+  dictating(`the bar and the question fit a narrow window (${engine})`, async (t) => {
     const { page, frame } = await open(t, engine, { viewport: { width: 320, height: 568 } });
     await start(frame);
     await ask(page).waitFor();
@@ -362,13 +386,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   });
 
   const WORDS = {
-    zh: ["允许“Dictate”听写？", "允许", "正在听", "停止"],
+    zh: ["允许「Dictate」听写？", "允许", "正在听", "停止"],
     "zh-TW": ["允許「Dictate」聽寫？", "允許", "正在聽", "停止"],
     ja: ["「Dictate」に音声入力を許可しますか？", "許可", "聞き取り中", "停止"],
     de: ["„Dictate“ Diktieren erlauben?", "Erlauben", "Hört zu", "Stoppen"],
   };
   for (const [lang, [question, allow, what, stop]] of Object.entries(WORDS)) {
-    test(`the question and the bar speak ${lang} (${engine})`, async (t) => {
+    dictating(`the question and the bar speak ${lang} (${engine})`, async (t) => {
       const { page, frame } = await open(t, engine, { lang });
       await start(frame);
       await ask(page).waitFor();

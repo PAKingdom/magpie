@@ -36,15 +36,16 @@ import (
 // unused, at codexKeepAge (the backend ends a connection at 60 minutes),
 // and the oldest past codexKeepMax.
 //
-// The turn goes as a delta when every field but input, client_metadata
-// and stream_options is as the last turn sent it, and its input starts
+// The turn goes as a delta when every field but input, client_metadata,
+// stream_options and max_output_tokens is as the last turn sent it, and its input starts
 // with the last turn's input and then that turn's output items
 // (response.output_item.done, in order), each item compared as codexSocketItem
 // has it, or as it comes back after magpie handed it on (codexRelayedItem):
 // a message without its phase, which phase.go gives one and a translated
 // turn rebuilds with none, a function call with its arguments as the JSON
 // they say, and reasoning written as text, which reasoning_content.go
-// makes a summary. Anything else
+// makes a summary, or as the same text in any shape magpie carries it
+// in (codexSaid). Anything else
 // goes whole on the kept socket, as Codex sends it, and the log says why
 // (codexWholeWhy).
 // What is compared is the body as it goes, after masking and every
@@ -65,8 +66,17 @@ var (
 	codexKeepAge = 55 * time.Minute
 )
 
-// codexKeepMax is how many sockets are kept at most.
-const codexKeepMax = 32
+const (
+	// codexKeepMax is how many sockets are kept at most.
+	codexKeepMax = 32
+	// codexKeptMost is the most bytes noted of one turn and its reply for
+	// the turn after (codexTurnShape.size, codexItemShape.size): a longer
+	// one's socket isn't kept, and the next turn goes whole.
+	codexKeptMost = 4 << 20
+	// codexIdleFrameMost is the longest frame read off a socket kept for
+	// its next turn: the backend has nothing to say then but its limits.
+	codexIdleFrameMost = 1 << 20
+)
 
 var (
 	codexKeepMu   sync.Mutex
@@ -88,7 +98,7 @@ type codexKept struct {
 	used   time.Time
 	once   sync.Once
 	timer  *time.Timer
-	fields map[string]string
+	fields map[string]itemSum
 	input  []itemSum
 	output []itemSum
 	// sealed says which of output are reasoning items, which a turn may
@@ -107,9 +117,12 @@ type codexKept struct {
 	// turnless is each of output without its metadata, where that is a
 	// turn_id alone (codexTurnlessItem); zero where it isn't
 	turnless []codexTurnless
-	replyID  string
-	copilot  bool // Copilot's socket (copilotCreate)
-	relay    bool // a relay's (provider.SocketRelay)
+	// said is what each of output that is reasoning with its text in it
+	// says (codexSaid); zero for any other
+	said    []codexSaid
+	replyID string
+	copilot bool // Copilot's socket (copilotCreate)
+	relay   bool // a relay's (provider.SocketRelay)
 
 	// what tells a live socket from a dead one (codex_socket_alive.go)
 	wire    *codexWire
@@ -196,6 +209,9 @@ func codexKeepTake(key string) *codexKept {
 		k.close()
 		return nil
 	}
+	if k != nil {
+		k.c.SetReadLimit(int64(eventMost))
+	}
 	return k
 }
 
@@ -207,6 +223,7 @@ func codexKeepPut(k *codexKept) {
 		return
 	}
 	k.used = time.Now()
+	k.c.SetReadLimit(codexIdleFrameMost)
 	codexKeepMu.Lock()
 	old := codexKeepPool[k.key]
 	if old != nil {
@@ -270,40 +287,60 @@ func codexKeptCount() int {
 
 // codexTurnShape is what of a turn the next one is compared with.
 type codexTurnShape struct {
-	fields map[string]string
+	fields map[string]itemSum // each one's digest
 	input  []json.RawMessage
 	sums   []itemSum
+	// placed says magpie may have given a step of input its placeholder
+	// reasoning (placedNoReasoning): withReasoningText did, or magpie
+	// built the input itself
+	placed bool
+}
+
+// size is about how many bytes of s a kept socket holds.
+func (s *codexTurnShape) size() int {
+	n := len(s.sums) * sha256.Size
+	for f := range s.fields {
+		n += 96 + len(f)
+	}
+	return n
 }
 
 // codexShape is body's shape, false for a body that is not continued
 // from: one whose input isn't a list of items, or that names a previous
 // response itself.
 func codexShape(body []byte) (*codexTurnShape, bool) {
+	// what is kept past the turn is digests (fields, sums); the items are
+	// body's own bytes, as long as the turn
 	var top map[string]json.RawMessage
-	if json.Unmarshal(body, &top) != nil {
+	if decodeJSONView(body, &top) != nil {
 		return nil, false
 	}
 	if _, ok := top["previous_response_id"]; ok {
 		return nil, false
 	}
 	var input []json.RawMessage
-	if json.Unmarshal(top["input"], &input) != nil {
+	if decodePart(top["input"], &input, shareRaw) != nil {
 		return nil, false
 	}
-	s := &codexTurnShape{fields: map[string]string{}, input: input, sums: make([]itemSum, len(input))}
+	s := &codexTurnShape{fields: map[string]itemSum{}, input: input, sums: make([]itemSum, len(input))}
+	var text []byte
 	for k, v := range top {
 		switch k {
-		case "input", "client_metadata", "stream_options":
+		// max_output_tokens is this reply's limit, not the conversation's
+		// state: OpenCode lowers it every turn as the prompt grows, and
+		// magpie fills in or lowers it by the prompt's size
+		// (roomedOutput), so a conversation compared on it never went
+		// as a delta (#10640: every turn to opencode.ai whole, 330 KB
+		// growing to 963 KB). The delta still carries the new value.
+		case "input", "client_metadata", "stream_options", "max_output_tokens":
 			continue
 		}
-		var b bytes.Buffer
-		if json.Compact(&b, v) != nil {
-			return nil, false
-		}
-		s.fields[k] = b.String()
+		text = appendCompactJSON(text[:0], v, false)
+		s.fields[k] = sha256.Sum256(text)
 	}
+	d := itemDigest{t: tidy{html: true, bare: true}}
 	for i, it := range input {
-		sum, ok := codexSocketItem(it)
+		sum, ok := d.sum(it)
 		if !ok {
 			return nil, false
 		}
@@ -320,46 +357,36 @@ func codexShape(body []byte) (*codexTurnShape, bool) {
 // them). Only the comparison copy drops these; ordinary metadata, text,
 // arguments, call_id and encrypted_content stay strictly compared.
 func codexSocketItem(raw []byte) (itemSum, bool) {
-	var v any
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.UseNumber()
-	if d.Decode(&v) != nil {
-		return itemSum{}, false
-	}
-	m, ok := v.(map[string]any)
-	if !ok {
-		return itemSum{}, false
-	}
-	delete(m, "id")
-	delete(m, "status")
-	delete(m, "internal_chat_message_metadata_passthrough")
-	b, err := json.Marshal(codexSocketItemBare(m))
-	if err != nil {
-		return itemSum{}, false
-	}
-	return sha256.Sum256(b), true
+	d := itemDigest{t: tidy{html: true, bare: true}}
+	return d.sum(raw)
 }
 
-func codexSocketItemBare(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		for k, e := range x {
-			if k == "annotations" || k == "logprobs" || e == nil {
-				delete(x, k)
-				continue
-			}
-			if l, ok := e.([]any); ok && len(l) == 0 {
-				delete(x, k)
-				continue
-			}
-			x[k] = codexSocketItemBare(e)
-		}
-	case []any:
-		for i, e := range x {
-			x[i] = codexSocketItemBare(e)
-		}
+// itemDigest writes one item after another in the same buffer, as decoding
+// it, taking out what codexSocketItem says and encoding it again would.
+// Built as maps to be encoded, a long conversation's items cost every
+// WebSocket turn 18 ms and 11 MB.
+type itemDigest struct {
+	t   tidy
+	buf []byte
+}
+
+var codexItemOwn = tidyTop{drop: []string{"id", "status", "internal_chat_message_metadata_passthrough"}}
+
+func (d *itemDigest) sum(raw []byte) (itemSum, bool) {
+	if !d.write(raw) {
+		return itemSum{}, false
 	}
-	return v
+	return sha256.Sum256(d.buf), true
+}
+
+// write puts raw in d.buf; false for one that isn't an object.
+func (d *itemDigest) write(raw []byte) (ok bool) {
+	i := skipJSONSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return false
+	}
+	d.buf, _, ok = d.t.whole(d.buf[:0], raw, i, &codexItemOwn)
+	return ok
 }
 
 // delta is body as its new input after previous_response_id, when s
@@ -394,7 +421,13 @@ func (k *codexKept) delta(body []byte, s *codexTurnShape, translated, rebuilt bo
 	}
 	n := len(k.input)
 	for i, sum := range k.output {
-		if n < len(s.sums) && (s.sums[n] == sum || k.asRelayed(i, s, n) || k.replayedTurnless(i, s, n)) {
+		if k.placedAhead(i, s, n) {
+			// magpie's placeholder ahead of a step the reply made with
+			// no reasoning (a call alone, #10684): the reply never had
+			// it, nor does the delta
+			n++
+		}
+		if n < len(s.sums) && (s.sums[n] == sum || k.asRelayed(i, s, n) || k.replayedTurnless(i, s, n) || k.saidAgain(i, s, n)) {
 			n++
 			continue
 		}
@@ -405,7 +438,7 @@ func (k *codexKept) delta(body []byte, s *codexTurnShape, translated, rebuilt bo
 		if n < len(s.input) {
 			there = codexItemKind(s.input[n]) + " is"
 			if i < len(k.shapes) {
-				there += "; " + k.shapes[i].against(s.input[n], rebuilt)
+				there += "; " + k.shapes[i].against(s.input[n], codexInputWhence(s, n, rebuilt))
 			}
 		}
 		return nil, fmt.Sprintf("previous output mismatch: the last reply's item %d of %d is not next in the input (%s)", i+1, len(k.output), there)
@@ -428,6 +461,17 @@ func (k *codexKept) delta(body []byte, s *codexTurnShape, translated, rebuilt bo
 	out = append(out, body[in.Index+len(in.Raw):]...)
 	id, _ := json.Marshal(k.replyID)
 	return withField(out, "previous_response_id", id), ""
+}
+
+// placedAhead says s's input item n is magpie's placeholder reasoning
+// (placedNoReasoning) where k's output item i, which isn't reasoning,
+// would be next: reasonFirst gave the step the reply made with no
+// reasoning one to lead with. A reasoning item of the reply is never
+// passed over so, nor is reasoning magpie didn't put in: what an item
+// says is still compared strictly.
+func (k *codexKept) placedAhead(i int, s *codexTurnShape, n int) bool {
+	return s.placed && n+1 < len(s.input) && i < len(k.sealed) && !k.sealed[i] &&
+		s.sums[n] != k.output[i] && placedNoReasoning(s.input[n])
 }
 
 // asRelayed says s's input item n is k's output item i as magpie handed
@@ -473,6 +517,109 @@ func (k *codexKept) replayedTurnless(i int, s *codexTurnShape, n int) bool {
 	}
 	t := k.turnless[i]
 	return s.sums[n] == t.sum || codexLooselyIs(t.relayed, s, n)
+}
+
+// saidAgain says s's input item n is k's output item i, a reasoning item
+// that carried its text, come back as the same text in another shape
+// (codexSaid).
+func (k *codexKept) saidAgain(i int, s *codexTurnShape, n int) bool {
+	return i < len(k.said) && codexSaysAgain(k.said[i], s.input[n])
+}
+
+// codexSaid is what a reasoning item an upstream wrote with its text in
+// it says, as that text can come back once magpie has handed it on:
+// a digest of each way it may be written (texts; none for an item with
+// no text, such as one only sealed) and of its seal (zero for none).
+//
+// magpie itself carries such a text over in another shape each time:
+// to a Responses client as one summary of its own (magpieMadeReasoning),
+// from a Chat client's reasoning_content as a reasoning_text part with no
+// summary (the replay rebuild in responses.go), and to an upstream that
+// wants it back with the summary copied into a reasoning_text part
+// (withReasoningText). So the item never came back as the upstream wrote
+// it, and every turn after a DeepSeek reply's reasoning went whole
+// (#10640, opencode-go: "the last reply's item 2 of 4 is not next in the
+// input (reasoning is; …)"). A Chat client is streamed a summary's parts
+// with a blank line between them, so that is one of the ways too.
+type codexSaid struct {
+	texts []itemSum
+	seal  itemSum
+}
+
+// codexReasoningParts is a reasoning item's text parts and seal, false
+// for any other item.
+func codexReasoningParts(raw []byte) (content, summary []rText, seal string, ok bool) {
+	var it struct {
+		Type    string  `json:"type"`
+		Summary []rText `json:"summary"`
+		Content []rText `json:"content"`
+		Seal    string  `json:"encrypted_content"`
+	}
+	if decodeJSONView(raw, &it) != nil || it.Type != "reasoning" {
+		return nil, nil, "", false
+	}
+	return it.Content, it.Summary, it.Seal, true
+}
+
+// codexJoined is parts' text joined by sep, only those of typ if typ
+// isn't empty.
+func codexJoined(parts []rText, typ, sep string) string {
+	var b strings.Builder
+	first := true
+	for _, p := range parts {
+		if typ != "" && p.Type != typ {
+			continue
+		}
+		if !first {
+			b.WriteString(sep)
+		}
+		first = false
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
+// codexSaidOf is raw's codexSaid, zero for an item that isn't reasoning
+// or carries no text.
+func codexSaidOf(raw []byte) codexSaid {
+	content, summary, seal, ok := codexReasoningParts(raw)
+	if !ok {
+		return codexSaid{}
+	}
+	var said codexSaid
+	for _, t := range []string{
+		codexJoined(content, "reasoning_text", ""),
+		codexJoined(summary, "", ""),
+		codexJoined(summary, "", "\n\n"),
+	} {
+		if sum := sha256.Sum256([]byte(t)); t != "" && !slices.Contains(said.texts, sum) {
+			said.texts = append(said.texts, sum)
+		}
+	}
+	if len(said.texts) > 0 && seal != "" {
+		said.seal = sha256.Sum256([]byte(seal))
+	}
+	return said
+}
+
+// codexSaysAgain says raw is a reasoning item whose text, its
+// reasoning_text parts or else its summaries, is one of the ways want's
+// may come back, and whose seal, if it has one, is want's own. An item
+// that carries no text, or another seal, is never taken so: what it
+// holds can't be told.
+func codexSaysAgain(want codexSaid, raw []byte) bool {
+	if len(want.texts) == 0 {
+		return false
+	}
+	content, summary, seal, ok := codexReasoningParts(raw)
+	if !ok || seal != "" && sha256.Sum256([]byte(seal)) != want.seal {
+		return false
+	}
+	t := codexJoined(content, "reasoning_text", "")
+	if t == "" {
+		t = codexJoined(summary, "", "")
+	}
+	return t != "" && slices.Contains(want.texts, sha256.Sum256([]byte(t)))
 }
 
 // codexWithoutTurnID is raw without its metadata, when that metadata is
@@ -618,40 +765,55 @@ type codexItemShape struct {
 	members map[string]itemSum
 }
 
+// size is about how many bytes a reply's item noted for the next turn
+// takes: sh, and its digests beside it (codexKept).
+func (sh codexItemShape) size() int {
+	n := 256 + len(sh.kind)
+	for name := range sh.members {
+		n += 96 + len(name)
+	}
+	return n
+}
+
 // codexShapeOf is raw's codexItemShape; nil members for one that isn't an
 // object.
 func codexShapeOf(raw []byte) codexItemShape {
 	sh := codexItemShape{kind: codexItemKind(raw)}
-	var v any
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.UseNumber()
-	if d.Decode(&v) != nil {
+	d := itemDigest{t: tidy{html: true, bare: true}}
+	if !d.write(raw) {
 		return sh
 	}
-	m, ok := v.(map[string]any)
-	if !ok {
-		return sh
-	}
-	delete(m, "id")
-	delete(m, "status")
-	delete(m, "internal_chat_message_metadata_passthrough")
-	codexSocketItemBare(m)
-	sh.members = make(map[string]itemSum, len(m))
-	for k, e := range m {
-		b, err := json.Marshal(e)
-		if err != nil {
-			continue
+	sh.members = map[string]itemSum{}
+	eachMember(d.buf, func(k, v []byte) bool {
+		if name, ok := keyName(k); ok {
+			sh.members[string(name)] = sha256.Sum256(v)
 		}
-		sh.members[k] = sha256.Sum256(b)
-	}
+		return true
+	})
 	return sh
 }
 
+// codexInputWhence is, for the log, where s's input item n came from:
+// magpie's placeholder reasoning, an input magpie rebuilt (a translated
+// turn), the client's with placeholders magpie put in, or the client's as
+// it sent it. "As the client sent it" was said of an input magpie had
+// given its placeholder, which read as the client's own (#10684).
+func codexInputWhence(s *codexTurnShape, n int, rebuilt bool) string {
+	switch {
+	case s.placed && placedNoReasoning(s.input[n]):
+		return "the item a placeholder magpie put in, not the client's"
+	case rebuilt:
+		return "the input rebuilt by magpie"
+	case s.placed:
+		return "the client's input with placeholder reasoning magpie put in"
+	}
+	return "the input as the client sent it"
+}
+
 // against says, for the log, how in differs from the output item sh is:
-// the reply's item's kind, the members that differ (by name), and whether
-// the input was rebuilt by magpie (a translated turn) or went as the
-// client sent it.
-func (sh codexItemShape) against(in []byte, rebuilt bool) string {
+// the reply's item's kind, the members that differ (by name), and where
+// the input came from (codexInputWhence).
+func (sh codexItemShape) against(in []byte, whence string) string {
 	other := codexShapeOf(in)
 	var differ []string
 	for k, v := range sh.members {
@@ -669,10 +831,7 @@ func (sh codexItemShape) against(in []byte, rebuilt bool) string {
 	if len(differ) > 0 {
 		what += ", differing in " + strings.Join(differ, ", ")
 	}
-	if rebuilt {
-		return what + "; the input rebuilt by magpie"
-	}
-	return what + "; the input as the client sent it"
+	return what + "; " + whence
 }
 
 // codexUnphasedItem is a message item's digest as codexSocketItem has it,

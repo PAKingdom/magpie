@@ -218,7 +218,7 @@ func TestKeptAddressMovedWithWSL(t *testing.T) {
 	home, read := codexAt(t, old)
 	cx := codex(home)
 	d := driftSettled(t, cx)
-	if d == nil || d.Kind != "unreachable" || d.Move != now || !strings.Contains(d.Detail, "Use "+now) {
+	if d == nil || d.Kind != "unreachable" || d.Move != now || !strings.Contains(d.Detail, "as before: Use "+hostOf(now)+" points") {
 		t.Fatalf("drift %+v", d)
 	}
 	if err := cx.Reapply(); err != nil {
@@ -336,5 +336,36 @@ func TestWSLAgentAddressNotAnswering(t *testing.T) {
 		if d == nil || d.Kind != "unreachable" || d.Addr != win || !strings.Contains(d.Detail, "Share on local network") || !strings.Contains(d.Detail, "portproxy") || !strings.Contains(d.Detail, "firewall") {
 			t.Fatalf("drift %+v", d)
 		}
+	}
+}
+
+// The gateway's own address, spelled without /v1 or with localhost, is
+// still magpie's; another port, path or host isn't.
+func TestGatewaySpelled(t *testing.T) {
+	const v1 = "http://127.0.0.1:7830/v1"
+	for v, want := range map[string]bool{
+		v1:                               true,
+		v1 + "/":                         true,
+		"http://127.0.0.1:7830":          true,
+		"http://127.0.0.1:7830/":         true,
+		" http://localhost:7830 ":        true,
+		"http://localhost:7830/v1":       true,
+		"":                               false,
+		"http://127.0.0.1:7831":          false,
+		"http://127.0.0.1:7831/v1":       false,
+		"http://127.0.0.1:78301":         false,
+		"http://127.0.0.1:7830/v1/v1":    false,
+		"http://127.0.0.1:7830/v2":       false,
+		"http://127.0.0.1:7830.evil.com": false,
+		"https://127.0.0.1:7830":         false,
+		"http://10.0.0.2:7830":           false,
+	} {
+		if got := gatewaySpelled(v, v1); got != want {
+			t.Errorf("gatewaySpelled(%q) = %v, want %v", v, got, want)
+		}
+	}
+	// where magpie writes no /v1, one with it is another address
+	if gatewaySpelled(v1, "http://127.0.0.1:7830") {
+		t.Error("/v1 passes where magpie writes none")
 	}
 }

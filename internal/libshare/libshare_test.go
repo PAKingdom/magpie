@@ -146,6 +146,26 @@ func fresh(t *testing.T) {
 	t.Cleanup(func() { os.Remove(path()) })
 }
 
+// An answer to a share that doesn't read is said without the token in it:
+// whoever has the token may change the item or take it down.
+func TestUnreadShareSaysNoToken(t *testing.T) {
+	fresh(t)
+	const secret = "tok-of-this-share"
+	odd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"id":"abcdefghijkl","url":"http://elsewhere.test/r/abcdefghijkl","token":%q,"version":1}`, secret)
+	}))
+	defer odd.Close()
+	t.Setenv("MAGPIE_SHARE_SITE", odd.URL)
+	addRule(t, library.Rule{Name: "testing", Body: "Run the tests first.", Agents: []string{"claude"}})
+	_, err := Publish(context.Background(), Rules, "testing", Meta{Title: "Tests first", Public: true})
+	if err == nil || !strings.Contains(err.Error(), "elsewhere.test") {
+		t.Fatalf("an answer with another site's link: %v", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("the error says the share's token: %v", err)
+	}
+}
+
 func TestPublishRuleThenUpdate(t *testing.T) {
 	fresh(t)
 	s := newSite(t)
@@ -214,6 +234,59 @@ func TestPublishInstructions(t *testing.T) {
 	in := it["instructions"].(map[string]any)
 	if it["magpie"] != "instructions" || in["name"] != "Work" || in["text"] != "# Work\nUse Go." {
 		t.Fatalf("sent %v", it)
+	}
+	if _, has := in["subs"]; has {
+		t.Fatalf("set without sub-rules sent subs: %v", in["subs"])
+	}
+}
+
+// #10981: a set's sub-rules leave in their order with their text, and a
+// secret in any sub-rule refuses the share before anything goes.
+func TestPublishInstructionsWithSubs(t *testing.T) {
+	fresh(t)
+	s := newSite(t)
+	id, _, err := library.AddSet("Pack", "# Pack\nSee [testing](guides/testing.md) and [style](style.md).")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = library.SaveInstructions(library.InstructionsChange{Remove: id}) })
+	for _, sub := range []struct{ name, text string }{
+		{"guides/testing.md", "Run go test -race."},
+		{"style.md", "Keep functions short."},
+		{"notes.md", ""},
+	} {
+		if _, err := library.SaveInstructions(library.InstructionsChange{SubAdd: &library.SubChange{Set: id, Name: sub.name, Text: sub.text}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Publish(context.Background(), Instructions, id, Meta{Title: "Pack", Public: true}); err != nil {
+		t.Fatal(err)
+	}
+	it := s.body(t, "POST /api/library/instructions")["item"].(map[string]any)
+	in := it["instructions"].(map[string]any)
+	rawSubs, ok := in["subs"].([]any)
+	if !ok || len(rawSubs) != 3 {
+		t.Fatalf("sent subs = %#v, want 3 ordered sub-rules", in["subs"])
+	}
+	want := []struct{ name, text string }{
+		{"guides/testing.md", "Run go test -race."},
+		{"style.md", "Keep functions short."},
+		{"notes.md", ""},
+	}
+	for i, w := range want {
+		got, _ := rawSubs[i].(map[string]any)
+		if got["name"] != w.name || got["text"] != w.text {
+			t.Errorf("sub[%d] = %#v, want %+v", i, got, w)
+		}
+	}
+
+	// A secret hidden inside a sub-rule must block Public and Publish too.
+	secText := "Use GITHUB_TOKEN ghp_" + "0123456789abcdefghijABCDEFGHIJ0123"
+	if _, err := library.SaveInstructions(library.InstructionsChange{SubTexts: map[string]map[string]*string{id: {"style.md": &secText}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Public(Instructions, id); !errors.Is(err, ErrSecret) {
+		t.Fatalf("Public with secret in sub-rule = %v, want ErrSecret", err)
 	}
 }
 

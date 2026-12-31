@@ -1,9 +1,9 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,10 +14,16 @@ import (
 
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/memory"
+	"github.com/yetone/magpie/internal/skillscan"
+	"github.com/yetone/magpie/internal/termsafe"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const libraryUsage = `magpie library                     what the library gives each agent: instructions, MCP servers, skills
   magpie library sync                write it into the agents again (after one is installed, or edited by hand)
+  magpie library check [--json]      what the check's local rules find in the library's skills, plugins, MCP servers, subagents
+                                     and commands, and in the skills and MCP servers only the agents have
+  magpie library check skill|plugin|mcp|subagent|command|found-skill|found-mcp|found-plugin <name> [--json]   every place found in that one
   magpie library instructions        print the shared instructions
   magpie library instructions set <file|->   replace them with a file's text (- for stdin)
   magpie library instructions agents <a,b…|none>   the agents that get them
@@ -43,6 +49,7 @@ const libraryUsage = `magpie library                     what the library gives 
   magpie library mcp router on|off   give each agent one MCP server, magpie, in place of the library's (magpie runs them, once for every agent)
   magpie library mcp router <name> shared|direct   with the router on, share the server through it (the default) or keep it each
                                      agent's own entry, as with the router off: for one that reads its project from the folder it starts in
+  magpie library mcp pin <name> <tool,tool…|none>   always give these tools of the server to the model, without a search first (none: search them all)
   magpie library skill agents <name> <a,b…|none>
   magpie library skill router on|off   give each agent one skill, magpie-skills, that lists the library's: it reads the one a task needs
   magpie library skill router-name <name>|--default   call that skill <name> in place of magpie-skills (lowercase letters,
@@ -50,17 +57,21 @@ const libraryUsage = `magpie library                     what the library gives 
   magpie library skill router <name> routed|direct   with the router on, list the skill there (the default) or keep it each agent's own
   magpie library skill off-here <name>   turn it off on this computer only: a sync neither carries that nor turns it back on
   magpie library skill on-here <name>    …and on again here
+  magpie library skill add-calls <name> [--seen <x>]  add the skills of its repository it calls that the library hasn't, for its
+                                         agents; ones the skill check warns of are not added: the warnings are printed,
+                                         with the --seen that adds them all the same
   magpie library skill hand-over <name…>|--all   move skills kept in ~/.agents/skills into the library's folder: the agents that read them
                                      there keep them, ticked, and you can turn each off
   magpie library skill hand-back <name>  …and back into ~/.agents/skills, where those agents read it whatever is ticked
   magpie library skill take-over <name…>|--new   bring skills found in the agents into the library, out of ~/.agents/skills too:
-                                     each goes to the agents that had it and the agents most skills are ticked for
+                                     each stays with the agents that had it
   magpie library skill rm <name> [--no-backup]   (skills are installed from the app's Library page)
                                      its folder goes to magpie's backups; --no-backup deletes it (a folder of yours it links to stays)
   magpie library skill rm --all [--yes] [--no-backup]   every skill out of the library and the agents (asks first; --yes doesn't)
   magpie library skill rm --gone [--yes] [--no-backup]  every skill an update found removed from its source (asks first; --yes doesn't)
   magpie library skill update [name] fetch a skill from GitHub again; with no name, every one from there
-                                     (one changed here is left as it is; update it by name with --replace-edits)
+                                     (one changed here is left as it is; update it by name with --replace-edits;
+                                     one whose update has new warnings waits, and says how to update it once you've read them)
   magpie library skill how link|copy [agent]   give skills as links to the library's or as copies: every agent's way, or one agent's
   magpie library skill how default <agent>     the agent goes the library's way again
   magpie library skill where agents|shared     skills go to the agents ticked, or also into ~/.agents/skills for every agent and tool that reads it
@@ -102,6 +113,8 @@ func libraryCmd(args []string) error {
 	switch sub, rest := args[1], args[2:]; sub {
 	case "sync":
 		res, err = library.Sync()
+	case "check":
+		return checkCmd(rest)
 	case "instructions":
 		if len(rest) == 0 {
 			v, err := library.ReadInstructions()
@@ -238,6 +251,13 @@ func libraryCmd(args []string) error {
 		case len(rest) == 3 && (rest[0] == "router" || rest[0] == "hub") && (rest[2] == "shared" || rest[2] == "direct") && !strings.HasPrefix(rest[1], "-"):
 			// a server out of the hub, each agent's own entry (#4382)
 			res, err = library.ServerHub(rest[1], rest[2] == "direct")
+		case len(rest) == 3 && rest[0] == "pin" && !strings.HasPrefix(rest[1], "-") && !strings.HasPrefix(rest[2], "-"):
+			// the tools always given to the model (nuzar_0 on X)
+			var tools []string
+			if rest[2] != "none" {
+				tools = splitList(rest[2])
+			}
+			res, err = library.ServerShownTools(rest[1], tools)
 		default:
 			return fmt.Errorf("usage:\n  %s", libraryUsage)
 		}
@@ -269,6 +289,17 @@ func libraryCmd(args []string) error {
 			res, err = library.SkillRouterHow(rest[1], rest[2] == "direct")
 		case len(rest) == 2 && (rest[0] == "off-here" || rest[0] == "on-here") && !strings.HasPrefix(rest[1], "-"):
 			res, err = library.SkillHere(rest[1], rest[0] == "on-here")
+		case len(rest) >= 2 && rest[0] == "add-calls" && !strings.HasPrefix(rest[1], "-"):
+			// the skills of its repository it calls (seeridia on X)
+			replace, seen, ok := skillUpdateFlags(rest[2:])
+			if !ok || replace {
+				return fmt.Errorf("usage:\n  %s", libraryUsage)
+			}
+			var unseen *library.UnseenError
+			if res, err = library.AddSkillCallsSeen(context.Background(), rest[1], seen); errors.As(err, &unseen) {
+				heldInstall(unseen, "skill check", "magpie library skill add-calls "+quoteArg(rest[1]))
+				return errors.New("nothing was added")
+			}
 		case len(rest) >= 2 && rest[0] == "hand-over":
 			if res, err = handOverSkills(rest[1:]); res == nil && err == nil {
 				return nil
@@ -297,13 +328,22 @@ func libraryCmd(args []string) error {
 			res, err = library.PickSkillCopy(rest[1], from)
 		case len(rest) == 3 && rest[0] == "diff":
 			return printSkillDiff(rest[1], copyPath(rest[2]))
-		case (len(rest) == 2 || len(rest) == 3 && rest[2] == "--replace-edits") && rest[0] == "update" && !strings.HasPrefix(rest[1], "-"):
+		case len(rest) >= 2 && rest[0] == "update" && !strings.HasPrefix(rest[1], "-"):
 			// a skill changed here is updated only when asked to be, its
-			// changed version kept with the backups (#1449)
+			// changed version kept with the backups (#1449); one whose
+			// update has new warnings once they were read (Hexguu on X)
+			replace, seen, ok := skillUpdateFlags(rest[2:])
+			if !ok {
+				return fmt.Errorf("usage:\n  %s", libraryUsage)
+			}
 			var edited *library.EditedError
 			var gone *library.GoneError
-			if res, err = library.UpdateSkill(rest[1], len(rest) == 3); err == nil {
+			var warned *library.WarnedError
+			if res, err = library.UpdateSkillSeen(rest[1], replace, seen); err == nil {
 				fmt.Println(green.Render("✓"), rest[1], "is up to date")
+			} else if errors.As(err, &warned) {
+				heldUpdate(warned.HeldUpdate, replace)
+				return fmt.Errorf("%s isn't updated", rest[1])
 			} else if errors.As(err, &edited) {
 				err = fmt.Errorf("%w\n  magpie library skill update %s --replace-edits  takes the fetched one in its place, keeping yours with the backups", err, rest[1])
 			} else if errors.As(err, &gone) {
@@ -539,7 +579,7 @@ func libraryAgents(s, kind string) ([]string, error) {
 }
 
 func printLibraryResult(res *library.Result, assigned bool) {
-	if assigned && len(res.Changed) == 0 && len(res.Problems) == 0 {
+	if assigned && len(res.Changed) == 0 && len(library.Failed(res.Problems)) == 0 {
 		fmt.Println(green.Render("✓"), "agent selection saved in the library")
 	} else if len(res.Changed) == 0 {
 		fmt.Println(green.Render("✓"), "every agent already has it")
@@ -547,7 +587,7 @@ func printLibraryResult(res *library.Result, assigned bool) {
 		fmt.Println(green.Render("✓"), "written into", strings.Join(res.Changed, ", "))
 	}
 	for _, p := range res.Problems {
-		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
+		printProblem(p)
 		if n, ok := strings.CutPrefix(p.What, "skill:"); ok && p.Own {
 			fmt.Println(muted.Render("  use the library's (the agent's kept aside): magpie library skill use-library " + n + " " + p.Agent))
 			fmt.Println(muted.Render("  or keep the agent's:                       magpie library skill keep-own " + n + " " + p.Agent))
@@ -558,6 +598,9 @@ func printLibraryResult(res *library.Result, assigned bool) {
 	}
 	for _, p := range res.Unupdated {
 		fmt.Println(amber.Render("!"), strings.TrimPrefix(p.What, "skill:"), muted.Render("not updated:"), p.Error)
+	}
+	for _, h := range res.Warned {
+		heldUpdate(h, false)
 	}
 	if len(res.Gone) > 0 {
 		fmt.Println(amber.Render("!"), "removed from their source:", strings.Join(res.Gone, ", "))
@@ -703,6 +746,13 @@ func libraryStatus() error {
 		}
 		if s.OffHere {
 			fmt.Println("   ", muted.Render("off on this computer · magpie library skill on-here "+s.Name))
+		}
+		missing, ungiven, agents := library.CallsApart(s.Calls)
+		if len(missing) > 0 {
+			fmt.Println("   ", muted.Render("calls "+strings.Join(missing, ", ")+", not in the library yet · magpie library skill add-calls "+s.Name))
+		}
+		if len(ungiven) > 0 {
+			fmt.Println("   ", muted.Render("calls "+strings.Join(ungiven, ", ")+", not given to "+strings.Join(agents, ", ")))
 		}
 	}
 	fmt.Println(muted.Render("  kept in " + v.Dir + " · magpie library help"))
@@ -881,11 +931,119 @@ func takeOverSkills(args []string) (*library.Result, error) {
 			continue
 		}
 		fmt.Println(green.Render("✓"), n, "is in the library:", library.SkillPath(n))
+		skillWarnings(n)
 	}
 	for _, p := range res.Unimported {
 		fmt.Println(amber.Render("!"), strings.TrimPrefix(p.What, "skill:"), "stays where it was:", p.Error)
 	}
 	return res, nil
+}
+
+// skillWarnings says what the skill check warns of in the library's skill
+// called name, as the page's tag does (Hexguu on X): where, and the words.
+func skillWarnings(name string) { checkWarnings(library.ScanSkill(name)) }
+
+// libraryPluginWarnings is skillWarnings of the library's plugin called
+// name: its skills, commands, hooks and servers are read as a skill's
+// files are.
+func libraryPluginWarnings(name string) { checkWarnings(library.ScanPlugin(name)) }
+
+func checkWarnings(r *skillscan.Report, err error) {
+	if err != nil || r.Warns() == 0 {
+		return
+	}
+	fmt.Println(" ", amber.Render("!"), "the skill check warns of its files (local rules, which can be wrong); look before an agent uses it:")
+	printWarnings(r)
+}
+
+// skillUpdateFlags reads what follows the name in magpie library skill update.
+func skillUpdateFlags(args []string) (replace bool, seen string, ok bool) {
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--replace-edits":
+			replace = true
+		case args[i] == "--seen" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-"):
+			i++
+			seen = args[i]
+		default:
+			return false, "", false
+		}
+	}
+	return replace, seen, true
+}
+
+// heldUpdate says an update that waits for its new warnings to be read:
+// what they are, and how it is made then.
+func heldUpdate(h library.HeldUpdate, replace bool) {
+	if h.ID != "" {
+		// a new one of a folder taken whole, which the page offers
+		fmt.Println(amber.Render("!"), h.Name, muted.Render("not added:"), "it is new in its repository and the skill check warns of its files (local rules, which can be wrong):")
+		printWarnings(h.Report)
+		return
+	}
+	again := "magpie library skill update " + quoteArg(h.Name)
+	if replace {
+		again += " --replace-edits"
+	}
+	printHeld(h, "skill check", again)
+}
+
+// heldPluginUpdate is heldUpdate for a plugin's.
+func heldPluginUpdate(h library.HeldUpdate) {
+	printHeld(h, "plugin check", "magpie library plugin update "+quoteArg(h.Name))
+}
+
+func printHeld(h library.HeldUpdate, check, again string) {
+	fmt.Println(amber.Render("!"), h.Name, muted.Render("not updated:"), "the update has warnings of the "+check+" that the version here doesn't (local rules, which can be wrong):")
+	printEveryWarning(h.Report)
+	fmt.Println(muted.Render("  " + again + " --seen " + h.Seen + "  updates it all the same"))
+}
+
+// heldInstall says an install that waits for the warnings of what it
+// fetched to be read, which no list showed.
+func heldInstall(e *library.UnseenError, check, again string) {
+	for _, h := range e.Held {
+		fmt.Println(amber.Render("!"), h.Name, muted.Render("not installed:"), "the "+check+" warns of its files (local rules, which can be wrong); look before it is installed:")
+		printEveryWarning(h.Report)
+	}
+	fmt.Println(muted.Render("  " + again + " --seen " + e.Seen() + "  installs it all the same"))
+}
+
+// printEveryWarning is each warning found: a --seen takes them all.
+func printEveryWarning(r *skillscan.Report) {
+	for _, f := range r.Findings {
+		printFinding(f)
+	}
+	if r.More > 0 {
+		fmt.Println(muted.Render(fmt.Sprintf("    and %d more", r.More)))
+	}
+}
+
+// printWarnings is a check's first warnings: where, and the words.
+func printWarnings(r *skillscan.Report) {
+	const shown = 3
+	n := 0
+	for _, f := range r.Findings {
+		if f.Level != skillscan.Warn {
+			continue
+		}
+		if n++; n <= shown {
+			printFinding(f)
+		}
+	}
+	if n > shown {
+		fmt.Println(muted.Render(fmt.Sprintf("    and %d more", n-shown)))
+	}
+}
+
+func printFinding(f skillscan.Finding) {
+	at := f.File
+	if f.Line > 0 {
+		at += fmt.Sprintf(":%d", f.Line)
+	}
+	// the words and the file's name are a stranger's: no escape in them
+	// reaches the terminal, where it could wipe this very line
+	fmt.Println(muted.Render("    " + termsafe.Text(strings.ReplaceAll(at, "\n", " ")+"  "+f.Text)))
 }
 
 // handOverSkills is magpie library skill hand-over: the skills named, or
@@ -1100,6 +1258,18 @@ func instrTextArg(rest []string, allowNone bool, usage func() error) (string, er
 	}
 }
 
+// printProblem prints one thing a change couldn't give an agent: a write
+// that failed with a !, and one the agent can't take by what it is
+// (library.Problem.Unfit, as Claude Desktop off magpie's gateway and a
+// remote server) muted, as a note and not a failure (WaiooT on X)
+func printProblem(p library.Problem) {
+	if p.Unfit {
+		fmt.Println(muted.Render("·"), p.Agent, muted.Render(p.What+": "+p.Error))
+		return
+	}
+	fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
+}
+
 // printInstrResult prints what was written and what wasn't, and is an
 // error when anything wasn't: a project or agent left as it was is not
 // done, and a script told it succeeded would go on as if it were.
@@ -1110,15 +1280,15 @@ func printInstrResult(res *library.Result) error {
 	if len(res.Changed) > 0 {
 		fmt.Println(green.Render("✓"), "written into", strings.Join(res.Changed, ", "))
 	}
-	if len(res.Problems) == 0 {
-		return nil
-	}
 	var names []string
 	for _, p := range res.Problems {
-		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
-		if !slices.Contains(names, p.Agent) {
+		printProblem(p)
+		if !p.Unfit && !slices.Contains(names, p.Agent) {
 			names = append(names, p.Agent)
 		}
+	}
+	if len(names) == 0 {
+		return nil
 	}
 	return fmt.Errorf("not written everywhere: %s left as they were (see above)", strings.Join(names, ", "))
 }

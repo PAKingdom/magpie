@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,6 +167,11 @@ func (s *Server) CheckRelay(ctx context.Context, providerID, model string) Relay
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
+			defer func() {
+				if panicked("a check of a relay", recover()) {
+					out.Parts[i] = RelayPart{Kind: c.kind, Ask: c.ask, Want: c.want, Error: errBroke.Error()}
+				}
+			}()
 			p := s.relayCall(ctx, ref, c.prompt, c.tools)
 			p.Kind, p.Ask, p.Want = c.kind, c.ask, c.want
 			switch {
@@ -209,20 +216,24 @@ var relayCheckTools = json.RawMessage(`[{"type":"function","function":{"name":"g
 // gateway and reads its reply: the text, or the tool calls as
 // name(arguments), and the last answered try's usage record.
 func (s *Server) relayCall(ctx context.Context, ref, prompt string, tools bool) RelayPart {
-	p, _ := s.relayCallRec(ctx, ref, prompt, tools, "")
+	p, _ := s.relayCallRec(ctx, ref, prompt, "", tools, "", nil)
 	return p
 }
 
 // relayCallRec is relayCall pinned to the account pin names
 // (AccountHeader), none for "", with the answered try's record, nil for
-// none.
-func (s *Server) relayCallRec(ctx context.Context, ref, prompt string, tools bool, pin string) (RelayPart, *usage.Record) {
+// none. effort is the level it asks for, "" for the model's own default.
+// hear, nil for none, hears the top_p its reply names.
+func (s *Server) relayCallRec(ctx context.Context, ref, prompt, effort string, tools bool, pin string, hear *topPHearing) (RelayPart, *usage.Record) {
 	var p RelayPart
 	body := map[string]any{
 		"model":      ref,
 		"stream":     true,
-		"max_tokens": 400,
+		"max_tokens": replyRoom(400, effort),
 		"messages":   []map[string]string{{"role": "user", "content": prompt}},
+	}
+	if effort != "" {
+		body["reasoning_effort"] = effort
 	}
 	if tools {
 		body["tools"] = relayCheckTools
@@ -236,6 +247,10 @@ func (s *Server) relayCallRec(ctx context.Context, ref, prompt string, tools boo
 	req.Header.Set("Authorization", "Bearer "+TokenFor(CheckAgent))
 	if pin != "" {
 		req.Header.Set(AccountHeader, pin)
+	}
+	if hear != nil {
+		l := &headerLog{in: req.Header.Clone(), hear: hear.answered}
+		req = req.WithContext(context.WithValue(ctx, headerLogKey{}, l))
 	}
 	start := time.Now()
 	rec := httptest.NewRecorder()
@@ -292,7 +307,7 @@ func (s *Server) relayCallRec(ctx context.Context, ref, prompt string, tools boo
 func readChatStream(b []byte) (text string, calls []string, errMsg string) {
 	var sb strings.Builder
 	type call struct{ name, args strings.Builder }
-	var cs []*call
+	cs := map[int]*call{} // by the index the reply gives each, any number
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -331,16 +346,16 @@ func readChatStream(b []byte) (text string, calls []string, errMsg string) {
 		for _, c := range ev.Choices {
 			sb.WriteString(c.Delta.Content)
 			for _, tc := range c.Delta.ToolCalls {
-				for len(cs) <= tc.Index {
-					cs = append(cs, &call{})
+				if cs[tc.Index] == nil {
+					cs[tc.Index] = &call{}
 				}
 				cs[tc.Index].name.WriteString(tc.Function.Name)
 				cs[tc.Index].args.WriteString(tc.Function.Arguments)
 			}
 		}
 	}
-	for _, c := range cs {
-		if c.name.Len() > 0 {
+	for _, i := range slices.Sorted(maps.Keys(cs)) {
+		if c := cs[i]; c.name.Len() > 0 {
 			calls = append(calls, c.name.String()+"("+c.args.String()+")")
 		}
 	}

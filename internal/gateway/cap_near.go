@@ -126,7 +126,7 @@ func (s *Server) readTold(who string, back int) {
 // of it: added to its reading, what its turns not in the reading yet will
 // spend (turnSpends). It gives the share it is at for the model, and that
 // estimate.
-func (s *Server) nearCapOf(c candidate, now time.Time) (used, ahead float64, near bool) {
+func (s *Server) nearCapOf(c *candidate, now time.Time) (used, ahead float64, near bool) {
 	al, caps, ok := capWatched(c)
 	if !ok {
 		return 0, 0, false
@@ -141,7 +141,7 @@ func (s *Server) nearCapOf(c candidate, now time.Time) (used, ahead float64, nea
 // nearCapOf says whether c's account is within points of a usage cap set
 // on it, by what is known of its usage at now, and the share it is at for
 // the model.
-func nearCapOf(c candidate, now time.Time, points float64) (float64, bool) {
+func nearCapOf(c *candidate, now time.Time, points float64) (float64, bool) {
 	al, caps, ok := capWatched(c)
 	m := c.windowsModel()
 	if !ok || !al.NearCap(m, caps, points, now) {
@@ -153,7 +153,7 @@ func nearCapOf(c candidate, now time.Time, points float64) (float64, bool) {
 
 // capWatched is c's account's allowance as last known, and the caps that
 // hold it, when it has any that count the model.
-func capWatched(c candidate) (provider.Allowance, provider.WindowCaps, bool) {
+func capWatched(c *candidate) (provider.Allowance, provider.WindowCaps, bool) {
 	a := c.p.Account
 	if a == nil {
 		return nil, provider.WindowCaps{}, false
@@ -162,9 +162,12 @@ func capWatched(c candidate) (provider.Allowance, provider.WindowCaps, bool) {
 	if a.Agent == "codex" && freeOnChatGPT(c.model, a.Plan) {
 		return nil, provider.WindowCaps{}, false // spends nothing a cap keeps (capHeld)
 	}
-	if !caps.Holds() {
+	if !caps.HoldsAt() {
 		return nil, provider.WindowCaps{}, false
 	}
+	// a window kept to its pace is held by its reading alone: a turn past
+	// its line costs a wait of minutes, not the rest of the window
+	caps.Paces = nil
 	al, ok := allowances(a.UsageAgent())[a.User]
 	return al, caps, ok
 }
@@ -285,14 +288,15 @@ func (s turnSpend) guess() float64 {
 }
 
 // userCapped says whether c's account has a usage limit the user set on it
-// (a share of its windows, or an amount): not only a Codex account set not
+// (a share of its windows, or an amount): not a pace alone, which keeps
+// it to no turn at a time, and not only a Codex account set not
 // to spend its credits, which holds it at 100% of a window and sets no
 // limit of the user's own. A turn near that alone, with no other account
 // or member to go to, is sent and not made to wait for the one before it
 // (tmr11235 on X: one account at 95%, no cap, queued).
-func userCapped(c candidate) bool {
+func userCapped(c *candidate) bool {
 	a := c.p.Account
-	return a != nil && c.p.CapsOf(a.User).Holds()
+	return a != nil && c.p.CapsOf(a.User).HoldsAt()
 }
 
 // nearCapAgain reads the usage of c's account, near its cap and at used
@@ -314,7 +318,7 @@ func userCapped(c candidate) bool {
 // the account's usage since (the reply before it said nothing of it). It
 // says whether it read it well: the reading then has every turn come back
 // before it.
-func nearCapAgain(ctx context.Context, c candidate, used, ahead float64, waited bool, ended time.Time, unread bool) bool {
+func nearCapAgain(ctx context.Context, c *candidate, used, ahead float64, waited bool, ended time.Time, unread bool) bool {
 	now, ok := nearCapOf(c, time.Now(), nearCapPoints+ahead)
 	if !ok {
 		return false // renewed
@@ -345,8 +349,8 @@ func nearCapAgain(ctx context.Context, c candidate, used, ahead float64, waited 
 // three or four of a small plan's five hours on its own (yalifesign on
 // X: capped at 90%, used to 100%), so the account stops short of the
 // cap by the most a turn spent there, not past it by that much.
-func (s *Server) nearCapHeld(c candidate, now time.Time) *capHold {
-	if h := capHeld(c.p, c.p, c.model, now); h != nil {
+func (s *Server) nearCapHeld(c *candidate, now time.Time) *capHold {
+	if h := capHeld(&c.p, &c.p, c.model, now); h != nil {
 		return h
 	}
 	al, caps, ok := capWatched(c)

@@ -38,6 +38,7 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/redact"
+	"github.com/yetone/magpie/internal/redirect"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/skillscan"
 )
@@ -240,10 +241,17 @@ type RuleItem struct {
 	Body  string   `json:"body"`
 }
 
-// InstrItem is a set of instructions shared.
-type InstrItem struct {
+// InstrSub is one sub-rule of a shared set of instructions, in order.
+type InstrSub struct {
 	Name string `json:"name"`
 	Text string `json:"text"`
+}
+
+// InstrItem is a set of instructions shared.
+type InstrItem struct {
+	Name string     `json:"name"`
+	Text string     `json:"text"`
+	Subs []InstrSub `json:"subs,omitempty"`
 }
 
 // text is what the item says.
@@ -252,7 +260,17 @@ func (it Item) text() string {
 	case it.Rule != nil:
 		return it.Rule.Body + "\n" + strings.Join(it.Rule.Paths, "\n")
 	case it.Instructions != nil:
-		return it.Instructions.Name + "\n" + it.Instructions.Text
+		var b strings.Builder
+		b.WriteString(it.Instructions.Name)
+		b.WriteByte('\n')
+		b.WriteString(it.Instructions.Text)
+		for _, s := range it.Instructions.Subs {
+			b.WriteByte('\n')
+			b.WriteString(s.Name)
+			b.WriteByte('\n')
+			b.WriteString(s.Text)
+		}
+		return b.String()
 	}
 	return ""
 }
@@ -269,14 +287,21 @@ func Public(kind, name string) (Item, error) {
 		}
 		it = Item{Magpie: "rule", Version: 1, Rule: &RuleItem{Name: r.Name, Paths: r.Paths, Body: r.Body}}
 	case Instructions:
-		n, text, err := library.SetNamed(name)
+		n, text, subs, err := library.SetNamed(name)
 		if err != nil {
 			return it, err
 		}
 		if strings.TrimSpace(text) == "" {
 			return it, errors.New("the set has no text to share")
 		}
-		it = Item{Magpie: "instructions", Version: 1, Instructions: &InstrItem{Name: n, Text: text}}
+		var sharedSubs []InstrSub
+		if len(subs) > 0 {
+			sharedSubs = make([]InstrSub, len(subs))
+			for i, s := range subs {
+				sharedSubs[i] = InstrSub{Name: s.Name, Text: s.Text}
+			}
+		}
+		it = Item{Magpie: "instructions", Version: 1, Instructions: &InstrItem{Name: n, Text: text, Subs: sharedSubs}}
 	default:
 		return it, fmt.Errorf("%q can't be shared", kind)
 	}
@@ -341,7 +366,8 @@ func Publish(ctx context.Context, kind, name string, meta Meta) (Mine, error) {
 		m.ID, m.URL, m.Token = old.ID, old.URL, old.Token
 	}
 	if !ValidID(m.ID) || !strings.HasPrefix(m.URL, "https://") && !strings.HasPrefix(m.URL, site) || m.Token == "" || m.Version < 1 {
-		return Mine{}, fmt.Errorf("usemagpie.ai's answer doesn't read: %+v", got)
+		// without the token: whoever has it may change or delete the item
+		return Mine{}, fmt.Errorf("usemagpie.ai's answer doesn't read: id %q, link %q, version %d", m.ID, m.URL, m.Version)
 	}
 	err = change(func(r *record) {
 		if r.Mine == nil {
@@ -721,7 +747,7 @@ func ask(ctx context.Context, method, u, token string, body []byte, out any) (in
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := redirect.Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return 0, err
 	}

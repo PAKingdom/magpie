@@ -100,8 +100,8 @@ const layout = (page) => page.evaluate(() => {
 
 const words = {
   en: { edit: "Edit", save: "Save", cancel: "Cancel", saved: "SKILL.md saved", reaches: "Saved in the library: every agent given writer gets it" },
-  zh: { edit: "编辑", save: "保存", cancel: "取消", saved: "已保存 SKILL.md", reaches: "保存在资料库里：每个装了 writer 的 Agent 都会拿到" },
-  "zh-TW": { edit: "編輯", save: "儲存", cancel: "取消", saved: "已儲存 SKILL.md", reaches: "儲存在資料庫裡：每個裝了 writer 的 Agent 都會拿到" },
+  zh: { edit: "编辑", save: "保存", cancel: "取消", saved: "已保存 SKILL.md", reaches: "保存在资源库里：每个装了 writer 的 Agent 都会拿到" },
+  "zh-TW": { edit: "編輯", save: "儲存", cancel: "取消", saved: "已儲存 SKILL.md", reaches: "儲存在資源庫裡：每個裝了 writer 的 Agent 都會拿到" },
   ja: { edit: "編集", save: "保存", cancel: "キャンセル", saved: "SKILL.md を保存しました", reaches: "ライブラリに保存：writer を渡したすべてのエージェントに届きます" },
   de: { edit: "Bearbeiten", save: "Speichern", cancel: "Abbrechen", saved: "SKILL.md gespeichert", reaches: "In der Bibliothek gespeichert: jeder Agent mit writer bekommt es" },
 };
@@ -115,7 +115,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     for (const [zoom, width, height] of [[110, 1752, 1169], [125, 640, 800]]) {
       const page = await browser.newPage({ viewport: { width, height }, reducedMotion: "reduce" });
       await page.addInitScript((n) => {
-        localStorage.setItem("magpie.libTab", "skills");
+        localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library");
         localStorage.setItem("magpie.textSize", String(n));
       }, zoom);
       await page.route("**/*", server("zh", [], { "SKILL.md": SKILL }));
@@ -129,6 +129,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await page.evaluate(() => Number(document.documentElement.style.zoom)), zoom / 100);
       const editing = await layout(page);
       assert(editing.fieldHeight > editing.height * 0.36);
+      assert(editing.fieldWidth > editing.width * 0.9, `${zoom}%: the box is narrower than its dialog: ${JSON.stringify(editing)}`);
       assert(editing.dialogOverflow <= 1 && editing.pageOverflow <= 1, `${zoom}%: ${JSON.stringify(editing)}`);
       assert.deepEqual(editing.controlsPast, []);
       await page.close();
@@ -155,7 +156,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const files = { "SKILL.md": SKILL, "refs/style.md": "# Style\n", "scripts/run.sh": "echo hi\n" };
         const ctx = await browser.newContext({ viewport: { width: size.width, height: size.height }, reducedMotion: "reduce" });
         subtest.after(() => ctx.close());
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
@@ -205,6 +206,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal((await modal.locator(".bar .lib-reaches").textContent()).startsWith(w.reaches), true);
         const editing = await layout(page);
         assert(editing.fieldHeight >= editing.height * 0.36, `editor takes too little of the dialog: ${JSON.stringify(editing)}`);
+        assert(editing.fieldWidth > editing.width * 0.9, `the box is narrower than its dialog: ${JSON.stringify(editing)}`);
         assert.deepEqual(editing.scrollers, ["textarea"], "the editor has another vertical scroll surface");
         assert(editing.fieldHeight >= editing.bodyHeight - 30, "the editor does not fill the dialog's body");
         assert.equal(editing.bodyOverscroll, "contain");

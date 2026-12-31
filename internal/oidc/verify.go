@@ -272,7 +272,11 @@ func publicKey(ctx context.Context, iss, kid string) (*rsa.PublicKey, error) {
 		done := make(chan struct{})
 		ks.loading, ks.tried = done, now
 		sets.Unlock()
-		keys, err := fetchKeys(ctx, iss)
+		// read to its end though the caller hangs up: the read counts for
+		// every token, and one cut off would turn them all away until the
+		// next may start (refetchGap), at the word of anyone who names the
+		// issuer in a made-up token
+		keys, err := fetchKeys(context.WithoutCancel(ctx), iss)
 		sets.Lock()
 		if err == nil {
 			ks.keys, ks.fetched = keys, Now()
@@ -296,7 +300,19 @@ func getJSON(ctx context.Context, u string, v any) error {
 	if err != nil {
 		return err
 	}
-	resp, err := Client.Do(req)
+	// what is read here says which keys sign a token: an answer sent on to
+	// http is one anybody on the way could have written
+	c := *Client
+	c.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != "https" {
+			return fmt.Errorf("it sends on to %s, which isn't https", clip(next.URL.Host))
+		}
+		if len(via) >= 10 {
+			return errors.New("it sends on too many times")
+		}
+		return nil
+	}
+	resp, err := c.Do(req)
 	if err != nil {
 		return err
 	}

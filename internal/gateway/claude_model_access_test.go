@@ -82,8 +82,7 @@ func claudeMythosAccounts(t *testing.T, bOffers bool) (asks string) {
 	notFound := "There'\"'\"'s an issue with the selected model ($model). It may not exist or you may not have access to it. Run --model to pick a different model."
 	script := `#!/bin/sh
 case "$1" in auth) exit 1;; esac
-creds="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
-model=
+` + fakeClaudeCreds + `model=
 while [ $# -gt 0 ]; do
   [ "$1" = "--model" ] && model="$2"
   shift
@@ -371,7 +370,7 @@ func TestClaudeModelNotFoundSaysWhyNotPassedOn(t *testing.T) {
 	t.Cleanup(s.subscription.abortAll)
 	claudeAsk(t, s, "claude-mythos-5-2")
 	// B is taken for one that lacks it too, and rests longer than A
-	noteLacks(candidate{p: provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "b@example.com"}}, model: "claude-mythos-5-2"}, time.Now())
+	noteLacks(&candidate{p: provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "b@example.com"}}, model: "claude-mythos-5-2"}, time.Now())
 	restAccount("b@example.com", time.Now().Add(30*time.Minute))
 	logs := keepLog(t)
 	if code, _ := claudeAsk(t, s, "claude-mythos-5-2"); code != 404 {

@@ -6,6 +6,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -71,6 +72,12 @@ type Part struct {
 	// message after a turn's function_call_output items), so turnIn reads
 	// it as the message it was
 	opens bool
+	// starts is on the first part of each user message mergeTurns joined
+	// onto the message before it, so a Chat upstream's string keeps the
+	// messages apart (buildChat): Codex's environment, its user messages
+	// and a compaction's summary after them ran into one another there,
+	// "…SUMMARY-OF-WORKTHIRD-USER-MESSAGE"
+	starts bool
 
 	// tool_result
 	CallID     string
@@ -170,23 +177,43 @@ type Message struct {
 // turn's parallel tool_use blocks split over two of them, answered by one
 // user message (#1275). A builder that closes a turn's calls at the next
 // assistant message would otherwise answer the first calls as interrupted
-// and lose their real results. ms is left as it is.
+// and lose their real results. ms is left as it is, and is what comes back
+// where nothing is joined.
 func joinSplitCalls(ms []Message) []Message {
-	out := make([]Message, 0, len(ms))
-	for _, m := range ms {
-		if n := len(out); n > 0 && m.Role == "assistant" && out[n-1].Role == "assistant" && hasCalls(out[n-1].Parts) {
-			out[n-1].Parts = append(out[n-1].Parts, m.Parts...)
+	at := 1
+	for at < len(ms) && !goesOn(&ms[at-1], &ms[at]) {
+		at++
+	}
+	if at >= len(ms) {
+		return ms
+	}
+	out := append(make([]Message, 0, len(ms)-1), ms[:at]...)
+	own := -1      // the message of out whose parts are its own
+	called := true // the last of out made calls: looked for once, not for each message joined onto it
+	for i := at; i < len(ms); i++ {
+		n := len(out) - 1
+		if !called || ms[i].Role != "assistant" {
+			out = append(out, ms[i])
+			called = ms[i].Role == "assistant" && hasCalls(ms[i].Parts)
 			continue
 		}
-		out = append(out, Message{Role: m.Role, Parts: append([]Part(nil), m.Parts...)})
+		if own != n {
+			own, out[n].Parts = n, slices.Clip(out[n].Parts)
+		}
+		out[n].Parts = append(out[n].Parts, ms[i].Parts...)
 	}
 	return out
 }
 
+// goesOn says whether m goes on with before's turn, which made calls.
+func goesOn(before, m *Message) bool {
+	return m.Role == "assistant" && before.Role == "assistant" && hasCalls(before.Parts)
+}
+
 // hasCalls reports whether parts hold a tool call.
 func hasCalls(parts []Part) bool {
-	for _, p := range parts {
-		if p.Kind == ToolCall {
+	for i := range parts {
+		if parts[i].Kind == ToolCall {
 			return true
 		}
 	}
@@ -215,8 +242,7 @@ type Request struct {
 	// translated to an Anthropic upstream (parseTranslated, #4571).
 	clientCache *clientCache
 	// cacheTTL is how long a Claude bridge run started for the request
-	// keeps its prompt cache (claudeRunTTL), which the marks magpie adds
-	// follow (runMark); "" is an hour
+	// keeps its prompt cache (claudeRunTTL); "" is an hour
 	cacheTTL string
 	// askedTTL is the longest TTL the request's own cache marks ask for
 	// (askedCacheTTL), "" for one that marks nothing or came in another API
@@ -235,6 +261,10 @@ type Request struct {
 	// after Claude Code's own system prompt (appendsPrompt), set as the
 	// run starts.
 	appendPrompt bool
+	// claudeFast: the Claude bridge's run goes in Claude Code's fast mode
+	// (claudeRunsFast), as Fast asked, where the account's model has it
+	// and its usage credits may be spent
+	claudeFast bool
 	// envElsewhere: the caller's instructions name a working directory the
 	// Claude bridge's run is not in (a client on another computer, or in
 	// Windows with Claude Code in WSL), so the run's own prompt describes
@@ -247,6 +277,11 @@ type Request struct {
 	envInTurns bool
 	// envDir: that working directory, as the caller names it.
 	envDir string
+	// envGitUnsaid, envSystemUnsaid: the agent is on another computer
+	// (elsewhere), and the instructions that name that working directory
+	// don't say whether it is in a git repository, or don't say the system
+	// (envUnsaidNote).
+	envGitUnsaid, envSystemUnsaid bool
 	// envUnknown: the caller is on another computer (remoteCaller) and its
 	// instructions name no working directory, so the run's own prompt
 	// describes a machine no tool runs on, and nothing says which does
@@ -254,6 +289,9 @@ type Request struct {
 	envUnknown bool
 	// remoteCaller: the request came from another computer (not local).
 	remoteCaller bool
+	// elsewhere: the agent is on another computer (agentElsewhere), and so
+	// is the folder it names (clientWorkDir).
+	elsewhere bool
 	// instructionsKept is set on a request whose read kept the client's
 	// instruction roles in its messages (readResponsesFor, #2532): a
 	// Responses client's own system and developer items, which a relay
@@ -262,6 +300,12 @@ type Request struct {
 	// buildResponses folds it into the instructions, as the Chat and
 	// Anthropic builds do (#4632).
 	instructionsKept bool
+	// startAlone: the client reads its prompt's size from message_start
+	// alone, and is told an estimate there when the upstream counted none
+	// yet (startUsage); marked: the client is another magpie, and is told
+	// which of the reply's counts are estimates, and that its vendor counts
+	// no cache. Both are set by who asked (toldTo).
+	startAlone, marked bool
 	// branch, for the Claude bridge, is the session of the run whose
 	// reply made the calls this request answers after another request
 	// did: its run branches off it there (subscriptionBridge.branch).
@@ -292,6 +336,34 @@ type Request struct {
 	// machine where it didn't take an image (ok123now on X): its run is
 	// claude -p, with the interactive mode on all the same
 	unpasted bool
+	// refusedThrough, for the Claude bridge, is how many of Messages there
+	// are up to and with the last one the interactive mode is known not to
+	// have taken, 0 for none (refusedMessages); sentAs is the last one's
+	// mark from before its images were downloaded, nil when none was
+	refusedThrough int
+	sentAs         *messageMark
+	// begun, for the Claude bridge, is the stream the client already has
+	// open, with nothing but the reply's start and keepalives in it, when
+	// the interactive mode's refusal of the turn's message came: the turn
+	// asked again as claude -p is answered in it
+	begun *begunReply
+	// newerClaude, for the Claude bridge, is the Claude Code this request's
+	// run is started with in place of the ordinary one, "" for that one:
+	// its model is one Anthropic refused the ordinary one as too old for
+	// (claude_newer.go)
+	newerClaude string
+	// guardPrint: the run is claude -p for auto mode's check, which the
+	// newer Claude Code gives back only there (guardPrintCode)
+	guardPrint bool
+	// redone: the turn was asked before, and refused (askedAgain); it is
+	// asked no third time, but as claude -p for a message the interactive
+	// mode of the newer Claude Code didn't take (redoable)
+	redone bool
+	// tooOld is what becomes of a turn refused as made by too old a Claude
+	// Code, its error said as msg: asked again, else the status and words
+	// the client is answered with. begun: the client has some of a reply
+	// already.
+	tooOld func(t *claudeTooOld, msg string, begun bool) (again bool, code int, said string)
 	// hourMarks has the cache marks magpie adds on Anthropic's Messages
 	// (anthropicBody) last an hour: a Responses client's (Codex's), whose
 	// turns are often more than five minutes apart and whose own vendor
@@ -316,12 +388,18 @@ type Request struct {
 	// chatAudio is how a Chat Completions upstream reads input_audio
 	// (chatAudioOf), set with audioOn on Chat.
 	chatAudio chatAudioShape
-	// pdfOn is set on a Chat Completions request built for a plugin model
-	// known to take PDF input (takesPDF, chatPDFOn): an inline PDF the user
-	// gave goes to it as a Chat file part (chatPDFPart) rather than
-	// attachmentText. Non-plugin Chat upstreams stay on attachmentText since
-	// third-party Chat endpoints' file part support is uneven (#934).
+	// pdfOn is set on a Chat Completions request built for a plugin or
+	// remote-magpie model known to take PDF input (takesPDF, chatPDFOn): an
+	// inline PDF the user gave goes to it as a Chat file part (chatPDFPart)
+	// rather than attachmentText. Third-party Chat upstreams stay on
+	// attachmentText since their file part support is uneven (#934).
 	pdfOn bool
+	// officeOn is set on a Chat Completions request built for a plugin model
+	// known to take Office document input (takesOffice, chatOfficeOn): an
+	// inline Office file the user gave goes to it as a Chat file part
+	// (chatOfficePart) rather than attachmentText. Third-party Chat upstreams
+	// and PDF-only plugins stay on attachmentText (#934).
+	officeOn bool
 	// serverBlocks is set on a request built for DeepSeek's own Anthropic
 	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
 	// tools wrote in an earlier round (ServerBlock) go back to it as they
@@ -355,6 +433,11 @@ type Request struct {
 	// it goes to: a tool call's Gemini signature that provider gave goes
 	// back to it in extra_content, whatever its host (buildChat)
 	signer string
+	// replayReasoning is set on a Chat request built for a provider with
+	// ReplayReasoning: its history's thinking goes back in
+	// reasoning_content without changing what counts as wanting a
+	// placeholder (buildChat)
+	replayReasoning bool
 	// draws asks the model for images beside text: a drawing asked on
 	// Gemini's API of a model not named for images (drawCodeAssist).
 	draws bool
@@ -381,6 +464,18 @@ type Request struct {
 	// Claude Code (x-claude-code-agent-id) and Codex (collab_spawn) tell
 	// it, for a rule's subagent condition. Other agents don't say.
 	subagent bool
+	// refused: a member turned this request's conversation away earlier
+	// (refusedConvs), for a rule's refused condition
+	refused bool
+	// sessioned: the agent named its session in a header (affinityID
+	// read one), so its rule keys are its own conversation's and not any
+	// that opens with the same words; a compaction's turn is carried
+	// over only then (carryCompacted)
+	sessioned bool
+	// answered: one of the models the request may go to answered its
+	// conversation before, as its affinity remembers; asked only for a
+	// turn the rules didn't see begin (answeredBefore). nil is not known
+	answered func() bool
 
 	// systemParts: each block of the system prompt as the client sent it
 	// (Anthropic's system blocks, a system or developer message, Responses'
@@ -504,6 +599,10 @@ type Request struct {
 	// envelope has no documented spelling of them, so they are not passed
 	// there.
 	GenConfig map[string]json.RawMessage
+	// GeminiServiceTier is an explicit Gemini serviceTier the client sent
+	// (parseGemini, #10851). Carried onto native Gemini/Vertex builds
+	// (geminiRequest) and never translated to other protocols or Code Assist.
+	GeminiServiceTier string
 	// Safeguards are the caller's safety context, opaque to the gateway.
 	Safeguards    json.RawMessage
 	SafeguardBeta string
@@ -558,7 +657,7 @@ type Request struct {
 	// back with their original value kind (gemini_free_objects.go, #7363,
 	// #9073). nil once the reply comes from Gemini's own API or Code Assist,
 	// which are sent the schema whole.
-	Free map[string][]freeArgPath
+	Free map[string]*freePaths
 }
 
 // nsTool is a tool as a Responses client knows it: by its namespace and its
@@ -662,6 +761,12 @@ type Event struct {
 	// said it (streamErrorCode, #9421). Code stays a refusal's: a translated
 	// reply with a Code is not continued, nor booked by its Status
 	VendorCode string
+	// ErrType: for KError, what the upstream called the error
+	// (provider.ErrorType), for the usage row to say
+	ErrType string
+	// tooOld: for KError, Anthropic refused the request for the Claude Code
+	// it came from (claude_newer.go)
+	tooOld *claudeTooOld
 }
 
 // Usage counts tokens.
@@ -684,6 +789,9 @@ type Usage struct {
 	// cacheUnknown: the reply said its vendor counts no cache tokens
 	// (a plugin's magpie_cache_unknown), so a CacheRead of 0 is not a miss
 	cacheUnknown bool
+	// marked: it is told to another magpie, with Estimated and
+	// cacheUnknown said (Request.marked)
+	marked bool
 	// searches: the web searches the reply says its model ran with its
 	// provider's own tool (searchTally, Claude Code's WebSearch), for the
 	// request log's Web search rows and Anthropic's server_tool_use
@@ -733,7 +841,8 @@ type Usage struct {
 	// Estimated is how much of the counts above is a plugin's estimate
 	// rather than its vendor's count (cUsage's MagpieEstimated,
 	// plugins#1615; aUsage's Estimated, its cache too, plugins#1917):
-	// told to the client, never booked (real, billed)
+	// told to the client, never booked (real, billed). Which part it is
+	// is told only to another magpie (usage_marks.go)
 	Estimated *Usage `json:"estimated,omitempty"`
 	// Credits is what the reply said the request cost in its plan's own
 	// credits, nil when it said none: WorkBuddy's usage.credit, the
@@ -851,6 +960,13 @@ func (p *promptCount) fit(u Usage, prompt int) Usage {
 
 func (u *Usage) add(v Usage) {
 	if v.restart {
+		// the same write said again without its split (Anthropic's
+		// message_delta names cache_creation_input_tokens alone) keeps
+		// the hour's part message_start said, or a 1h write is priced
+		// as a 5m one
+		if v.CacheWrite == u.CacheWrite && !v.cacheCreationReported {
+			v.CacheWrite1h = u.CacheWrite1h
+		}
 		u.Input, u.CacheRead, u.CacheWrite, u.CacheWrite1h = v.Input, v.CacheRead, v.CacheWrite, v.CacheWrite1h
 	}
 	if v.Input > 0 {
@@ -940,6 +1056,7 @@ type collector struct {
 	// string copied the whole reply so far every time
 	text   textRope
 	textAt int
+	sig    growing // the last reasoning's signature, joined
 	// fresh: a KThinkStart said the next reasoning is a block of its own
 	fresh bool
 	err   string
@@ -948,7 +1065,9 @@ type collector struct {
 	errCode   string
 	errSaid   json.RawMessage
 	errVendor string // the vendor's own code (Event.VendorCode)
+	errType   string // what it called the error (Event.ErrType)
 	errResets time.Time
+	errTooOld *claudeTooOld
 }
 
 func (c *collector) last(k Kind) *Part {
@@ -1032,7 +1151,7 @@ func (c *collector) add(ev Event) {
 		// a block signed with no text in it (Claude's thinking when its
 		// display is omitted) is a block all the same (#1445)
 		if p := c.open(); p != nil {
-			p.Signature += ev.Text
+			p.Signature = c.sig.add(p.Signature, "", ev.Text)
 			if ev.Name != "" {
 				p.SignedBy = ev.Name
 			}
@@ -1073,7 +1192,7 @@ func (c *collector) add(ev Event) {
 		}
 	case KError:
 		c.err, c.errStatus, c.errCode, c.errSaid, c.errResets = ev.Text, ev.Status, ev.Code, ev.Said, ev.Resets
-		c.errVendor = ev.VendorCode
+		c.errVendor, c.errType, c.errTooOld = ev.VendorCode, ev.ErrType, ev.tooOld
 	case KSearch:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})
@@ -1143,7 +1262,7 @@ func saidSomething(parts []Part) bool {
 
 // argsOf is a tool call's arguments as a JSON object, never empty.
 func argsOf(p Part) json.RawMessage {
-	if len(p.Args) == 0 || strings.TrimSpace(string(p.Args)) == "" {
+	if len(p.Args) == 0 || len(bytes.TrimSpace(p.Args)) == 0 {
 		return json.RawMessage("{}")
 	}
 	return p.Args
@@ -1324,11 +1443,9 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			}
 		}
 	}
+	var said growing
 	for _, a := range audio {
-		if text != "" {
-			text += "\n"
-		}
-		text += attachmentText(a)
+		text = said.add(text, "\n", attachmentText(a))
 	}
 	return text, images, audio
 }

@@ -501,11 +501,33 @@ test("library: a rule's page shows its name, files and text, escaped, with Open 
   assert.equal((await page(req("GET", `/i/${got.id}`), s.env)).status, 404);
 });
 
+test("library: only exact public copies of a rule or instructions share a canonical URL", async () => {
+  const s = setup();
+  for (const kind of ["rules", "instructions"]) {
+    const first = await share(s, kind);
+    s.env.SHARES_DB.raw.prepare("UPDATE lib_shares SET updated = 1 WHERE id = ?").run(first.id);
+    const copy = await share(s, kind);
+    const other = await share(s, kind, { item: kind === "rules" ? withRule({ paths: ["other/**"] }) : withText({ subs: [{ name: "src/style.md", text: "One more rule." }] }) });
+    const check = async (item, canonical) => {
+      const html = await (await page(new Request(item.url + "/?lang=ja"), s.env)).text();
+      assert.ok(html.includes(`<link rel="canonical" href="${canonical.url}">`), kind);
+      assert.ok(html.includes(`property="og:url" content="${item.url}"`));
+    };
+    await check(first, first);
+    await check(copy, first);
+    await check(other, other);
+    const del = await api(req("DELETE", `/api/library/${kind}/${first.id}`, { token: first.token }), s.env, s.ctx);
+    assert.equal(del.status, 200);
+    await check(copy, copy);
+  }
+});
+
 test("library: instructions' page speaks the browser's language; an unlisted one isn't indexed", async () => {
   const s = setup();
   const got = await share(s, "instructions", { public: false });
   const html = await (await page(req("GET", `/i/${got.id}`), s.env)).text();
   assert.match(html, /<meta name="robots" content="noindex">/);
+  assert.doesNotMatch(html, /rel="canonical"/);
   assert.ok(html.includes(`href="magpie://instructions?id=${got.id}"`));
   assert.ok(html.includes("<dt>Name</dt><dd>Work</dd>"));
   assert.equal(html.includes("Only for files"), false);
@@ -566,11 +588,17 @@ test("library: each market lists its kind's listed items, finds and pages", asyn
   const found = await (await page(req("GET", "/rules?q=excerpt"), s.env)).text();
   assert.ok(found.includes("Alpha &lt;x&gt;"));
   assert.match(found, /noindex/);
+  assert.doesNotMatch(found, /rel="canonical"/);
+  assert.ok(ins.includes('<link rel="canonical" href="https://usemagpie.ai/instructions">'));
+  const next = await (await page(req("GET", "/instructions?page=1"), s.env)).text();
+  assert.match(next, /noindex/);
+  assert.doesNotMatch(next, /rel="canonical"/);
   const none = await (await page(req("GET", "/rules?q=nothing-like-it&sort=new"), s.env)).text();
   assert.match(none, /Nothing here yet/);
   assert.match(none, /aria-current="page">New/);
   for (let i = 0; i < PER_PAGE; i++) await share(s, "rules", { title: "More " + i }, "203.0.113." + (i % 3));
   const more = await (await page(req("GET", "/rules?sort=new&lang=ja"), s.env)).text();
+  assert.ok(more.includes('<link rel="canonical" href="https://usemagpie.ai/rules">'));
   assert.ok(more.includes('<a class="next" href="/rules?sort=new&amp;page=1&amp;lang=ja">次へ</a>'));
   assert.equal(await page(req("POST", "/rules"), s.env), null);
   assert.equal(await page(req("GET", "/r/short"), s.env), null);
@@ -637,4 +665,80 @@ test("library: the worker routes the pages and the API, and leaves PostHog's /r/
   }
   assert.equal(relayed.length, 6);
   assert.ok(relayed.every((u) => u.startsWith("https://us")));
+});
+
+test("library: shared instructions keep sub-rules in order, validate and scan them, migrate old tables, and show them on /i/<id>", async () => {
+  const s = setup();
+  // Simulate a D1 database created before the subs column existed.
+  const raw = s.env.SHARES_DB.raw;
+  raw.exec("CREATE TABLE lib_shares (id TEXT PRIMARY KEY, kind TEXT NOT NULL, token TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, author TEXT NOT NULL, public INTEGER NOT NULL, name TEXT NOT NULL, paths TEXT NOT NULL, text TEXT NOT NULL, excerpt TEXT NOT NULL, chars INTEGER NOT NULL, version INTEGER NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL)");
+  raw.prepare("INSERT INTO lib_shares VALUES ('legacyabcdef', 'instructions', 'tok', 'Legacy', '', '', 1, 'Legacy', '[]', 'Main only.', 'Main only.', 10, 1, 1, 1)").run();
+
+  const subs = [
+    { name: "guides/testing.md", text: "Run `go test -race`.\nKeep <Tag> literal.", locked: true },
+    { name: "style.md", text: "Prefer short names. QUARTZ_SUB" },
+    { name: "notes.md", text: "" },
+  ];
+  const got = await share(s, "instructions", {
+    title: "Team Pack",
+    item: withText({ name: "Team Pack", text: "# Team\nSee [testing](guides/testing.md).", subs }),
+  });
+  const cols = raw.prepare("PRAGMA table_info(lib_shares)").all().map((r) => r.name);
+  assert.ok(cols.includes("subs"));
+  // Legacy row still reads without subs.
+  const leg = await (await get(s, "instructions", "legacyabcdef")).json();
+  assert.deepEqual(leg.item, { magpie: "instructions", version: 1, instructions: { name: "Legacy", text: "Main only." } });
+  // New row keeps sub-rules in order and strips unknown keys like locked.
+  const one = await (await get(s, "instructions", got.id)).json();
+  assert.deepEqual(one.item, {
+    magpie: "instructions",
+    version: 1,
+    instructions: {
+      name: "Team Pack",
+      text: "# Team\nSee [testing](guides/testing.md).",
+      subs: [
+        { name: "guides/testing.md", text: "Run `go test -race`.\nKeep <Tag> literal." },
+        { name: "style.md", text: "Prefer short names. QUARTZ_SUB" },
+        { name: "notes.md", text: "" },
+      ],
+    },
+  });
+  // Search finds text inside a sub-rule.
+  store.clear();
+  const found = await (await api(req("GET", "/api/library/instructions?q=quartz_sub"), s.env, s.ctx)).json();
+  assert.deepEqual(found.items.map((x) => x.id), [got.id]);
+  // HTML page renders sub-rule names and markdown safely.
+  const html = await (await page(req("GET", `/i/${got.id}`), s.env)).text();
+  assert.ok(html.includes("guides/testing.md"), "sub-rule name in page");
+  assert.ok(html.includes("style.md"), "second sub-rule name in page");
+  assert.ok(html.includes("Keep &lt;Tag&gt; literal."), "sub-rule body escaped");
+  // PUT updates sub-rules.
+  const up = await api(req("PUT", `/api/library/instructions/${got.id}`, {
+    token: got.token,
+    body: meta("instructions", {
+      title: "Team Pack",
+      item: withText({ name: "Team Pack", text: "# Team v2", subs: [{ name: "style.md", text: "Updated." }] }),
+    }),
+  }), s.env, s.ctx);
+  assert.equal(up.status, 200);
+  const after = await (await get(s, "instructions", got.id)).json();
+  assert.deepEqual(after.item.instructions.subs, [{ name: "style.md", text: "Updated." }]);
+
+  // Validation rejects bad names, duplicates, secrets in sub-rules, and oversized combined text.
+  let n = 1;
+  const bad = async (item, re) => {
+    const r = await api(req("POST", "/api/library/instructions", { body: meta("instructions", { item }), ip: `198.51.100.${50 + n++}` }), s.env, s.ctx);
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, re);
+  };
+  await bad(withText({ subs: "nope" }), /sub-rules/);
+  await bad(withText({ subs: [{ name: "../escape.md", text: "x" }] }), /sub-rule/);
+  await bad(withText({ subs: [{ name: ".hidden.md", text: "x" }] }), /sub-rule/);
+  await bad(withText({ subs: [{ name: "AGENTS.md", text: "x" }] }), /main rule/);
+  await bad(withText({ subs: [{ name: "a/b/c/d.md", text: "x" }] }), /folders/);
+  await bad(withText({ subs: [{ name: "CON.md", text: "x" }] }), /sub-rule/);
+  await bad(withText({ subs: [{ name: "a.md", text: "1" }, { name: "A.md", text: "2" }] }), /duplicate/);
+  await bad(withText({ subs: [{ name: "a.md", text: 42 }] }), /text/);
+  await bad(withText({ subs: [{ name: "a.md", text: "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx" }] }), /looks like a key or token/);
+  await bad(withText({ text: "a".repeat(MAX_TEXT - 5), subs: [{ name: "a.md", text: "b".repeat(10) }] }), /at most 100000/);
 });

@@ -16,15 +16,17 @@ import (
 // first shown while another app was full screen (a restart to update, with
 // the user in that app) belonged to that app's Space from then on, and every
 // Open went back to it. It moves to the Space the user is on whenever it is
-// shown instead, and can still be made full screen itself. Once shown it
+// shown instead, and can still be made full screen itself, when it isn't
+// moved (showHere). Once shown it
 // stays on its Space (showHere), so a click on the Dock icon goes to it there
 // (reopenMain).
 func mainMacWindow() application.MacWindow {
 	return application.MacWindow{
 		// no InvisibleTitleBarHeight: that strip drags from anywhere in
-		// it, tabs included; the header marks what drags instead. On
-		// macOS 26 and later its toolbar is taken off once it has placed
-		// the traffic lights (plainTitlebar)
+		// it, tabs included; the header marks what drags instead. In
+		// the design of macOS 26 its toolbar is taken off once it has
+		// placed the traffic lights, and in the earlier one made unified,
+		// which centres them level with the logo (plainTitlebar)
 		TitleBar: application.MacTitleBarHiddenInset,
 		CollectionBehavior: application.MacWindowCollectionBehaviorMoveToActiveSpace |
 			application.MacWindowCollectionBehaviorFullScreenPrimary,

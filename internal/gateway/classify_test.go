@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -407,6 +408,17 @@ func TestReasoningClassifierPastTheWaitIsItsFailure(t *testing.T) {
 // had an intent keeps that intent, marked as kept, rather than sending the
 // turn to the group's first member (#1826: two timeouts in a row sent
 // 复杂 turns to the cheap member); one with none before has none.
+func TestStrictUnrelatedImageRuleKeepsTextFallback(t *testing.T) {
+	s, _, _, c := intented(t, provider.Rule{Use: "b/big", Intent: "refactoring"}, provider.Rule{Use: "a/small", Images: true, Strict: true})
+	c.set("1", 0)
+	postOK(t, s, "strict-text", chat("rename this package", nil, 0, ""))
+	c.set("", 500)
+	out, r := postOK(t, s, "strict-text", chat("rename this package", []string{"and the tests"}, 0, ""))
+	if !strings.Contains(out, "from kb") || r.Rule.N != 1 || r.Rule.Classified.Fallback != "previous" {
+		t.Fatalf("unrelated strict rule changed text routing: %s %+v", out, r.Rule)
+	}
+}
+
 func TestIntentClassifierFailsKeepsThePreviousIntent(t *testing.T) {
 	s, _, _, c := intented(t, provider.Rule{Use: "b/big", Intent: "refactoring"})
 	c.set("1", 0)
@@ -588,15 +600,58 @@ func TestIntentClassifierGroup(t *testing.T) {
 	if d.n() == 0 || c.n() != 1 {
 		t.Fatalf("asked d %d, c %d times", d.n(), c.n())
 	}
-	// cls classifies with r, r with cls: cls's own call for r asks nobody
+	// cls classifying with r, r with cls, is refused as it is saved
+	// (classifierCycle, since 608cb77dcc)...
 	cg, _, _ := provider.FindGroup("group/cls")
 	cg.Rules, cg.Classifier = []provider.Rule{{Use: "c/cls", Intent: "anything"}}, "group/r"
-	if err := provider.SaveGroup(cg); err != nil {
-		t.Fatal(err)
+	if err := provider.SaveGroup(cg); err == nil || !strings.Contains(err.Error(), "leads back") {
+		t.Fatalf("a classifier loop was saved: %v", err)
+	}
+	// ...but one saved before that is still in the user's file: cls's own
+	// call for r asks nobody (#11965)
+	loopInFile(t, "cls", cg.Rules, "group/r")
+	if g, _, _ := provider.FindGroup("group/cls"); g.Classifier != "group/r" {
+		t.Fatalf("the loop isn't in the file: %+v", g)
 	}
 	t0 := time.Now()
 	out, r = postOK(t, s, "g2", chat("rename that package", nil, 0, ""))
 	if !strings.Contains(out, "from kb") || r.Rule.N != 1 || r.Rule.Classified.Error != "" || c.n() != 2 || time.Since(t0) > 3*time.Second {
 		t.Fatalf("loop: %s %+v %+v %d %s", out, r.Rule, r.Rule.Classified, c.n(), time.Since(t0))
+	}
+}
+
+// loopInFile gives group id these rules and classifier in providers.json
+// itself, as a file written before SaveGroup refused a classifier loop
+// has them.
+func loopInFile(t *testing.T, id string, rules []provider.Rule, classifier string) {
+	t.Helper()
+	b, err := os.ReadFile(provider.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f map[string]any
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	var rs any
+	rb, _ := json.Marshal(rules)
+	if err := json.Unmarshal(rb, &rs); err != nil {
+		t.Fatal(err)
+	}
+	gs, _ := f["groups"].([]any)
+	found := false
+	for _, g := range gs {
+		if m, ok := g.(map[string]any); ok && m["id"] == id {
+			m["rules"], m["classifier"], found = rs, classifier, true
+		}
+	}
+	if !found {
+		t.Fatalf("no group %q in %s", id, provider.Path())
+	}
+	if b, err = json.Marshal(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(provider.Path(), b, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
