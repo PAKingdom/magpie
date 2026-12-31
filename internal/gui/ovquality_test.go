@@ -60,7 +60,10 @@ func TestOVQuality(t *testing.T) {
 	if err != nil {
 		t.Skip("requires Node")
 	}
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	if settings.Dir() != filepath.Join(dir, "magpie") {
 		t.Fatal("config not isolated")

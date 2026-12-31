@@ -1,5 +1,9 @@
 # Plugin runtime
 
+## Fork OpenViking bridge
+
+`ov.quality` requires a trusted local plugin. Pin `OVQ_ADMIN_SPEC` and `OVQ_ADMIN_DIR` to the same canonical absolute installation path and `OVQ_ADMIN_NODE` to an absolute Node executable. An untrusted installation returns 403 and a busy slot returns 429. The host runs `admin.mjs` with an explicit environment, JSON input, a 35 second deadline and a 4 MiB output limit. Run `TestOVQualityLocalPlugin` with `OVQ_TEST_CHECKOUT` pointing to a trusted built checkout to verify isolated snapshot access.
+
 magpie's built-in plugins are the parts of magpie not everyone needs, each
 one a package under `plugins/` that the user can switch off. The runtime in
 `internal/pluginrt` keeps their registry, applies the ones that are on in the

@@ -1,5 +1,9 @@
 # Gateway routing and fallback
 
+## Fork extension for direct group requests
+
+`strict` in the rule editor or `"strict": true` in JSON limits automatic routing to the matched `use` and `more` targets before planning retries. Overlapping members use the first allowed location in rule order. No eligible member returns 503. When every active routing rule is strict and the decision is missing, the first configured member is the fallback. Manual picks bypass this filter. Test with `TestStrictOverlap`, `TestStrictRuleRoundTrip` and `TestStrictUnrelatedImageRuleKeepsTextFallback`.
+
 The gateway is magpie's local LLM endpoint (`127.0.0.1:3425` by default). It
 serves Chat Completions, Responses, Anthropic Messages and Gemini. It finds
 the provider, key or account and model for each request. When the upstream

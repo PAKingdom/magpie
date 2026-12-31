@@ -17194,8 +17194,8 @@ function routingPage(part) {
           box.type = "checkbox";
           box.checked = !!r.strict;
           box.onchange = () => { if (box.checked) r.strict = true; else delete r.strict; drawRules(); };
-          strict.title = "Only try this rule's targets. If unavailable, return an error. Applies to direct group requests.";
-          strict.append(box, document.documentElement.lang.startsWith("zh") ? "仅限本规则" : "Strict");
+          strict.title = t("Only try this rule's targets. If unavailable, return an error. Applies to direct group requests.");
+          strict.append(box, t("Strict"));
           then.append(strict);
         }
         if (!r.pause && r.useEffort) {

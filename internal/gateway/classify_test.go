@@ -408,6 +408,17 @@ func TestReasoningClassifierPastTheWaitIsItsFailure(t *testing.T) {
 // had an intent keeps that intent, marked as kept, rather than sending the
 // turn to the group's first member (#1826: two timeouts in a row sent
 // 复杂 turns to the cheap member); one with none before has none.
+func TestStrictUnrelatedImageRuleKeepsTextFallback(t *testing.T) {
+	s, _, _, c := intented(t, provider.Rule{Use: "b/big", Intent: "refactoring"}, provider.Rule{Use: "a/small", Images: true, Strict: true})
+	c.set("1", 0)
+	postOK(t, s, "strict-text", chat("rename this package", nil, 0, ""))
+	c.set("", 500)
+	out, r := postOK(t, s, "strict-text", chat("rename this package", []string{"and the tests"}, 0, ""))
+	if !strings.Contains(out, "from kb") || r.Rule.N != 1 || r.Rule.Classified.Fallback != "previous" {
+		t.Fatalf("unrelated strict rule changed text routing: %s %+v", out, r.Rule)
+	}
+}
+
 func TestIntentClassifierFailsKeepsThePreviousIntent(t *testing.T) {
 	s, _, _, c := intented(t, provider.Rule{Use: "b/big", Intent: "refactoring"})
 	c.set("1", 0)

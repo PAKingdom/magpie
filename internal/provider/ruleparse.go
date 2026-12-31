@@ -160,6 +160,15 @@ func ParseRule(g Group, words []string) (r Rule, at int, classifier string, err 
 				return r, 0, "", err
 			}
 			r.Tokens = n
+		case "strict":
+			switch strings.ToLower(v) {
+			case "", "yes", "true", "on", "1":
+				r.Strict = true
+			case "no", "false", "off", "0":
+				r.Strict = false
+			default:
+				return r, 0, "", fmt.Errorf("strict takes no value (or yes/no), not %q", v)
+			}
 		case "images", "image":
 			switch strings.ToLower(v) {
 			case "", "yes", "true", "on", "1":
@@ -362,6 +371,9 @@ func RuleWords(line string) []string {
 // Line is the rule as ParseRule reads it back.
 func (r Rule) Line() string {
 	out := []string{"use=" + strings.Join(r.Uses(), ",")}
+	if r.Strict {
+		out = append(out, "strict")
+	}
 	if r.Pause {
 		out[0] = "pause=" + r.Use
 	}

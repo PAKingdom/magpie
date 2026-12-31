@@ -1,5 +1,9 @@
 # GUI app shell
 
+## Fork OpenViking operator page
+
+The page calls `ov.quality` through `POST /api/plugin-pages/ov-quality`. The operator can inspect a snapshot, approve, reject, publish, reconcile or purge. Approval and publication are separate actions. This bridge has no CLI or model tool equivalent. See `TestOVQuality` and the plugin runtime reference.
+
 The desktop app has a tray (menu bar) icon whose click drops a compact
 panel, and a regular window. Both show one small web UI served from
 embedded assets. The page talks to Go over a JSON API on the same handler,

@@ -659,7 +659,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 			// reads is then the stronger model's for nothing more.
 			// The smart template's rule only: one of the user's own
 			// is followed. Strict groups never override a rule hit.
-			if keep, cost := compactStays(g, ms, ctx, tr, hit, q.Tokens, now); keep && !hasStrictRule(g) {
+			if keep, cost := compactStays(g, ms, ctx, tr, hit, q.Tokens, now); keep && !(hit.N > 0 && g.Rules[hit.N-1].Strict) {
 				hit.Stay = &RuleStay{N: hit.N, Use: hit.Use, Tokens: max(tr.input, tr.size), Cost: cost}
 				r := g.Rules[tr.n-1]
 				hit.N, hit.Use, hit.More, hit.When = tr.n, r.Use, r.More, r.Conditions()
@@ -853,7 +853,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 				c.EffortError = err.Error()
 			} else if err != nil {
 				c.Error = err.Error()
-				if c.After != "" && !hasStrictRule(g) {
+				if c.After != "" && !strictChoicePending(g, q) {
 					// timed out, failed or resting: the intent the turn
 					// before had, still one of this turn's, is a better
 					// guess than none, which sends the turn to the
@@ -883,7 +883,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 	if !keep && cost != nil {
 		hit.Left = cost // the cache would have kept it, but moving costs less
 	}
-	if keep && !hasStrictRule(g) {
+	if keep && !(hit.N > 0 && g.Rules[hit.N-1].Strict) {
 		// the classifier's answer alone would move a conversation whose
 		// cache is warm where it is, to a member no step up: it stays
 		hit.Stay = &RuleStay{N: hit.N, Use: hit.Use, Tokens: max(tr.input, tr.size), Cost: cost}
@@ -2007,6 +2007,19 @@ func classifierHeld(g provider.Group, ms []provider.Member, cl string) access.Id
 	}
 	return who.HeldToGroup(name, pinned)
 }
-func hasStrictRule(g provider.Group) bool {
-	return slices.ContainsFunc(g.Rules, func(r provider.Rule) bool { return r.Strict && !r.Pause })
+
+// Avoid reusing a previous intent if a strict choice is still possible.
+func strictChoicePending(g provider.Group, q provider.RuleRequest) bool {
+	for _, r := range g.Rules {
+		if !r.MatchesBesidesIntent(q) {
+			continue
+		}
+		if r.Strict {
+			return true
+		}
+		if r.Intent == "" {
+			break
+		}
+	}
+	return false
 }
