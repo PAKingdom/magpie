@@ -46,7 +46,7 @@ func codesOf(s string) []settings.CodeSpan {
 
 // rulesOf are p's retry rules: its own, each over Settings' when set.
 func rulesOf(p provider.Provider) retryRules {
-	s := settings.Shared()
+	s := settings.Ref()
 	r := retryRules{count: -1}
 	if n := p.RetryCount; n != nil {
 		r.count = min(max(*n, 0), settings.RetryCountMost)
@@ -129,7 +129,7 @@ func (r retryRules) asksAgain(status int, header http.Header, body []byte, again
 		// (emptyRetries): once, as magpie does
 		return 0, false
 	}
-	if routedThere(header) {
+	if askedInFull(header) {
 		return 0, false
 	}
 	wait := min(retryPause<<min(again, 16), longestPause)
@@ -153,13 +153,15 @@ func userMayRetry(status int, body []byte) bool {
 	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusUnavailableForLegalReasons, http.StatusRequestEntityTooLarge:
 		return false
 	}
+	body = provider.Unechoed(body) // the vendor's words, not an echoed request (#10873)
 	if _, refused := policyRefusal(body); refused {
 		return false
 	}
 	words := wordsOf(body)
-	if promptRefused(status, body) || protectionRefused(status, body) || zdrRefused(status, body) || legalRefused(status, body) ||
+	if promptRefused(status, body) || keyRefused(status, body) || protectionRefused(status, body) || zdrRefused(status, body) || retentionRefused(status, body) || legalRefused(status, body) ||
 		restrictedSaid(status, body) || overflowed(status, words) || tooLong(status, string(words)) ||
-		moneySaid(body) || walled(body) || bodyHas(body, didNotStream) || bodyHas(body, cutVoidWords) {
+		moneySaid(body) || walled(body) || bodyHas(body, didNotStream) || bodyHas(body, cutVoidWords) ||
+		bodyHas(body, tooLongToHold) {
 		return false
 	}
 	switch failure(status, body) {

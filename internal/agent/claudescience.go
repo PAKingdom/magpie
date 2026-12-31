@@ -393,6 +393,12 @@ func (h *scienceHost) on(on bool) error {
 
 func scienceCheck() string { return scienceHere().check() }
 
+// what check says
+var (
+	noticeScienceOwn = newNotice("{agent}'s daemon (pid {pid}) was started without magpie's gateway (its window starts its own when none runs); magpie starts its own in its place once no session runs in it.")
+	noticeScienceOld = newNotice("{agent}'s daemon was started for the gateway at {url}.")
+)
+
 // check is what of the wiring is gone, by the daemon's lock file: a
 // daemon running that magpie didn't start (the window, opened while none
 // ran, starts its own), or one started for the gateway's old address. One
@@ -407,10 +413,10 @@ func (h *scienceHost) check() string {
 		return ""
 	}
 	if st.PID != m.PID {
-		return fmt.Sprintf("%s's daemon (pid %d) was started without magpie's gateway (its window starts its own when none runs); magpie starts its own in its place once no session runs in it", scienceName, st.PID)
+		return noticeScienceOwn.say("agent", scienceName, "pid", strconv.Itoa(st.PID))
 	}
 	if m.URL != h.gw() {
-		return fmt.Sprintf("%s's daemon was started for the gateway at %s", scienceName, scienceShown(m.URL))
+		return noticeScienceOld.say("agent", scienceName, "url", scienceShown(m.URL))
 	}
 	return ""
 }
@@ -614,9 +620,10 @@ func (h *scienceHost) keepOnce() {
 // gateway at gw, in the shell of this system.
 func ScienceLaunch(bin, gw string) string {
 	if runtime.GOOS == "windows" {
-		return `& '` + strings.ReplaceAll(bin, "'", "''") + `' stop; $env:` + scienceVar + `="` + gw + `"; & '` + strings.ReplaceAll(bin, "'", "''") + `' serve --detached`
+		q := proc.PowerShellQuote(bin)
+		return `& ` + q + ` stop; $env:` + scienceVar + `="` + gw + `"; & ` + q + ` serve --detached`
 	}
-	q := "'" + strings.ReplaceAll(bin, "'", `'\''`) + "'"
+	q := proc.ShellQuote(bin)
 	return q + " stop; " + scienceVar + "=" + gw + " " + q + " serve --detached"
 }
 
@@ -637,7 +644,7 @@ func scienceAgent(h *scienceHost) *Agent {
 			return ""
 		},
 		Fields: []Field{{
-			Key: "provider", Label: "provider",
+			Key: "provider", Label: "provider", Wire: true,
 			Get: func() string {
 				if h.wired() {
 					return magpieID

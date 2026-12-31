@@ -99,18 +99,14 @@ func withDshOutput(p provider.Provider, model string, proto provider.Protocol, b
 // limit tokens: a request that asks for more is lowered to limit, and
 // Anthropic's thinking budget, which must be under it, with it. A request
 // that asks for limit or less, or names no limit, goes as it is.
+//
+// The body is read with decodeJSONView, which knows a request's body
+// valid and split at its top level from the decodes before it: with
+// json.Unmarshal each request a group or a Max output lowered was checked
+// and walked again whole, its conversation included.
 func withMaxOutput(proto provider.Protocol, body []byte, limit int) []byte {
-	var v struct {
-		MaxTokens           int `json:"max_tokens"`
-		MaxCompletionTokens int `json:"max_completion_tokens"`
-		MaxOutputTokens     int `json:"max_output_tokens"`
-		Thinking            *struct {
-			Type   string `json:"type"`
-			Budget int    `json:"budget_tokens"`
-		} `json:"thinking"`
-		GenerationConfig map[string]any `json:"generationConfig"`
-	}
-	if limit <= 0 || json.Unmarshal(body, &v) != nil {
+	var v maxOutputAsk
+	if limit <= 0 || decodeJSONView(body, &v) != nil {
 		return body
 	}
 	fields := map[string]any{}
@@ -149,6 +145,20 @@ func withMaxOutput(proto provider.Protocol, body []byte, limit int) []byte {
 		return body
 	}
 	return withFields(body, fields)
+}
+
+// maxOutputAsk is what withMaxOutput reads of a request: the reply
+// limits each API names, Anthropic's thinking budget and Gemini's
+// generationConfig.
+type maxOutputAsk struct {
+	MaxTokens           int `json:"max_tokens"`
+	MaxCompletionTokens int `json:"max_completion_tokens"`
+	MaxOutputTokens     int `json:"max_output_tokens"`
+	Thinking            *struct {
+		Type   string `json:"type"`
+		Budget int    `json:"budget_tokens"`
+	} `json:"thinking"`
+	GenerationConfig map[string]any `json:"generationConfig"`
 }
 
 // replyLeft reads, from a refusal that counts the reply asked for in the
@@ -214,6 +224,23 @@ func roomedOutput(n, window, promptTokens int) int {
 	room := window - promptTokens*5/4 - 1024
 	if room >= leastReplyLeft && room < n {
 		return room
+	}
+	return n
+}
+
+// ownOutput is the reply limit a Chat or Responses request to p's model
+// that names none is filled in with, its prompt being about promptTokens:
+// the model's own, within the room its window has. Cloudflare Workers AI's
+// older models (Provider.CloudflareShort) have windows as small as 24000,
+// and give 256 to a request that names none: theirs is what room there is,
+// little or not, and that room where their own limit isn't known.
+func ownOutput(p provider.Provider, model string, promptTokens int) int {
+	window := contextOf(p, model)
+	n := roomedOutput(askedOutput(p, model), window, promptTokens)
+	if window > 0 && p.CloudflareShort(model) {
+		if room := max(window-promptTokens*5/4-1024, 256); n <= 0 || n > room {
+			n = room
+		}
 	}
 	return n
 }
@@ -305,8 +332,10 @@ func namesOutput(proto provider.Protocol, body []byte) bool {
 // response returned, reason: max_output_tokens" (xuanwo on X). Checked
 // against api.deepseek.com on 2026-10-27: deepseek-flash, effort none, no
 // limit: incomplete at 8192; max_output_tokens 393216: completed at 17602.
-func shortByDefault(p provider.Provider) bool {
-	return p.VendorHost() == "api.deepseek.com"
+//
+// Cloudflare Workers AI's older models give 256 (Provider.CloudflareShort).
+func shortByDefault(p provider.Provider, model string) bool {
+	return p.VendorHost() == "api.deepseek.com" || p.CloudflareShort(model)
 }
 
 // withOwnOutput is body, in proto's words, asking p's model for the reply
@@ -314,10 +343,10 @@ func shortByDefault(p provider.Provider) bool {
 // otherwise cut it short (shortByDefault). A limit the client named goes
 // as it is.
 func withOwnOutput(p provider.Provider, model string, proto provider.Protocol, body []byte) []byte {
-	if !shortByDefault(p) || namesOutput(proto, body) {
+	if !shortByDefault(p, model) || namesOutput(proto, body) {
 		return body
 	}
-	n := roomedOutput(askedOutput(p, model), contextOf(p, model), len(body)/4)
+	n := ownOutput(p, model, len(body)/4)
 	if n <= 0 {
 		return body
 	}
@@ -503,6 +532,13 @@ func (s *Server) refitOverOutput(ctx context.Context, p provider.Provider, to pr
 		}
 		n := statedOutputCap(b, asked)
 		if n <= 0 {
+			return res, nil
+		}
+		if a := voidAskOf(ctx); a.isFor(p, model) && a.raised > 0 && n < moreWorthAsking(a.named) {
+			// a larger limit than the request named, asked for after a
+			// void, turned away with a figure that leaves no more room:
+			// the request goes on as it was, and a figure misread doesn't
+			// hold every later one to less than it names
 			return res, nil
 		}
 		if n = s.outputCaps.learn(p.ID, model, n); n >= asked {
@@ -720,7 +756,8 @@ func (s *Server) forgetVoidRoom(providerID, model string) {
 // withVoidRoom is body, in proto's words, asking p's model for the room
 // noteVoid remembered when it names no reply limit of its own (the
 // window it shares with the prompt allowing), and whether it was. A
-// limit the client named goes as it is: its own choice.
+// limit the client named goes as it is, until its model spent that one on
+// reasoning alone (voidTurn).
 func (s *Server) withVoidRoom(p provider.Provider, model string, proto provider.Protocol, body []byte) ([]byte, bool) {
 	if namesOutput(proto, body) {
 		return body, false

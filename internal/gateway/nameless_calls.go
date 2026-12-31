@@ -43,20 +43,16 @@ import (
 // the same step with none (the assistant messages up to the next other
 // message): unsignCalls has put it on the call by then.
 func withoutNamelessCalls(r *Request) {
-	found := false
+	if !holdsNameless(r) {
+		return
+	}
 	gone := map[string]bool{}
 	for _, m := range r.Messages {
 		for _, p := range m.Parts {
-			if p.Kind == ToolCall && p.Name == "" {
-				found = true
-				if p.ID != "" {
-					gone[p.ID] = true
-				}
+			if p.Kind == ToolCall && p.Name == "" && p.ID != "" {
+				gone[p.ID] = true
 			}
 		}
-	}
-	if !found {
-		return
 	}
 	msgs := make([]Message, 0, len(r.Messages))
 	sig := "" // a left-out call's signature, for the next named call of its step
@@ -89,6 +85,18 @@ func withoutNamelessCalls(r *Request) {
 		msgs = append(msgs, m)
 	}
 	r.Messages = msgs
+}
+
+// holdsNameless says a call of r names no function.
+func holdsNameless(r *Request) bool {
+	for _, m := range r.Messages {
+		for i := range m.Parts {
+			if m.Parts[i].Kind == ToolCall && m.Parts[i].Name == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // namelessEncoder hands its encoder a reply without the calls in it that
@@ -173,11 +181,14 @@ func namelessResult(res Result) Result {
 // callSignature is the Gemini thought signature a call's id carries
 // (signedID), or "" for an id that carries none, as every other vendor's
 // does.
-func callSignature(id string) string {
+func callSignature(id string) string { return callSignatureBy(id, nil) }
+
+// callSignatureBy is callSignature with a kept signature read through k.
+func callSignatureBy(id string, k *keptReads) string {
 	if !strings.Contains(id, sigMark) {
 		return ""
 	}
-	_, sig := unsignedID(id)
+	_, sig := unsignedBy(id, k)
 	return sig
 }
 
@@ -194,12 +205,13 @@ func handedSignature(id, sig string) string {
 
 // signatureTail is the end of a call's id that carries its Gemini
 // signature (signedID's mark and what follows), to go on another call's
-// id as it is; "" for an id that carries none.
-func signatureTail(id string) string {
+// id as it is; "" for an id that carries none. A kept signature is read
+// through k.
+func signatureTail(id string, k *keptReads) string {
 	if !strings.Contains(id, sigMark) {
 		return ""
 	}
-	own, sig := unsignedID(id)
+	own, sig := unsignedBy(id, k)
 	if sig == "" {
 		return ""
 	}
@@ -355,6 +367,7 @@ func namelessItemsOut(body []byte) []byte {
 	kept := make([]json.RawMessage, 0, len(items))
 	tail := ""                     // a left-out call's signature, for the next named call of its step
 	renamed := map[string]string{} // a call given that signature: its id, to the id carrying it
+	var reads keptReads
 	for _, el := range items {
 		var it item
 		if decodeJSONView(el, &it) != nil {
@@ -365,15 +378,17 @@ func namelessItemsOut(body []byte) []byte {
 		switch {
 		case call(it):
 			if tail == "" {
-				tail = signatureTail(it.CallID)
+				tail = signatureTail(it.CallID, &reads)
 			}
 			continue
 		case output && it.CallID != "" && gone[it.CallID]:
 			continue
 		case output && renamed[it.CallID] != "":
+			// a call has one result: the tail isn't written on more
 			el = withMember(el, "call_id", renamed[it.CallID])
+			delete(renamed, it.CallID)
 		case it.Type == "function_call" || it.Type == "custom_tool_call":
-			if tail != "" && it.CallID != "" && callSignature(it.CallID) == "" {
+			if tail != "" && it.CallID != "" && callSignatureBy(it.CallID, &reads) == "" {
 				renamed[it.CallID] = it.CallID + tail
 				el = withMember(el, "call_id", it.CallID+tail)
 			}
@@ -436,6 +451,7 @@ func namelessChatCallsOut(body []byte) []byte {
 	}
 	out := make([]json.RawMessage, 0, len(msgs))
 	renamed := map[string]string{} // a call given a left-out call's signature: its id, to the id carrying it
+	var reads keptReads
 	for _, m := range msgs {
 		var msg struct {
 			Role       string            `json:"role"`
@@ -450,7 +466,9 @@ func namelessChatCallsOut(body []byte) []byte {
 			continue
 		}
 		if msg.Role == "tool" && renamed[msg.ToolCallID] != "" {
+			// a call has one result: the tail isn't written on more
 			out = append(out, withMember(m, "tool_call_id", renamed[msg.ToolCallID]))
+			delete(renamed, msg.ToolCallID)
 			continue
 		}
 		var kept []json.RawMessage
@@ -464,13 +482,13 @@ func namelessChatCallsOut(body []byte) []byte {
 			}
 			if namesNothing(cl.Function.Name) {
 				if tail == "" && extra == nil {
-					if tail = signatureTail(cl.ID); tail == "" && googleSignature(cl.Extra) != "" {
+					if tail = signatureTail(cl.ID, &reads); tail == "" && googleSignature(cl.Extra) != "" {
 						extra = cl.Extra
 					}
 				}
 				continue
 			}
-			if (tail != "" || extra != nil) && callSignature(cl.ID) == "" && googleSignature(cl.Extra) == "" {
+			if (tail != "" || extra != nil) && callSignatureBy(cl.ID, &reads) == "" && googleSignature(cl.Extra) == "" {
 				switch {
 				case tail != "" && cl.ID != "":
 					renamed[cl.ID] = cl.ID + tail

@@ -179,6 +179,51 @@ func TestPluginsCarried(t *testing.T) {
 	}
 }
 
+// What AddPlugins would install is told before it does, each package once,
+// and a plugin added from a folder or a file, which isn't carried, is
+// named: by its package.json, else its own folder or file name, never the
+// path it is at.
+func TestPluginsNotHere(t *testing.T) {
+	isolate(t)
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	mine, bare := filepath.Join(h, "private", "mine"), filepath.Join(h, "private", "bare")
+	file := filepath.Join(h, "private", "one-file.ts")
+	for _, d := range []string{mine, bare} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for f, body := range map[string]string{filepath.Join(mine, "package.json"): `{"name":"@me/tools"}`, file: "export default {}"} {
+		if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := filepath.Join(filepath.Dir(plugin.Dir()), "plugins.json")
+	if err := os.MkdirAll(filepath.Dir(list), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, _ := json.Marshal(map[string]any{"plugins": []plugin.Entry{
+		{Spec: "here@1.0.0"}, {Spec: mine}, {Spec: bare, Off: true}, {Spec: file}}})
+	if err := os.WriteFile(list, l, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range PluginsNotHere([]plugin.Entry{{Spec: "here@2.0.0"}, {Spec: " here@3.0.0"}, {Spec: "new@1.0.0"}, {Spec: ""}, {Spec: " "},
+		{Spec: "new@2.0.0"}, {Spec: "/Users/me/theirs"}, {Spec: " /Users/me/theirs"}, {Spec: "github:acme/plugin"},
+		{Spec: "git+https://me@git.example/a/b.git"}}) {
+		got = append(got, e.Spec)
+	}
+	if want := []string{"new@1.0.0", "github:acme/plugin", "git+https://git.example/a/b.git"}; !slices.Equal(got, want) {
+		t.Fatalf("not here: %v, want %v", got, want)
+	}
+	if got, want := LocalPluginNames(), []string{"@me/tools", "bare", "one-file.ts"}; !slices.Equal(got, want) {
+		t.Fatalf("local plugins: %v, want %v", got, want)
+	}
+}
+
 // The subscriptions a backup or a sync brings the settings of, with no
 // account here, are named: they show once signed in, and nothing else says
 // so (yapechan on Discord).
@@ -201,5 +246,53 @@ func TestNotSignedIn(t *testing.T) {
 	}
 	if got := NotSignedIn(ps); !slices.Equal(got, []string{"claude", "cursor"}) {
 		t.Fatalf("not signed in: %v, want claude and cursor", got)
+	}
+}
+
+// ForgetPicks removes the picks of a subscription no account here is
+// signed in to, and only those: one signed in here, one hidden and a
+// provider with a key stay, and nothing is noted as a deleted provider
+// (CyberCaius on Discord).
+func TestForgetPicks(t *testing.T) {
+	isolate(t)
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	t.Setenv("PATH", h)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(h, ".claude"))
+	t.Setenv("CODEX_HOME", filepath.Join(h, ".codex"))
+	if err := os.MkdirAll(filepath.Dir(Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(), []byte(`{"providers":[
+		{"id":"claude","models":["claude-opus-4-8"]},
+		{"id":"cursor","models":["auto"]},
+		{"id":"codex","hidden":true},
+		{"id":"relay","name":"Relay","chat":"https://relay.example.invalid/v1","key":"sk"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ForgetPicks([]string{"claude", "codex", "relay", "nobody"})
+	if err != nil || !slices.Equal(out, []string{"claude"}) {
+		t.Fatalf("removed %v (%v), want claude", out, err)
+	}
+	f, err := read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	for _, p := range f.Providers {
+		left = append(left, p.ID)
+	}
+	if !slices.Equal(left, []string{"cursor", "codex", "relay"}) {
+		t.Errorf("left: %v, want cursor, codex and relay", left)
+	}
+	if len(f.Deleted) != 0 {
+		t.Errorf("noted as deleted: %v", f.Deleted)
+	}
+	// signed in to here since the page was drawn: it stays
+	if out := notSignedIn([]Provider{{ID: "cursor", Models: []string{"auto"}}}, map[string]bool{"cursor": true}); len(out) != 0 {
+		t.Errorf("a signed-in subscription is offered for removal: %v", out)
 	}
 }

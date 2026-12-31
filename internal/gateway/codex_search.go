@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -144,6 +145,7 @@ func (s *Server) relaySearchers(r *http.Request, model string) []searchTarget {
 			keep := groupKeeps(who, g, ms)
 			ms = slices.DeleteFunc(slices.Clone(ms), func(m provider.Member) bool { return !keep[m.Provider.ID+"/"+m.Model] })
 		}
+		ms, _ = provider.RuleOnlyOut(g, ms, provider.NoRules)
 		cs, _ = s.planGroup(keyRouted(access.Caller(r.Context()), g.Live()), ms, provider.Responses)
 	} else {
 		p, bare, ok := provider.Resolve(model)
@@ -154,7 +156,7 @@ func (s *Server) relaySearchers(r *http.Request, model string) []searchTarget {
 	}
 	var out []searchTarget
 	for _, c := range cs {
-		if !accountAllowed(who, c) {
+		if !accountAllowed(who, &c) {
 			continue
 		}
 		if !upstreamSearches(c.p) || magpieSearches(r.Context(), c.p) {
@@ -187,12 +189,13 @@ func chatGPTSearchers(r *http.Request, model string) ([]provider.Provider, strin
 	}
 	all = append(all, p.AlsoOn()...)
 	var ready, later []provider.Provider
+	signedOut := provider.SignedOut() // revoked or refused its refresh (signed_out.go)
 	for _, o := range all {
 		c := candidate{p: o, model: bare, rest: o.ID}
-		if !accountAllowed(who, c) {
+		if !accountAllowed(who, &c) {
 			continue
 		}
-		if resting(c) || provider.SignInMarked(o.Account) {
+		if c.rests() || signedOut.Out(&o) {
 			later = append(later, o)
 			continue
 		}
@@ -235,7 +238,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			who = "OpenAI (" + on.AccountShown(on.Account.User) + "): "
 		}
 		ctx := on.Via(r.Context())
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(body, model)))
+		// the level Codex may name beside the search, within the calling
+		// key's (key_levels.go)
+		asked := s.namedWithinKeyLevels(r.Context(), body, on, model)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(asked, model)))
 		if err != nil {
 			errs = append(errs, who+err.Error())
 			continue
@@ -244,6 +250,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			if codexHeader(k) {
 				req.Header[k] = vs
 			}
+		}
+		if on.Account != nil {
+			// the model searched on, as the body names it
+			provider.CodexTurnModelHeader(req.Header, req.URL.Path, model)
 		}
 		if on.Account == nil {
 			// a relay is asked as Codex asks it: its originator, and its
@@ -284,11 +294,7 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			s.record(c)
 			continue
 		}
-		for k, vs := range res.Header {
-			if !hopHeader(k) {
-				w.Header()[k] = vs
-			}
-		}
+		passHead(w, res.Header, hopHeader)
 		w.WriteHeader(res.StatusCode)
 		io.Copy(w, res.Body)
 		res.Body.Close()
@@ -310,16 +316,21 @@ func (s *Server) alphaSearchHere(w http.ResponseWriter, r *http.Request, q alpha
 		if text == "" {
 			continue
 		}
+		words := []string{text}
 		for _, d := range x.Domains {
 			if d = strings.TrimSpace(d); d != "" {
-				text += " site:" + d
+				words = append(words, "site:"+d)
 			}
 		}
-		queries = append(queries, text)
+		queries = append(queries, strings.Join(words, " "))
 	}
 	if len(queries) == 0 {
 		writeJSON(w, http.StatusOK, alphaSearchReply{Output: note + "magpie can only search the web for " + q.Model + ": give web.run a search_query. Opening, clicking or finding in a page goes to the ChatGPT backend, for a ChatGPT account's model in magpie."})
 		return
+	}
+	if n := len(queries); n > lookupsMost {
+		note += fmt.Sprintf("magpie searched for the first %d of these %d queries.\n\n", lookupsMost, n)
+		queries = queries[:lookupsMost]
 	}
 	ctx := withWebAccess(context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, Model: q.Model}), q.Settings.ExternalWebAccess)
 	ctx = withAdviseFor(ctx, r.Header)

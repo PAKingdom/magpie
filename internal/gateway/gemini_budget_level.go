@@ -36,9 +36,10 @@ func budgetRefused(model string) string { return "thinking budget\x00" + model }
 // that API's body alone).
 //
 // Gemini 2.5 takes budgets only and Gemini 3 takes both, so either one's
-// body goes as it came; so does one whose id names no generation, until
-// it turns a budget away (refused: the model is then asked a level, the
-// request again and the model's later ones, budgetRefused).
+// body goes as it came; so does one whose id names no generation and whose
+// levels aren't known (geminiGeneration), until it turns a budget away
+// (refused: the model is then asked a level, the request again and the
+// model's later ones, budgetRefused).
 func geminiBudgetAsLevel(p provider.Provider, proto provider.Protocol, model, upstream string, body []byte, refused bool) []byte {
 	m := strings.ToLower(model)
 	later := geminiGeneration(m) >= 4 || geminiGeneration(strings.ToLower(upstream)) >= 4
@@ -48,6 +49,17 @@ func geminiBudgetAsLevel(p provider.Provider, proto provider.Protocol, model, up
 			return body
 		}
 		return geminiNativeBudgetAsLevel(p, m, body)
+	case provider.CodeAssist:
+		if !later && !refused || !bodyHas(body, "hinkingBudget") && !bodyHas(body, "hinking_budget") {
+			return body
+		}
+		return rewriteTopMember(body, "request", func(raw []byte) ([]byte, bool) {
+			next := geminiNativeBudgetAsLevel(p, m, raw)
+			if bytes.Equal(next, raw) {
+				return nil, false
+			}
+			return next, true
+		})
 	case provider.Chat:
 		if !refused && !(later && geminiCompat(p.VendorHost(), model)) || !bodyHas(body, "hinking_budget") && !bodyHas(body, "hinkingBudget") {
 			return body

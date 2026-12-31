@@ -7,8 +7,10 @@ import (
 	"context"
 	"debug/buildinfo"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"iter"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	syncatomic "sync/atomic"
 	"time"
 	"unicode/utf16"
 
@@ -96,6 +99,9 @@ type Option struct {
 	// by its address (provider.OwnFast, #1615), asked for there as OpenAI's
 	// priority, which the provider may or may not serve
 	OwnFast bool `json:"ownFast,omitempty"`
+	// FastExtra: its fast mode is a Claude account's, billed by Anthropic
+	// as extra usage (provider.FastExtra)
+	FastExtra bool `json:"fastExtra,omitempty"`
 	// UltraOK: an account offers the model as Ultrafast (provider.CanUltra,
 	// #1954), so the fast switch has a third setting; Ultra is whether it
 	// is on (provider.IsUltraPick)
@@ -112,6 +118,31 @@ type Option struct {
 	// sub: served on a subscription signed in in magpie, not a key; a
 	// Claude account only for Claude Code, which alone may use it safely
 	sub bool
+	// described: a routing group's note, the user's own word on it
+	// (provider.Entry.Note), which an agent's own list gives as its
+	// description in place of "routing group" (pickerNote; asterwyx on
+	// X). magpie's picker keeps Note.
+	described string
+	// vendor: its provider's own name where Group is the one the user
+	// gave it (provider.Provider.Shown), which an agent's description of
+	// the model says (pickerNote): an agent may write it into the prompt.
+	vendor string
+}
+
+// Equal reports whether o and p are the same option, every field alike:
+// what reflect.DeepEqual said, without walking each field by reflection
+// (the state's option table compares options ~2,000 times a poll, and
+// DeepEqual took 4-6% of its CPU). A field added to Option is added here
+// too; TestOptionEqualSeesEveryField fails until it is.
+func (o *Option) Equal(p *Option) bool {
+	return o.Value == p.Value && o.Label == p.Label && o.Note == p.Note && o.Icon == p.Icon &&
+		slices.Equal(o.Icons, p.Icons) && (o.Icons == nil) == (p.Icons == nil) &&
+		o.Group == p.Group && o.GroupIcon == p.GroupIcon && o.Ref == p.Ref && o.Free == p.Free &&
+		o.Zero == p.Zero && o.Rate == p.Rate && o.RateWas == p.RateWas && o.Tag == p.Tag &&
+		o.Context == p.Context && o.Whole == p.Whole && o.Takes == p.Takes && o.Direct == p.Direct &&
+		o.Via == p.Via && o.Same == p.Same && o.Served == p.Served && o.Alias == p.Alias &&
+		o.FastFor == p.FastFor && o.Fast == p.Fast && o.OwnFast == p.OwnFast && o.FastExtra == p.FastExtra && o.UltraOK == p.UltraOK &&
+		o.Ultra == p.Ultra && o.Opens == p.Opens && o.own == p.own && o.sub == p.sub && o.described == p.described && o.vendor == p.vendor
 }
 
 // Field is one tunable setting of an agent. Set with an empty value puts
@@ -139,6 +170,10 @@ type Field struct {
 	// a profile sync, but no picker on the Agents page draws them (Pi's
 	// compat knobs, pi_compat.go).
 	CLI bool
+	// Wire fields only put magpie in the agent's list or take it out, and
+	// the agent starts a new session on a model of its own choosing (Pi
+	// Roam): its opened row doesn't show one under New sessions.
+	Wire bool
 	// Own fields are the user's own settings of the agent's, never
 	// magpie's wiring (Claude Code's permission mode): magpie writes one
 	// only when the user picks it, so Disconnect, Reapply and a restore
@@ -170,12 +205,29 @@ type Field struct {
 	// removed took every model of magpie's from its list (Howard on
 	// Discord). dsh's start goes back to its own and the route stays.
 	Unpick func() error
+	// Back, when set, is Set("") and then Set(v) in one write: how
+	// Disconnect puts back the value the field had before Connect. nil,
+	// it sets the one and then the other.
+	Back func(v string) error
 }
 
 // owns says v is the user's own in f: f is Own, or v is a value OwnValue
 // takes for theirs.
 func (f Field) owns(v string) bool {
 	return f.Own || f.OwnValue != nil && f.OwnValue(v)
+}
+
+// Chosen is what an app that is given magpie's file and key by hand has to
+// be told (Agent.ChosenIn).
+type Chosen struct {
+	Where string // where in the app the file is chosen, in its own words
+	Key   string // the key to type there, "" when Err says why there is none
+	// Old: the app still sends the key it was given before it had one of
+	// its own (gateway.AppKeyOld), a word its replies may have in them
+	Old bool
+	Err error
+	// Say is Old or Err in words for the user, one of Notices
+	Say string
 }
 
 // Agent is one supported coding agent.
@@ -187,6 +239,14 @@ type Agent struct {
 	Bin     string // executable name, used for detection
 	Dir     string // config directory, used for detection
 	Path    string // config file magpie edits
+	// files are the ones magpie writes for the agent, Path among them or
+	// not: one that can't be read is why what magpie wrote isn't found
+	// (drift)
+	files []string
+	// keyed are files the agent's key to the gateway may be in, for one
+	// outside the folders of Path and files, which are looked in for it
+	// (keepKeysPrivate)
+	keyed []string
 	// Plugin is the spec of the plugin that adds this agent (plugged.go),
 	// "" for magpie's own
 	Plugin string
@@ -200,6 +260,10 @@ type Agent struct {
 	// Notice, if set, is advice worth showing after a change: agents that
 	// read their config once at start-up need a restart to see it.
 	Notice func() string
+	// Limit, if set, is a notice of what the installed version can't do
+	// with magpie, "" when there is none: said on its row, connected or
+	// not (Cursor Private Inference from 3.35.4)
+	Limit func() string
 	// UA is what the agent's User-Agent begins with, lower-case: how the
 	// gateway tells its requests from others'
 	UA []string
@@ -210,6 +274,9 @@ type Agent struct {
 	// list magpie writes into its files, magpieModels(id), where its only
 	// field puts magpie in its picker (ZCode, Pencil: #1508)
 	ListsModels bool
+	// MenuLive: it reads that list as it runs, so a change of the models
+	// picked shows without a restart (Pi Roam)
+	MenuLive bool
 	// NoNames: the agent's own list doesn't name magpie's models as
 	// Names in agents' lists says (provider.Labels): magpie hands it the
 	// models' ids alone, its format having no name for one (Goose, Hermes,
@@ -243,14 +310,17 @@ type Agent struct {
 	// kept: the endpoint, provider and model the user had. Disconnect runs
 	// it before the fields' defaults.
 	Unwire func() error
+	// whole, for an agent whose every change is one write (oneWrite), runs
+	// do, a change of several fields, as one: on the agent do is given.
+	whole func(do func(in *Agent) error) error
 	// Restore, for an agent whose files magpie copied aside before its
 	// first write (beforeMagpie), puts them back as they were where what
 	// Disconnect left says the same. Disconnect runs it last.
 	Restore func() error
 	// Left, for an agent magpie made something for outside its config
-	// (Claude Desktop's Claude Magpie.app), takes that away once the user
-	// has disconnected it (Leave). A pause's or a quit's Disconnect, which
-	// connects it again after, leaves it.
+	// (Claude Desktop's Claude Magpie.app, the key made for Infinitary),
+	// takes that away once the user has disconnected it (Leave). A pause's
+	// or a quit's Disconnect, which connects it again after, leaves it.
 	Left func() error
 	// Join, for an agent that can have magpie's models in its own list
 	// while it stays on the model it was on (Codex signed in with ChatGPT),
@@ -345,8 +415,9 @@ type Agent struct {
 	// once the user chooses it in the app and approves it there, typing
 	// the key in the app (Infinitary's connection file), is where in the
 	// app the file is chosen and the key to type. The Agents page says so,
-	// with the path and the key to copy.
-	ChosenIn func() (where, key string)
+	// with the path and the key to copy. It makes the key, so it is asked
+	// only while the agent is connected.
+	ChosenIn func() Chosen
 	// MenuOf is the id of the agent MenuIn names (Paseo's: claude). The
 	// app passes each model to that agent here, which serves it only
 	// while it is on magpie itself (MenuNotOn; BoYanZh on Discord).
@@ -366,7 +437,7 @@ type Agent struct {
 	// Follow, for an agent whose own picker moves its main model where
 	// magpie keeps other settings following it (Claude Code's /model and
 	// its tiers), brings those along to the model picked there. Run as the
-	// Agents page is drawn.
+	// Agents page is drawn, and for Claude Code as it asks (ClaudeCalled).
 	Follow func() error
 	// RenameRefs, for an agent whose config names magpie's models beyond
 	// its fields (omp's other roles and fallback chains), moves those names
@@ -516,6 +587,12 @@ type Agent struct {
 	// GitHub Copilot's JetBrains plugin read ~/.copilot's
 	// copilot-instructions.md before anything has made the folder.
 	sharedApp func() bool
+	// sharedApps are the ids of the vendor's other agents on the Agents
+	// page that read the shared folder (e.g. vscode, vscode-insiders and
+	// copilot-jetbrains for copilot; cindy for claude and codex). When this
+	// agent itself isn't installed and is in the Library only for them,
+	// hiding every detected one hides this row in the Library too (#10798).
+	sharedApps []string
 	// pathOwn, when set, says whether the file at Path is this agent's,
 	// not one another tool wrote there first: a JetBrains plugin's
 	// settings.json in Qoder CN's folder (#1495).
@@ -592,7 +669,7 @@ var Running = func(patterns ...string) bool {
 		return len(patterns) > 0
 	}
 	for _, pat := range patterns {
-		if _, err := proc.Ask(context.Background(), "pgrep", "-f", pat); err == nil {
+		if ps, err := proc.Matching(context.Background(), pat); err == nil && len(ps) > 0 {
 			return true
 		}
 	}
@@ -655,6 +732,10 @@ func (a *Agent) SharedReadAnswer() (ok, known bool) {
 	return a.answer("shared read", a.sharedRead)
 }
 
+// SharedApps are the ids of the vendor's other agents on the Agents page
+// that read this agent's shared folder (sharedApps).
+func (a *Agent) SharedApps() []string { return a.sharedApps }
+
 func (a *Agent) sharedRead() bool {
 	return a.shared != "" && a.WSL == "" && a.Dir != "" && a.sharedApp != nil && !Taken(a.Dir) && a.sharedApp()
 }
@@ -681,10 +762,14 @@ func (a *Agent) detected() bool {
 	}
 	// a file where the agent keeps its folder is another tool's (a shell's
 	// ~/.dsh), and the agent can't be here: it couldn't make its folder
-	if a.Dir != "" && Taken(a.Dir) {
-		return false
+	gone := false
+	if a.Dir != "" {
+		var taken bool
+		if taken, gone = takenGone(a.Dir); taken {
+			return false
+		}
 	}
-	if a.configHere() && (a.otherCopy == nil || !a.otherCopy()) {
+	if a.configHereGone(gone) && (a.otherCopy == nil || !a.otherCopy()) {
 		return true
 	}
 	if a.sign != nil && a.sign() {
@@ -703,11 +788,21 @@ func (a *Agent) detected() bool {
 
 // configHere reports whether the agent's config file, or a folder it made
 // itself, is here.
-func (a *Agent) configHere() bool {
-	if _, ok := statKind(a.Path); ok && (a.pathOwn == nil || a.pathOwn()) && !a.syncedOnly(a.Path) && !a.integrationOnly(a.Path) {
-		return true
+func (a *Agent) configHere() bool { return a.configHereGone(false) }
+
+// configHereGone is configHere, told that nothing is at Dir (gone): a
+// config file in it isn't looked for, nor is it listed. Most agents'
+// folders aren't on a machine, and each poll looked in each of them
+// twice more after finding it missing.
+func (a *Agent) configHereGone(gone bool) bool {
+	under := gone && len(a.Path) > len(a.Dir) && strings.HasPrefix(a.Path, a.Dir) && os.IsPathSeparator(a.Path[len(a.Dir)])
+	if !under {
+		configLooks.Add(1)
+		if _, ok := statKind(a.Path); ok && (a.pathOwn == nil || a.pathOwn()) && !a.syncedOnly(a.Path) && !a.integrationOnly(a.Path) {
+			return true
+		}
 	}
-	return a.Dir != "" && !a.dirShared && agentDirBut(a.Dir, a.notSign)
+	return a.Dir != "" && !a.dirShared && !gone && agentDirBut(a.Dir, a.notSign)
 }
 
 // notSign reports whether e, an entry in Dir, says nothing of the agent:
@@ -837,6 +932,11 @@ func agentDir(p string, own ...string) bool {
 func agentDirBut(p string, not func(os.DirEntry) bool) bool {
 	es, err := os.ReadDir(p)
 	if err != nil {
+		// nothing there is no folder: most agents' folders aren't, and a
+		// stat after the failed open told each state poll so again
+		if errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
 		return isDir(p)
 	}
 	if len(es) == 0 {
@@ -859,17 +959,55 @@ var leftover = map[string]bool{"logs": true, "log": true, "debug": true, "diagno
 
 // Taken reports whether something that isn't a folder is where the folder
 // p, or one it is in, would be: nothing can be written under it.
+//
+// What p is in is asked once while a request holds the catalog
+// (provider.Held): every agent's folder missing asked again whether its
+// home was a folder, ~120 stats of the same few folders a state poll.
 func Taken(p string) bool {
-	for d := filepath.Clean(p); ; {
-		if dir, ok := statKind(d); ok {
-			return !dir
-		}
-		up := filepath.Dir(d)
-		if up == d {
-			return false
-		}
-		d = up
+	taken, _ := takenGone(p)
+	return taken
+}
+
+// takenGone is Taken, and whether nothing at all is at p: then nothing is
+// under it either.
+func takenGone(p string) (taken, gone bool) {
+	d := filepath.Clean(p)
+	dir, ok, gone := statGone(d)
+	if ok {
+		return !dir, false
 	}
+	up := filepath.Dir(d)
+	if up == d {
+		return false, gone
+	}
+	return provider.Held(takenKey(up), func() bool { takenUpLooks.Add(1); return Taken(up) }), gone
+}
+
+// configLooks counts configHere's looks for a config file, for a test.
+var configLooks syncatomic.Int64
+
+// takenUpLooks counts Taken's looks at what a folder is in, for a test.
+var takenUpLooks syncatomic.Int64
+
+// takenKeys are Taken's held keys, by folder, made once each: the folders
+// asked are the same few on every poll.
+var takenKeys struct {
+	sync.Mutex
+	m map[string]string
+}
+
+func takenKey(d string) string {
+	takenKeys.Lock()
+	defer takenKeys.Unlock()
+	k, ok := takenKeys.m[d]
+	if !ok {
+		if takenKeys.m == nil {
+			takenKeys.m = map[string]string{}
+		}
+		k = "agent taken\x00" + d
+		takenKeys.m[d] = k
+	}
+	return k
 }
 
 // goProgram reports whether bin was built by Go: another tool of the same
@@ -1002,7 +1140,7 @@ func shownLabels(opts []Option) []Option {
 		if o.Ref == "" {
 			continue
 		}
-		if l := provider.ShownName(s, o.Ref, o.Label); l != o.Label {
+		if l := provider.ShownName(&s, o.Ref, o.Label); l != o.Label {
 			if out == nil {
 				out = slices.Clone(opts)
 			}
@@ -1043,8 +1181,8 @@ func Detected() []*Agent { return DetectedIn(All()) }
 // All once, not once for each.
 func DetectedIn(all []*Agent) []*Agent {
 	var out []*Agent
-	for _, a := range all {
-		if a.Detected() && !a.Nested {
+	for i, r := range detectedAnswers(all) {
+		if a := all[i]; r.ok && !a.Nested {
 			out = append(out, a)
 		}
 	}
@@ -1139,6 +1277,28 @@ func (a *Agent) Spell(key, v string) (string, error) {
 	return v, nil
 }
 
+// Offers says whether v is a value field key's list offers: one of its
+// options by value, or one of magpie's models by id as Spell takes them
+// (magpie/…, a renamed provider's, a found group's id before), the agent's
+// suffix after it aside. A field with no list offers anything. The CLI's
+// bare `magpie <agent> <word>` sets only what this offers, so a word meant
+// as a command (`magpie codex provider`, #10923) changes nothing.
+func (a *Agent) Offers(key, v string) bool {
+	f := a.Field(key)
+	if f == nil || f.Options == nil || v == "" {
+		return true
+	}
+	model, _, one := a.split(v)
+	if !one {
+		return true
+	}
+	ref, _ := strings.CutPrefix(model, magpieID+"/")
+	ids := []string{ref, provider.RenamedRef(ref), provider.PublicRef(ref)}
+	return slices.ContainsFunc(f.Options(a.Values()), func(o Option) bool {
+		return o.Value == model || o.Ref != "" && slices.Contains(ids, o.Ref)
+	})
+}
+
 // notOffered refuses a value that names one of magpie's models, or one of
 // its providers or routing groups, that the agent isn't shown: kept from
 // the agent (magpie visible, a model not ticked for it) or not on its
@@ -1193,10 +1353,16 @@ func (a *Agent) split(v string) (model, suffix string, one bool) {
 // rather than leaving, say, Codex's config.toml with magpie's provider table
 // written but its model not (#253).
 func atomic(a *Agent, paths ...string) *Agent {
+	a.files = paths
 	for i := range a.Fields {
 		if set := a.Fields[i].Set; set != nil {
 			a.Fields[i].Set = func(v string) error {
 				return edit.Atomically(func() error { return set(v) }, paths...)
+			}
+		}
+		if back := a.Fields[i].Back; back != nil {
+			a.Fields[i].Back = func(v string) error {
+				return edit.Atomically(func() error { return back(v) }, paths...)
 			}
 		}
 	}

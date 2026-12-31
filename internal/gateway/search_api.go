@@ -56,7 +56,7 @@ func searchCount(ctx context.Context) int {
 	if n, ok := ctx.Value(searchCountKey{}).(int); ok {
 		return n
 	}
-	return settings.Shared().SearchPages()
+	return settings.Ref().SearchPages()
 }
 
 // pageText is the most of a page's text a hit carries.
@@ -181,29 +181,47 @@ func searchMixMost(ctx context.Context) int {
 	return min(2*searchCount(ctx), searchHitsMost)
 }
 
+// searchMixWait is how long a mixed search waits for its other search APIs
+// once one has found pages. One that never answers is given three times
+// 30 s when it is asked alone (searchTransientRetries), and held the pages
+// already found for all of it.
+var searchMixWait = 10 * time.Second
+
 // askSearchAPIsTogether asks each search API at once, each with its own
 // keys and timeouts as when it is asked alone (askSearchAPIKeys), and
 // merges what they found (mixedPages). One that fails or finds nothing
-// leaves the others' pages; the error says what each of those said.
+// leaves the others' pages, as does one still out searchMixWait after the
+// first pages found, which is given up on; the error says what each of
+// those said.
 func (s *Server) askSearchAPIsTogether(ctx context.Context, apis []provider.SearchAPI, query string) ([]foundPage, error) {
 	found := make([][]foundPage, len(apis))
 	errs := make([]error, len(apis))
+	ctx, giveUp := context.WithCancel(ctx)
+	defer giveUp()
+	var first sync.Once
+	var wait *time.Timer // set in first, read once every ask has returned
 	var wg sync.WaitGroup
 	for i, a := range apis {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer brokeAs("a search on "+a.Name(), &errs[i])
 			pages, err := s.askSearchAPIKeys(ctx, a, query)
 			switch {
 			case err != nil:
 				errs[i] = fmt.Errorf("%s: %w", a.Name(), err)
 			case len(pages) == 0:
 				errs[i] = fmt.Errorf("%s found nothing", a.Name())
+			default:
+				first.Do(func() { wait = time.AfterFunc(searchMixWait, giveUp) })
 			}
 			found[i] = pages
 		}()
 	}
 	wg.Wait()
+	if wait != nil {
+		wait.Stop()
+	}
 	return mixedPages(found, searchMixMost(ctx)), errors.Join(errs...)
 }
 
@@ -241,7 +259,13 @@ func pageKey(raw string) string {
 		return strings.TrimSpace(raw)
 	}
 	u.Scheme, u.Host, u.Fragment, u.RawFragment = "https", strings.ToLower(u.Host), "", ""
-	u.Path, u.RawPath = strings.TrimSuffix(u.Path, "/"), ""
+	// Only a literal slash ends a path segment; %2F is part of its name.
+	path := u.EscapedPath()
+	if strings.HasSuffix(path, "/") {
+		path = strings.TrimSuffix(path, "/")
+		u.Path = strings.TrimSuffix(u.Path, "/")
+	}
+	u.RawPath = strings.ReplaceAll(path, "%2f", "%2F")
 	return u.String()
 }
 
@@ -481,7 +505,16 @@ func (s *Server) askSearchAPI(ctx context.Context, a provider.SearchAPI, query s
 	get := func(path string, q url.Values) { getAt(a.Base()+path, q) }
 	switch a.Vendor {
 	case "tavily":
-		post("/search", map[string]any{"query": query, "max_results": n, "search_depth": "basic"})
+		body := map[string]any{"query": query, "max_results": n}
+		if a.Depth == provider.SearchDepthAuto {
+			// auto_parameters lets Tavily pick search_depth, topic and
+			// time_range per query (#10799); sending search_depth beside
+			// it would override auto_parameters
+			body["auto_parameters"] = true
+		} else {
+			body["search_depth"] = cmp.Or(a.Depth, "basic")
+		}
+		post("/search", body)
 	case "brave":
 		get("/res/v1/web/search", url.Values{"q": {query}, "count": {fmt.Sprint(n)}})
 	case "exa":
@@ -527,6 +560,17 @@ func (s *Server) askSearchAPI(ctx context.Context, a provider.SearchAPI, query s
 		// 100 results; no markdownOptions or highlightsOptions, which cost
 		// more and need a key, so its pages are their descriptions
 		post("/v1/web/search", map[string]any{"query": firstRunes(query, contextDevQueryMax), "numResults": n})
+	case "keenable":
+		// Keenable's Search API (docs.keenable.ai/api-reference/search):
+		// with a key POST /v1/search, without one its keyless twin
+		// /v1/search/public, the same body and reply; 1 to 50 results,
+		// each snippet capped to what a page is given here (it runs to
+		// thousands of characters otherwise)
+		path := "/v1/search"
+		if a.Key == "" {
+			path = "/v1/search/public"
+		}
+		post(path, map[string]any{"query": query, "max_results": min(n, 50), "snippet_max_length": pageText})
 	case "searxng":
 		get("/search", url.Values{"q": {query}, "format": {"json"}})
 	case "you":
@@ -555,11 +599,16 @@ func (s *Server) askSearchAPI(ctx context.Context, a provider.SearchAPI, query s
 	if a.Vendor == "jina" {
 		r.Header.Set("X-Respond-With", "no-content")
 	}
+	if a.Vendor == "keenable" && a.Key == "" {
+		// its keyless search needs the app named, or it answers 400
+		// "Missing app identifier" (docs.keenable.ai/api-reference)
+		r.Header.Set("X-Keenable-Title", "magpie")
+	}
 	if a.Key != "" {
 		switch a.Vendor {
 		case "brave":
 			r.Header.Set("X-Subscription-Token", a.Key)
-		case "exa", "you", "tinyfish":
+		case "exa", "you", "tinyfish", "keenable":
 			r.Header.Set("X-API-Key", a.Key)
 		default:
 			r.Header.Set("Authorization", "Bearer "+a.Key)
@@ -608,9 +657,10 @@ func (s *Server) askSearchAPI(ctx context.Context, a provider.SearchAPI, query s
 		if volcMsg != "" {
 			msg = volcMsg
 		}
-		if a.Vendor == "you" {
+		if a.Vendor == "you" || a.Vendor == "keenable" {
 			// You.com's error is a code ("payment_required"), its message
-			// beside it the words
+			// beside it the words; Keenable's error is a heading ("Rate
+			// limit exceeded"), its message what happened and until when
 			var e struct{ Message string }
 			if json.Unmarshal(b, &e) == nil && e.Message != "" {
 				msg = e.Message
@@ -732,12 +782,13 @@ func readSearchAPI(vendor string, b []byte) ([]foundPage, error) {
 		Text          string `json:"text"`
 		Markdown      string `json:"markdown"`
 		Summary       string `json:"summary"`       // deepseek: its longer text for a model
-		Snippet       string `json:"snippet"`       // deepseek: its short one; tinyfish's only text
+		Snippet       string `json:"snippet"`       // deepseek: its short one; tinyfish's and keenable's only text
 		Date          string `json:"date"`          // deepseek: RFC 3339, or null; tinyfish: news and some web pages; jina: age or date
 		PublishedTime string `json:"publishedTime"` // jina: when the page says it was published
+		PublishedAt   string `json:"published_at"`  // keenable: RFC 3339, left out when unknown
 	}
 	var out struct {
-		Results []result `json:"results"` // tavily, exa, searxng, deepseek, ollama, tinyfish
+		Results []result `json:"results"` // tavily, exa, searxng, deepseek, ollama, tinyfish, keenable
 		Web     struct {
 			Results []result `json:"results"`
 		} `json:"web"` // brave
@@ -781,10 +832,7 @@ func readSearchAPI(vendor string, b []byte) ([]foundPage, error) {
 		if title == "" {
 			title = r.URL
 		}
-		age := r.Date
-		if age == "" {
-			age = r.PublishedTime
-		}
+		age := cmp.Or(r.Date, r.PublishedTime, r.PublishedAt)
 		pages = append(pages, foundPage{Title: title, URL: r.URL, Text: clipText(searchPlain(text), pageText), Age: age})
 	}
 	return pages, nil
@@ -1092,7 +1140,8 @@ func readYouSearch(b []byte) ([]foundPage, error) {
 	return pages, nil
 }
 
-var searchTags = lazyre.New(`<[^>]*>`)
+// Match common search markup, not comparisons or type parameters.
+var searchTags = lazyre.New(`(?i)</?(?:strong|em|b|i|u|mark|span|code|br|p|div|a|sup|sub|small|s|del|ins|pre|h[1-6]|ul|ol|li|img|blockquote|cite|font)(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?/?>`)
 
 // searchPlain is a search API's text without the tags it marks matches with
 // (Brave's <strong>), on one line.

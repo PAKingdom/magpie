@@ -32,6 +32,9 @@ type BlockedError struct {
 }
 
 func (e *BlockedError) Error() string {
+	if errors.As(e.Err, new(*Held)) {
+		return e.Err.Error() + "; magpie stays on the version it has"
+	}
 	if e.Policy() {
 		return "Windows didn't let the new version start (" + e.Err.Error() + "): Smart App Control or another application control policy blocks magpie's unsigned builds; download it from " + Site + " and run it yourself, or turn Smart App Control off, then check for updates again"
 	}
@@ -123,7 +126,7 @@ func startChecked(exe, old string, args, env []string) error {
 // over: awaitStarted waits for it to hold something.
 //
 // The temp folder can be shared (/tmp on Linux), so the file is never at
-// a name someone else can guess and make first: os.CreateTemp makes it
+// a name someone else can guess and make first: CreateTemp makes it
 // new (O_EXCL, never through a link) and the user's own (0600). A fixed
 // "magpie-started-<pid>" there could be another user's link, and writing
 // it emptied and then wrote over whatever file of this user's the link
@@ -132,7 +135,7 @@ func startChecked(exe, old string, args, env []string) error {
 func markerPath(name, exe string) string {
 	dirs := []string{os.TempDir(), filepath.Dir(exe)}
 	for i, dir := range dirs {
-		f, err := os.CreateTemp(dir, name+"-*")
+		f, err := appdir.CreateTemp(dir, name+"-*")
 		if err != nil {
 			if i == 0 {
 				log.Printf("update: the temp folder %s can't be written (%v); the new version says it is up beside %s", dir, err, filepath.Base(exe))
@@ -225,6 +228,7 @@ type Blocked struct {
 	Version string    `json:"version"`
 	Error   string    `json:"error"`
 	Policy  bool      `json:"policy,omitempty"` // application control (Smart App Control)
+	Held    *Held     `json:"held,omitempty"`   // it needs a newer macOS (Stage)
 	At      time.Time `json:"at"`
 }
 
@@ -237,6 +241,7 @@ func NoteBlocked(version string, err error) Blocked {
 	var be *BlockedError
 	if errors.As(err, &be) {
 		b.Error, b.Policy = be.Err.Error(), be.Policy()
+		errors.As(be.Err, &b.Held)
 	}
 	if data, merr := json.Marshal(b); merr == nil {
 		os.MkdirAll(filepath.Dir(blockedFile()), 0o755)
@@ -246,15 +251,16 @@ func NoteBlocked(version string, err error) Blocked {
 }
 
 // ReadBlocked is the version noted as refused here, while it is newer
-// than current; once current has caught up (put in by hand), the note
-// goes.
+// than current; once current has caught up (put in by hand), or the Mac
+// has the macOS it needs, the note goes.
 func ReadBlocked(current string) *Blocked {
 	data, err := os.ReadFile(blockedFile())
 	if err != nil {
 		return nil
 	}
 	var b Blocked
-	if json.Unmarshal(data, &b) != nil || b.Version == "" || !Newer(b.Version, current) {
+	if json.Unmarshal(data, &b) != nil || b.Version == "" || !Newer(b.Version, current) ||
+		b.Held != nil && !olderMacOS(thisMacOS(), b.Held.Needs) {
 		os.Remove(blockedFile())
 		return nil
 	}

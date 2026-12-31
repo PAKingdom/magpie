@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -194,7 +195,7 @@ func CachedCards(now time.Time) []SubscriptionQuota {
 	}{{"subscription", subs}, {"plan", plans}, {"balance", balances}} {
 		for _, q := range g.qs {
 			if q.From == "" {
-				q.Kind = g.kind
+				q.Kind = quotaKind(q.Kind, g.kind)
 				q.Via = catalog.ViaHere(nil)
 				// a plugin's card actions are this computer's to press
 				q.Actions = nil
@@ -237,8 +238,9 @@ func passedOnCards() []SubscriptionQuota {
 // page's Refresh is (AskEveryClaudeUsage): each saved Claude account's
 // /usage is run too, under the same 30-second floor and holds (#5443,
 // prgrmrwy: it asked AskUsage alone, and a saved account kept its old
-// reading). The accounts are read side by side, each bounded by
-// subscriptionTimeout, so many of them answer within the gateway's wait.
+// reading). The accounts are asked one after another within usageSpread,
+// each bounded by subscriptionTimeout and holding back no other, so many
+// of them answer within the gateway's wait.
 func ReadAllCards(ctx context.Context) {
 	AskEveryClaudeUsage()
 	ForgetBalances()
@@ -332,7 +334,7 @@ func remoteCards(ctx context.Context, p Provider, fresh bool) []SubscriptionQuot
 	c.Lock()
 	r, ok := c.m[id]
 	c.Unlock()
-	if !ok || fresh || time.Since(r.at) >= remoteCardsFor && !keptOnly(ctx) {
+	if !leftUnread(ctx) && (!ok || fresh || time.Since(r.at) >= remoteCardsFor && !keptOnly(ctx)) {
 		asked := time.Now()
 		cards, err := askRemote(ctx, p, http.MethodGet, RemoteCardsPath, remoteWait)
 		r = keepRemoteCards(id, asked, cards, err)
@@ -564,7 +566,7 @@ func askRemote(ctx context.Context, p Provider, method, path string, wait time.D
 // ${sessionId} and ${threadId} are an id of its own (conversation.go).
 // The key goes as Authorization: Bearer, which a user's Authorization
 // replaces (a proxy's own scheme), and always as x-api-key (remoteKey).
-func (p Provider) signRemote(req *http.Request, key string) {
+func (p *Provider) signRemote(req *http.Request, key string) {
 	req.Header.Set("Authorization", "Bearer "+key)
 	for k, v := range p.SentHeaders(context.Background()) {
 		catalog.PutUserHeader(req.Header, k, v)
@@ -621,15 +623,27 @@ func remoteBodyAs(ctx context.Context, p Provider, method, path string, wait tim
 // not "", and giving back the answer's ETag. A 304 is a nil body and no
 // error: what was read with tag is still what the remote has.
 func remoteBodyTagged(ctx context.Context, p Provider, method, path string, wait time.Duration, max int64, noShare, tag string) ([]byte, string, error) {
+	return remoteSend(ctx, p, method, path, nil, wait, max, noShare, tag)
+}
+
+// remoteSend is remoteBodyTagged sending body, JSON, when it isn't nil.
+func remoteSend(ctx context.Context, p Provider, method, path string, body []byte, wait time.Duration, max int64, noShare, tag string) ([]byte, string, error) {
 	// through p's own transport, as its model calls go: its proxy, its
 	// client certificate and the server certificate it trusts
 	ctx, cancel := context.WithTimeout(p.Via(ctx), wait)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, p.Anthropic+path, nil)
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.Anthropic+path, rd)
 	if err != nil {
 		return nil, "", err
 	}
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if tag != "" {
 		req.Header.Set("If-None-Match", tag)
 	}

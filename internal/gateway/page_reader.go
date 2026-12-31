@@ -42,7 +42,7 @@ var (
 // pageReader is the search API Settings' Read pages with names, while it
 // can be asked: on the list, ready and on, and a plugin's that reads.
 func pageReader() (provider.SearchAPI, provider.SearchVendor, bool) {
-	id := settings.Shared().PageReader
+	id := settings.Ref().PageReader
 	if id == "" {
 		return provider.SearchAPI{}, provider.SearchVendor{}, false
 	}
@@ -99,7 +99,7 @@ func (s *Server) readPage(ctx context.Context, u *url.URL) (title, text, final s
 			if len(text) > webFetchRead {
 				text = strings.ToValidUTF8(text[:webFetchRead], "")
 			}
-			return strings.TrimSpace(got.Title), text, final, nil
+			return fetchClip(got.Title, webFetchTitle), text, final, nil
 		}
 	}
 	fctx, cancel := context.WithTimeout(ctx, webFetchTimeout)

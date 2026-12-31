@@ -229,6 +229,18 @@ test("ordinary Linux still selects its CLI or desktop build", (t) => {
 
 // akic404 on Discord: installing without a way round the firewall. A proxy
 // and a GitHub mirror can be given; neither is used unless given.
+// yetone/magpie#11656: unquoted, the menu ran the part before the space
+test("the menu entry quotes a path with a space in it, and --uninstall takes it off", (t) => {
+  const r = install(t, { termux: false, desktop: true, override: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.bin, / /);
+  const entry = join(r.share, "applications/magpie.desktop");
+  assert.ok(readFileSync(entry, "utf8").includes(`\nExec="${join(r.bin, "magpie")}" %u\n`));
+  const un = r.run(["--uninstall"]);
+  assert.equal(un.status, 0, un.stderr);
+  assert.equal(existsSync(entry), false);
+});
+
 test("no proxy and no mirror unless given", (t) => {
   const r = install(t, { termux: false, github: true });
   assert.equal(r.status, 0, r.stderr);
@@ -707,4 +719,56 @@ test("a mirror is put before github.com's address, never the site's, and the API
   assert.notEqual(down.status, 0);
   assert.match(down.stderr, /could not download https:\/\/gh\.mirror\.example\//);
   assert.doesNotMatch(down.requests, /api\.github\.com/);
+});
+
+// The newest app can need a newer macOS than this Mac has: putting it in
+// would leave no magpie that starts, so the last one that does is asked for.
+// ditto fails here, so nothing reaches /Applications.
+test("a Mac on an older macOS gets the last version that runs on it", (t) => {
+  const line = (needs, last) => `ab  magpie-darwin-arm64.zip\n# magpie.app needs macOS ${needs} or newer; the last for an older macOS is ${last}\n`;
+  const FEEDS = {
+    "": ["0.1.40", line("14.0", "0.1.30")],
+    "?older=1": ["0.1.30", line("13.0", "0.1.20")],
+    "?older=2": ["0.1.20", "ab  magpie-darwin-arm64.zip\n"],
+  };
+  const mac = (version, { feeds = FEEDS, down = "" } = {}) => {
+    const r = install(t, { termux: false });
+    const tools = r.env.PATH.split(":")[0];
+    const stub = (name, body) => writeFileSync(join(tools, name), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
+    stub("uname", 'case "$1" in -m) echo arm64;; -s) echo Darwin;; esac');
+    stub("sw_vers", version === null ? "exit 1" : `echo '${version}'`);
+    stub("ditto", "echo ditto stops here >&2; exit 9");
+    const curl = readFileSync(join(tools, "curl"), "utf8");
+    const answers = Object.fromEntries(Object.entries(feeds).map(([q, [v, sums]]) => ["https://usemagpie.ai/api/latest" + q, JSON.stringify({
+      version: v, signed: { sums, sig: "x" },
+      assets: { "magpie-darwin-arm64.zip": { url: `https://download.invalid/${v}.zip`, sha256: createHash("sha256").update(r.payload).digest("hex") } },
+    })]));
+    writeFileSync(join(tools, "curl"), curl.replace('if (url.endsWith("/api/latest"))', `const answers = ${JSON.stringify(answers)}, down = ${JSON.stringify(down)};
+if (down && url.endsWith(down)) process.exit(22);
+else if (answers[url]) process.stdout.write(answers[url]);
+else if (url.endsWith("/api/latest"))`), { mode: 0o755 });
+    const got = r.run([]);
+    return { ...got, asked: got.requests.trim().split("\n").map((u) => u.replace("https://usemagpie.ai/api/latest", "feed").replace("https://download.invalid/", "")) };
+  };
+  let r = mac("12.7.6");
+  assert.deepEqual(r.asked, ["feed", "feed?older=1", "feed?older=2", "0.1.20.zip"], r.stderr);
+  assert.match(r.stdout, /the newest magpie needs macOS 14\.0 or newer; this Mac has 12\.7\.6, so it gets the last one that runs on it/);
+  assert.match(r.stdout, /downloading magpie 0\.1\.20 /);
+  assert.match(r.stderr, /ditto stops here/);
+  r = mac("13.0.1");
+  assert.deepEqual(r.asked, ["feed", "feed?older=1", "0.1.30.zip"]);
+  // new enough, or a version that can't be read: the newest, as ever
+  for (const v of ["14", "14.0", "26.2", "10.16", "", "soon", null]) {
+    r = mac(v);
+    assert.deepEqual(r.asked, ["feed", "0.1.40.zip"], String(v));
+    assert.doesNotMatch(r.stdout, /needs macOS/);
+  }
+  // a release that says nothing, or nothing readable
+  for (const sums of ["ab  magpie-darwin-arm64.zip\n", line("soon", "0.1.30")])
+    assert.deepEqual(mac("12.7.6", { feeds: { "": ["0.1.40", sums] } }).asked, ["feed", "0.1.40.zip"], sums);
+  // the last one can't be read: nothing is put in, and it says why
+  r = mac("12.7.6", { down: "older=1" });
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(r.asked, ["feed", "feed?older=1"]);
+  assert.match(r.stderr, /the newest magpie needs macOS 14\.0 or newer, and the last one for macOS 12\.7\.6 could not be read/);
 });

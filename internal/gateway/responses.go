@@ -3,12 +3,14 @@ package gateway
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -409,9 +411,11 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 		// first; a Claude subscription's waiting run is found by it) (#502)
 		replied := false
 		// mode: the conversation's latest Codex collaboration mode block;
-		// sysModes: those lifted into the system prompt (latestModeInSystem)
+		// sysModes: where in the system prompt those lifted into it are
+		// (latestModeInSystem)
 		var mode string
-		var sysModes []string
+		var sysModes [][2]int
+		var system growing
 		var rawItems []json.RawMessage // decoded only for native standalone outputs and sealed reasoning
 		for i, it := range items {
 			if it.Role == "assistant" || strings.HasPrefix(it.Type, "function_call") || strings.HasPrefix(it.Type, "custom_tool_call") || strings.HasPrefix(it.Type, "tool_search") || it.Type == "reasoning" {
@@ -449,9 +453,6 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 						}
 						if isCollaborationMode(p) {
 							mode = p.Text
-							if !replied && !keepInstructions {
-								sysModes = append(sysModes, p.Text)
-							}
 						}
 					}
 				}
@@ -468,10 +469,17 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				}
 				if it.Role == "system" || it.Role == "developer" {
 					if t := text(parts); t != "" {
-						if r.System != "" {
-							r.System += "\n\n"
+						r.System = system.add(r.System, "\n\n", t)
+						at := len(r.System) - len(t)
+						for _, p := range parts {
+							if p.Kind != Text {
+								continue
+							}
+							if isCollaborationMode(p) {
+								sysModes = append(sysModes, [2]int{at, at + len(p.Text)})
+							}
+							at += len(p.Text)
 						}
-						r.System += t
 					}
 					continue
 				}
@@ -579,12 +587,23 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 	}
 	r.Messages = mergeTurns(r.Messages)
 	sent := len(q.Tools)
+	var offered map[string]bool // the names in r.Tools, from the first tool found on
 	offer := func(i int, t Tool, ns nsTool) {
 		// a tool searched for twice, or sent as well, is offered once
-		if i >= sent && slices.ContainsFunc(r.Tools, func(o Tool) bool { return o.Name == t.Name }) {
-			return
+		if i >= sent {
+			if offered == nil {
+				offered = make(map[string]bool, len(r.Tools)+len(found))
+				for _, o := range r.Tools {
+					offered[o.Name] = true
+				}
+			}
+			if offered[t.Name] {
+				return
+			}
+			offered[t.Name] = true
 		}
-		if ns != (nsTool{}) {
+		// a call by a name too long to be given back stays as it was offered
+		if ns != (nsTool{}) && (ns.Namespace == "" || provider.NameBack(ns.Namespace, ns.Name)) {
 			if r.Namespaced == nil {
 				r.Namespaced = map[string]nsTool{}
 			}
@@ -733,13 +752,14 @@ func searchRoundsBack(msgs []Message, name string) []Message {
 				id = fmt.Sprintf("call_search_back_%d", n)
 			}
 			args, _ := json.Marshal(map[string]string{"query": p.Text})
-			result := "Searched the web for: " + p.Text
+			said := []string{"Searched the web for: " + p.Text}
 			if len(p.Hits) > 0 {
-				result += "\nPages found:"
+				said = append(said, "Pages found:")
 				for _, h := range p.Hits {
-					result += "\n- " + h.URL
+					said = append(said, "- "+h.URL)
 				}
 			}
+			result := strings.Join(said, "\n")
 			cur = append(cur, Part{Kind: ToolCall, ID: id, Name: name, Args: args})
 			out = append(out, Message{Role: "assistant", Parts: cur},
 				Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: id, Text: result}}})
@@ -810,26 +830,31 @@ func toolResultItem(t string) bool {
 // whole exchanges stays where it is, and a request with nothing inside a
 // run comes back byte for byte.
 func joinToolRuns(body []byte) []byte {
+	var t *toolItems
+	b, _ := joinToolRunsIn(body, &t)
+	return b
+}
+
+// joinToolRunsIn is joinToolRuns of body, read as *t (toolItemsOf);
+// changed says the body it gives is a new one.
+func joinToolRunsIn(body []byte, t **toolItems) ([]byte, bool) {
 	if !bodyHas(body, `_call"`) {
-		return body
+		return body, false
 	}
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body
+	read := toolItemsOf(body, t)
+	if read == nil {
+		return body, false
 	}
-	input, isList := inputList(q["input"])
-	if !isList {
-		return body
-	}
+	q, input := read.q, read.input
 	type item struct {
-		Type   string `json:"type"`
-		Role   string `json:"role"`
-		CallID string `json:"call_id"`
+		Type   string
+		Role   string
+		CallID string
 	}
 	items := make([]item, len(input))
-	for i, raw := range input {
-		if decodeJSONView(raw, &items[i]) != nil {
-			items[i] = item{}
+	for i, it := range read.items {
+		if !it.joinBad {
+			items[i] = item{Type: it.Type, Role: it.Role, CallID: it.CallID}
 		}
 	}
 	result := func(it item) bool { return it.CallID != "" && strings.HasSuffix(it.Type, "_output") }
@@ -849,15 +874,15 @@ func joinToolRuns(body []byte) []byte {
 			strings.HasSuffix(it.Type, "_call")
 	}
 	out := make([]json.RawMessage, 0, len(input))
-	kinds := make([]item, 0, len(input)) // what each item of out is
-	var held []json.RawMessage
+	// run: the run in progress, from its first call on, which goes after
+	// out when it ends; kinds: what each item of it is
+	var run, held []json.RawMessage
+	var kinds []item
 	moved := false
 	// open: calls of the run in progress whose result is still ahead;
-	// answering: a result of the run has come; first: where in out the
-	// run's first call is
+	// answering: a result of the run has come
 	open := map[string]bool{}
 	answering := false
-	first := 0
 	for i, raw := range input {
 		it := items[i]
 		switch {
@@ -868,9 +893,6 @@ func joinToolRuns(body []byte) []byte {
 			}
 		case it.CallID != "":
 			if answeredLater[i] {
-				if len(open) == 0 {
-					first = len(out)
-				}
 				open[it.CallID] = true
 			}
 		case len(open) > 0 && (answering || !modelsOwn(it)):
@@ -879,50 +901,59 @@ func joinToolRuns(body []byte) []byte {
 		case len(open) > 0 && it.Type == "message":
 			// the model's text between its calls goes ahead of the
 			// first, the reasoning it follows with it
-			from := len(out)
-			for from > first && kinds[from-1].Type == "reasoning" {
+			from := len(run)
+			for from > 0 && kinds[from-1].Type == "reasoning" {
 				from--
 			}
-			seg := append(append([]json.RawMessage(nil), out[from:]...), raw)
-			segKinds := append(append([]item(nil), kinds[from:]...), it)
-			out = slices.Insert(out[:from], first, seg...)
-			kinds = slices.Insert(kinds[:from], first, segKinds...)
-			first += len(seg)
+			out = append(append(out, run[from:]...), raw)
+			run, kinds = run[:from], kinds[:from]
 			moved = true
 			continue
 		}
-		out = append(out, raw)
-		kinds = append(kinds, it)
+		run, kinds = append(run, raw), append(kinds, it)
 		if len(open) == 0 {
-			out = append(out, held...)
-			kinds = append(kinds, make([]item, len(held))...)
+			out = append(append(out, run...), held...)
+			run, kinds = run[:0], kinds[:0]
 			held, answering = nil, false
 		}
 	}
-	out = append(out, held...)
+	out = append(append(out, run...), held...)
 	if !moved {
-		return body
+		return body, false
 	}
+	return inputWith(body, q, out)
+}
+
+// inputWith is body, decoded as q, with out as its input; changed is
+// false when it can't be written.
+func inputWith(body []byte, q map[string]json.RawMessage, out []json.RawMessage) ([]byte, bool) {
+	was := q["input"]
 	q["input"], _ = marshalPlain(out)
 	encoded, err := marshalPlain(q)
 	if err != nil {
-		return body
+		q["input"] = was
+		return body, false
 	}
-	return encoded
+	return encoded, true
 }
 
 // orphanedToolOutputs turns a tool result with no call ID into a user message.
 // Codex uses standalone outputs for cross-thread notifications. Backends
 // requiring paired outputs still need the delivered text, without a fake call ID.
 func orphanedToolOutputs(body []byte) []byte {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body
+	var t *toolItems
+	b, _ := orphanedToolOutputsIn(body, &t)
+	return b
+}
+
+// orphanedToolOutputsIn is orphanedToolOutputs of body, read as *t
+// (toolItemsOf); changed says the body it gives is a new one.
+func orphanedToolOutputsIn(body []byte, t **toolItems) ([]byte, bool) {
+	read := toolItemsOf(body, t)
+	if read == nil {
+		return body, false
 	}
-	input, isList := inputList(q["input"])
-	if !isList {
-		return body
-	}
+	q, input := read.q, read.input
 	changed := false
 	out := make([]json.RawMessage, 0, len(input))
 	var pending []json.RawMessage
@@ -931,13 +962,9 @@ func orphanedToolOutputs(body []byte) []byte {
 		out = append(out, pending...)
 		pending = nil
 	}
-	for _, raw := range input {
-		var item struct {
-			Type   string          `json:"type"`
-			CallID string          `json:"call_id"`
-			Output json.RawMessage `json:"output"`
-		}
-		if decodeJSONView(raw, &item) != nil {
+	for i, raw := range input {
+		item := read.items[i]
+		if item.bad {
 			flush()
 			inCalls = false
 			out = append(out, raw)
@@ -986,14 +1013,9 @@ func orphanedToolOutputs(body []byte) []byte {
 	}
 	flush()
 	if !changed {
-		return body
+		return body, false
 	}
-	q["input"], _ = marshalPlain(out)
-	encoded, err := marshalPlain(q)
-	if err != nil {
-		return body
-	}
-	return encoded
+	return inputWith(body, q, out)
 }
 
 // pairToolItems gives a Responses request's tool call that no result after
@@ -1020,25 +1042,30 @@ func orphanedToolOutputs(body []byte) []byte {
 // (previous_response_id) stays as it is. A request whose every call is
 // answered after it comes back byte for byte.
 func pairToolItems(body []byte) []byte {
+	var t *toolItems
+	b, _ := pairToolItemsIn(body, &t)
+	return b
+}
+
+// pairToolItemsIn is pairToolItems of body, read as *t (toolItemsOf);
+// changed says the body it gives is a new one.
+func pairToolItemsIn(body []byte, t **toolItems) ([]byte, bool) {
 	if !bodyHas(body, `_call"`) {
-		return body
+		return body, false
 	}
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body
+	read := toolItemsOf(body, t)
+	if read == nil {
+		return body, false
 	}
-	input, isList := inputList(q["input"])
-	if !isList {
-		return body
-	}
+	q, input := read.q, read.input
 	type item struct {
-		Type   string `json:"type"`
-		CallID string `json:"call_id"`
+		Type   string
+		CallID string
 	}
 	items := make([]item, len(input))
-	for i, raw := range input {
-		if decodeJSONView(raw, &items[i]) != nil {
-			items[i] = item{}
+	for i, it := range read.items {
+		if !it.bad {
+			items[i] = item{Type: it.Type, CallID: it.CallID}
 		}
 	}
 	// resultOf is the kind of result a call of type t is answered by, ""
@@ -1054,7 +1081,8 @@ func pairToolItems(body []byte) []byte {
 	}
 	isResult := func(t string) bool { return t == "function_call_output" || t == "custom_tool_call_output" }
 	// later[i]: a result after the call at i names its id; spare: the
-	// results, by id, that no call before them names
+	// results, by kind and id, that no call before them names and none
+	// after them took
 	later := make([]bool, len(items))
 	after := map[string]bool{}
 	for i := len(items) - 1; i >= 0; i-- {
@@ -1067,7 +1095,7 @@ func pairToolItems(body []byte) []byte {
 		}
 	}
 	called := map[string]bool{}
-	spare := map[string][]int{}
+	spare := map[item][]int{}
 	owed := map[int]json.RawMessage{} // a call's index → the result it takes
 	moved := map[int]bool{}           // results that go after their call
 	for i, it := range items {
@@ -1075,7 +1103,7 @@ func pairToolItems(body []byte) []byte {
 		case it.CallID == "":
 		case isResult(it.Type):
 			if !called[it.CallID] {
-				spare[it.CallID] = append(spare[it.CallID], i)
+				spare[it] = append(spare[it], i)
 			}
 		case resultOf(it.Type) != "":
 			called[it.CallID] = true
@@ -1083,13 +1111,10 @@ func pairToolItems(body []byte) []byte {
 				continue
 			}
 			kind := resultOf(it.Type)
-			taken := -1
-			for _, r := range spare[it.CallID] {
-				if !moved[r] && items[r].Type == kind {
-					taken = r
-				}
-			}
-			if taken >= 0 {
+			own := item{Type: kind, CallID: it.CallID}
+			if left := spare[own]; len(left) > 0 {
+				taken := left[len(left)-1]
+				spare[own] = left[:len(left)-1]
 				moved[taken] = true
 				owed[i] = input[taken]
 				continue
@@ -1098,7 +1123,7 @@ func pairToolItems(body []byte) []byte {
 		}
 	}
 	if len(owed) == 0 {
-		return body
+		return body, false
 	}
 	exchange := func(t string) bool {
 		return toolCallItem(t) || toolResultItem(t)
@@ -1127,12 +1152,7 @@ func pairToolItems(body []byte) []byte {
 			due = nil
 		}
 	}
-	q["input"], _ = marshalPlain(out)
-	encoded, err := marshalPlain(q)
-	if err != nil {
-		return body
-	}
-	return encoded
+	return inputWith(body, q, out)
 }
 
 // withoutSearchCalls is a Responses request with its input's
@@ -1190,7 +1210,8 @@ func withoutSearchCalls(body []byte) []byte {
 // message Codex sends next after a turn that ended on its tool results —
 // interrupted, or failed with no answer — is the user's next turn, as a
 // message after a Chat tool message or an Anthropic tool_result message
-// is, and turnIn tells it so.
+// is, and turnIn tells it so. Each user message joined onto the one
+// before it is marked where it begins (starts), for buildChat.
 //
 // Each run of messages it joins gets one slice of its parts' sum, and out
 // is made for the runs: grown an append at a time they were copied again
@@ -1233,12 +1254,19 @@ func mergeTurns(msgs []Message) []Message {
 			continue
 		}
 		parts := make([]Part, 0, n)
+		// answered: a message of the run so far holds a result. Kept, not
+		// looked for in the parts before each message: 48,000 messages in a
+		// row, 3.9 MB, held a core for 12 to 27 seconds
+		answered := false
 		for k, m := range msgs[i:j] {
 			at := len(parts)
 			parts = append(parts, m.Parts...)
-			if k > 0 && m.Role == "user" && len(m.Parts) > 0 && !slices.ContainsFunc(m.Parts, isResult) && slices.ContainsFunc(parts[:at], isResult) {
-				parts[at].opens = true
+			results := slices.ContainsFunc(m.Parts, isResult)
+			if k > 0 && m.Role == "user" && len(m.Parts) > 0 {
+				parts[at].starts = true
+				parts[at].opens = parts[at].opens || answered && !results
 			}
+			answered = answered || results
 		}
 		out = append(out, Message{Role: msgs[i].Role, Parts: parts})
 		i = j
@@ -1247,29 +1275,43 @@ func mergeTurns(msgs []Message) []Message {
 }
 
 // responseInstructions applies the existing cache-preserving mapping only
-// at an API that cannot keep native Responses instruction items.
+// at an API that cannot keep native Responses instruction items. A system
+// turn before the first reply goes in the system prompt, one after it in
+// its turn as a reminder; once the conversation has left Claude Code's
+// plan mode, the exit notice's words stand in the system prompt where the
+// entry notice's were (planMode, #10332).
 func responseInstructions(r *Request) *Request {
 	if !slices.ContainsFunc(r.Messages, func(m Message) bool { return m.Role == "system" || m.Role == "developer" }) {
 		return r
 	}
-	out := *r
-	out.Messages = nil
+	plan := planMode{entry: -1}
 	replied := false
 	for _, m := range r.Messages {
-		if m.Role == "assistant" || slices.ContainsFunc(m.Parts, func(p Part) bool {
-			return p.Kind == ToolCall || p.Kind == ToolResult || p.Kind == Thinking
-		}) {
-			replied = true
+		replied = replied || turnReplies(m)
+		if m.Role == "system" || m.Role == "developer" {
+			for _, p := range m.Parts {
+				if p.Kind == Text && p.Text != "" {
+					plan.see(p.Text, replied)
+				}
+			}
 		}
+	}
+	out := *r
+	out.Messages = nil
+	replied = false
+	block := 0 // the system text blocks before the first reply told so far
+	var system growing
+	for _, m := range r.Messages {
+		replied = replied || turnReplies(m)
 		if m.Role == "system" || m.Role == "developer" {
 			if t := text(m.Parts); t != "" {
 				if replied {
 					out.Messages = append(out.Messages, Message{Role: "user", Parts: []Part{{Kind: Text, Text: "<system-reminder>\n" + t + "\n</system-reminder>"}}})
 				} else {
-					if out.System != "" {
-						out.System += "\n\n"
+					if plan.left() {
+						t = plan.text(m.Parts, &block)
 					}
-					out.System += t
+					out.System = system.add(out.System, "\n\n", t)
 				}
 			}
 			continue
@@ -1278,6 +1320,150 @@ func responseInstructions(r *Request) *Request {
 	}
 	out.Messages = mergeTurns(out.Messages)
 	return &out
+}
+
+// turnReplies is whether m is a reply or carries one's mark: from it on,
+// a system turn is told in its turn, not in the system prompt.
+func turnReplies(m Message) bool {
+	return m.Role == "assistant" || slices.ContainsFunc(m.Parts, func(p Part) bool {
+		return p.Kind == ToolCall || p.Kind == ToolResult || p.Kind == Thinking
+	})
+}
+
+// Claude Code's plan-mode notices, each at the start of a line of a system
+// turn's text (Claude Code 2.1.316's own words): the entry notice, the
+// exit notice after ExitPlanMode's approval, and the words that say plan
+// mode is back (its full notice again, the re-entry notice, or the short
+// notice it repeats while planning).
+const (
+	planModeEntry = "Plan mode is active"
+	planModeExit  = "## Exited Plan Mode"
+)
+
+var planModeBack = []string{planModeEntry, "## Re-entering Plan Mode", "Plan mode still active"}
+
+// planMode is the plan-mode switch a conversation's system turns make, read
+// a text block at a time, in order (see). A session that starts in Claude
+// Code's plan mode has the entry notice ("Plan mode is active ... you MUST
+// NOT make any edits ...") in a system turn before the first reply, which
+// the system prompt carries, and after the plan's approval the exit notice
+// in a system turn after the replies, which is told in its turn. The
+// prompt went on saying not to edit, and a model called ExitPlanMode again
+// and again without starting (#10332, jieyuhuayang). Once the latest
+// switch left plan mode, the exit notice's words take the entry notice's
+// place in the prompt, from its first words to the end of its block, as
+// latestModeInSystem keeps Codex's latest collaboration mode there; the
+// prompt changes once, at the exit, not on every turn. Only a system or
+// developer turn's own words switch the mode: the same words in a user's
+// message or a tool's output say nothing of it. A conversation with no
+// exit after an entry the prompt carries is told as before.
+type planMode struct {
+	blocks int    // the text blocks seen
+	entry  int    // the block before the first reply with the entry notice, or -1
+	at     int    // where in it the entry notice starts
+	exit   string // the latest exit notice, to its block's end; "" when plan mode came back
+}
+
+// see reads a system turn's next text block, and whether a reply came
+// before it.
+func (p *planMode) see(t string, replied bool) {
+	k := p.blocks
+	p.blocks++
+	if !replied {
+		if i := lineStart(t, planModeEntry); i >= 0 {
+			p.entry, p.at = k, i
+		}
+		return
+	}
+	if p.entry < 0 {
+		return
+	}
+	out, back := lineStart(t, planModeExit), -1
+	for _, s := range planModeBack {
+		back = max(back, lineStart(t, s))
+	}
+	switch {
+	case out > back:
+		p.exit = t[out:]
+	case back >= 0:
+		p.exit = ""
+	}
+}
+
+// left is whether the conversation's latest plan-mode switch left plan
+// mode, the entry notice in a block before the first reply.
+func (p *planMode) left() bool { return p.entry >= 0 && p.exit != "" }
+
+// said is block k's words as the system prompt carries them.
+func (p *planMode) said(k int, t string) string {
+	if k != p.entry || !p.left() {
+		return t
+	}
+	return t[:p.at] + p.exit
+}
+
+// text is text(parts) as the system prompt carries it, *block counting
+// the text blocks before the first reply told so far.
+func (p *planMode) text(parts []Part, block *int) string {
+	var b strings.Builder
+	for _, q := range parts {
+		if q.Kind != Text {
+			continue
+		}
+		if q.Text != "" {
+			b.WriteString(p.said(*block, q.Text))
+			*block++
+		}
+	}
+	return b.String()
+}
+
+// lineStart is where s first starts a line of t, or -1.
+func lineStart(t, s string) int {
+	for from := 0; ; {
+		i := strings.Index(t[from:], s)
+		if i < 0 {
+			return -1
+		}
+		if i += from; i == 0 || t[i-1] == '\n' {
+			return i
+		}
+		from = i + 1
+	}
+}
+
+// imageURL is an image part's image_url, a string or an object with a url
+// (Chat's spelling, which some clients send a Responses input_image in), and
+// the detail an object names: "", when the part has neither kind's URL.
+func imageURL(raw json.RawMessage) (string, string) {
+	var u string
+	if decodeJSON(raw, &u) == nil {
+		return u, ""
+	}
+	var o struct {
+		URL    string `json:"url"`
+		Detail string `json:"detail"`
+	}
+	decodeJSON(raw, &o)
+	return o.URL, o.Detail
+}
+
+// objectURLIn is whether raw, an image_url that is not a string, is an
+// object with a non-empty string url.
+func objectURLIn(raw []byte) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return false
+	}
+	found := false
+	eachMember(raw, func(k, v []byte) bool {
+		if keyIs(k, "url") {
+			found = jsonStringNonEmpty(v)
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // responsesFactParts reads the part kinds and text of a Responses message for
@@ -1363,7 +1549,7 @@ func responsesFactParts(raw json.RawMessage) []Part {
 			}
 			out = append(out, Part{Kind: Text, Text: t})
 		case "input_image":
-			if jsonStringNonEmpty(imgRaw) {
+			if jsonStringNonEmpty(imgRaw) || objectURLIn(imgRaw) {
 				out = append(out, Part{Kind: Image})
 			}
 		case "input_file":
@@ -1433,14 +1619,14 @@ func responsesParts(raw json.RawMessage) []Part {
 		return []Part{{Kind: Text, Text: s}}
 	}
 	var items []struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		ImageURL string `json:"image_url"`
-		Detail   string `json:"detail"`
-		FileData string `json:"file_data"`
-		FileURL  string `json:"file_url"`
-		FileID   string `json:"file_id"`
-		Filename string `json:"filename"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
+		Detail   string          `json:"detail"`
+		FileData string          `json:"file_data"`
+		FileURL  string          `json:"file_url"`
+		FileID   string          `json:"file_id"`
+		Filename string          `json:"filename"`
 		File     struct {
 			FileData string `json:"file_data"`
 			FileID   string `json:"file_id"`
@@ -1459,9 +1645,9 @@ func responsesParts(raw json.RawMessage) []Part {
 		case "input_text", "output_text", "text":
 			out = append(out, Part{Kind: Text, Text: it.Text})
 		case "input_image":
-			if it.ImageURL != "" {
-				im := imagePart(it.ImageURL)
-				im.Detail = it.Detail
+			if u, detail := imageURL(it.ImageURL); u != "" {
+				im := imagePart(u)
+				im.Detail = cmp.Or(it.Detail, detail)
 				out = append(out, im)
 			}
 		case "input_audio":
@@ -1486,14 +1672,39 @@ func responsesParts(raw json.RawMessage) []Part {
 	return out
 }
 
+// sealReaders are the hosts whose Responses models read only the reasoning
+// they sealed themselves: a summary is all they are shown of a turn, and
+// an item's text, theirs or another vendor's, they take only empty
+// (#1411, #2855).
+var sealReaders = []string{"chatgpt.com", "api.openai.com", "api.x.ai", "api.githubcopilot.com"}
+
+// sealReader is whether host is one of sealReaders', OpenAI's or Azure
+// OpenAI's among them.
+func sealReader(host string) bool {
+	return slices.Contains(sealReaders, host) || provider.OpenAIHost(host) || provider.AzureHost(host)
+}
+
 // replaysReasoning is whether model, served by host's Responses API, wants
 // a turn's reasoning text back between tool calls (DeepSeek: "The
 // reasoning_text in the thinking mode must be passed back", #388). OpenAI's,
 // xAI's, Copilot's and Azure's read only their own sealed reasoning.
 func replaysReasoning(model, host string) bool {
-	return strings.Contains(strings.ToLower(model), "deepseek") &&
-		!slices.Contains([]string{"chatgpt.com", "api.openai.com", "api.x.ai", "api.githubcopilot.com"}, host) &&
-		!strings.HasSuffix(host, ".openai.azure.com")
+	return strings.Contains(strings.ToLower(model), "deepseek") && !sealReader(host)
+}
+
+// replaysReasoningOffered is whether host, a Responses upstream outside
+// the seal-readers, may be given the text of a turn of its own back
+// (#10761). Magpie hands a client an item a Responses upstream wrote with
+// its text in it as one it makes, the text a summary and nothing sealed
+// (#2855), and an upstream that reads raw reasoning — Shale's and Qwen4's
+// do, DeepSeek's refuses their absence — reads nothing of such an item
+// back. The text such an item rides with as a summary is one the
+// upstream itself wrote, so it goes back as reasoning_text; a summary a
+// seal-reader's model wrote is none such, nor is one an item carries
+// beside a seal, which replays to the upstream that sealed it as it came
+// (#1445).
+func replaysReasoningOffered(host string) bool {
+	return !sealReader(host)
 }
 
 // withReasoningText gives each reasoning item in a Responses request that
@@ -1506,66 +1717,123 @@ func replaysReasoning(model, host string) bool {
 // all. DeepSeek refuses the whole request over any of them, and over an
 // empty reasoning_text, with "The `reasoning_text` in the thinking mode must
 // be passed back to the API" (#1104, #1592, #1822). A body with nothing to
-// give comes back byte for byte.
-func withReasoningText(body []byte) []byte {
+// give comes back byte for byte. placed says a step was given
+// noReasoningItem, which neither the client nor the upstream wrote: a turn
+// that carries on from the last is matched against that reply without
+// them (placedNoReasoning, #10684).
+//
+// An upstream outside the seal-readers that does not refuse the text's
+// absence is only offered it (required false): the summary an item of the
+// conversation's own rides with is text the upstream itself wrote, the
+// reply tidies having made it a summary (#2855), and it goes back as
+// reasoning_text (#10761). An item that rides a seal, carries its text
+// already, or has no text to give, goes as it came, and no step is given
+// a placeholder.
+func withReasoningText(body []byte, required bool) (_ []byte, placed bool) {
 	if !bodyHas(body, `"reasoning"`) && !bodyHas(body, `_call"`) &&
 		!bodyHas(body, `_output"`) {
-		return body
+		return body, false
+	}
+	talk, held := knownTalkIn(body, "input")
+	if held && !required && talk.textGiven() {
+		return body, false
 	}
 	var q map[string]json.RawMessage
 	if decodeJSONView(body, &q) != nil {
-		return body
+		return body, false
 	}
 	items, isList := inputList(q["input"])
 	if !isList {
-		return body
+		return body, false
 	}
 	changed := false
 	kinds := make([]stepKind, len(items))
 	for i, raw := range items {
-		var it struct {
-			Type    string  `json:"type"`
-			Role    string  `json:"role"`
-			Summary []rText `json:"summary"`
-			Content []rText `json:"content"`
-		}
-		if decodeJSONView(raw, &it) != nil {
-			continue
-		}
-		kinds[i] = stepKindOf(it.Type, it.Role)
-		if it.Type != "reasoning" ||
-			slices.ContainsFunc(it.Content, func(c rText) bool { return c.Type == "reasoning_text" && c.Text != "" }) {
-			continue
-		}
-		var b strings.Builder
-		for _, s := range it.Summary {
-			b.WriteString(s.Text)
-		}
-		if b.Len() == 0 {
-			b.WriteString(noReasoning)
-		}
-		var m map[string]json.RawMessage
-		if decodeJSONView(raw, &m) != nil {
-			continue
-		}
-		m["content"], _ = json.Marshal([]map[string]string{{"type": "reasoning_text", "text": b.String()}})
-		if nb, err := marshalJSON(m); err == nil {
-			items[i], changed = nb, true
+		if nb, kind, given := withItemText(raw, required); given {
+			items[i], kinds[i], changed = nb, kind, true
+		} else {
+			kinds[i] = kind
 		}
 	}
-	none, _ := json.Marshal(noReasoningItem())
-	if led, ok := reasonFirst(items, kinds, json.RawMessage(none)); ok {
-		items, changed = led, true
+	if required {
+		// a step that needs one leads with a reasoning item: DeepSeek
+		// refuses the request over a step without (#1592, #1822)
+		none, _ := json.Marshal(noReasoningItem())
+		if led, ok := reasonFirst(items, kinds, json.RawMessage(none)); ok {
+			placed = len(led) > len(items)
+			items, changed = led, true
+		}
 	}
 	if !changed {
-		return body
+		if held && !required {
+			talk.goneOver(&talk.known.texted, talk.first)
+		}
+		return body, false
 	}
 	q["input"], _ = marshalJSON(items)
 	nb, err := marshalJSON(q)
 	if err != nil {
-		return body
+		return body, false
 	}
-	return nb
+	return nb, placed
+}
+
+// withItemText is an item of an input with the text withReasoningText gives
+// it, when it gives it one, and, for a required step, what kind it is.
+func withItemText(raw json.RawMessage, required bool) (_ json.RawMessage, kind stepKind, given bool) {
+	if !required {
+		// only a reasoning item can change, and kinds are read for a
+		// required step alone: its type is read first, so no message's
+		// texts are decoded (copied) only to be passed over. A type
+		// that isn't a string fails both decodes
+		var t struct {
+			Type string `json:"type"`
+		}
+		if decodePart(raw, &t, shareRaw) != nil || t.Type != "reasoning" {
+			return nil, kind, false
+		}
+	}
+	var it struct {
+		Type    string  `json:"type"`
+		Role    string  `json:"role"`
+		Summary []rText `json:"summary"`
+		Content []rText `json:"content"`
+		Enc     string  `json:"encrypted_content"`
+	}
+	if decodePart(raw, &it, shareRaw) != nil {
+		return nil, kind, false
+	}
+	kind = stepKindOf(it.Type, it.Role)
+	if it.Type != "reasoning" ||
+		slices.ContainsFunc(it.Content, func(c rText) bool { return c.Type == "reasoning_text" && c.Text != "" }) {
+		return nil, kind, false
+	}
+	// the offer stops at an item that rides a seal: it replays to the
+	// upstream that sealed it as it came (#1445), and a summary beside
+	// a seal is no text of the conversation's own
+	if !required && it.Enc != "" {
+		return nil, kind, false
+	}
+	var b strings.Builder
+	for _, s := range it.Summary {
+		b.WriteString(s.Text)
+	}
+	if b.Len() == 0 {
+		if !required {
+			// an item with no text to give goes as it came: no
+			// placeholder is put in for an upstream that reads what
+			// it is given without refusing its absence
+			return nil, kind, false
+		}
+		b.WriteString(noReasoning)
+	}
+	var m map[string]json.RawMessage
+	if decodeJSONView(raw, &m) != nil {
+		return nil, kind, false
+	}
+	m["content"], _ = json.Marshal([]map[string]string{{"type": "reasoning_text", "text": b.String()}})
+	nb, err := marshalJSON(m)
+	return nb, kind, err == nil
 }
 
 // stepKind is what a Responses input item is to a step of the model's: its
@@ -1603,6 +1871,43 @@ func stepKindOf(typ, role string) stepKind {
 func noReasoningItem() map[string]any {
 	return map[string]any{"type": "reasoning", "summary": []any{},
 		"content": []map[string]any{{"type": "reasoning_text", "text": noReasoning}}}
+}
+
+// placedReasoningKey marks a Responses turn whose input withReasoningText
+// gave a step noReasoningItem to lead with. A turn magpie built itself
+// (rebuiltSocketInputKey) may hold them too, from buildResponses'
+// reasonFirst.
+type placedReasoningKey struct{}
+
+func withPlacedReasoning(ctx context.Context) context.Context {
+	return context.WithValue(ctx, placedReasoningKey{}, true)
+}
+
+func placedReasoning(ctx context.Context) bool {
+	placed, _ := ctx.Value(placedReasoningKey{}).(bool)
+	return placed
+}
+
+// noReasoningSum is noReasoningItem's digest as codexSocketItem has it.
+var noReasoningSum = sync.OnceValue(func() itemSum {
+	b, _ := json.Marshal(noReasoningItem())
+	sum, _ := codexSocketItem(b)
+	return sum
+})
+
+// placedNoReasoning says raw is noReasoningItem as magpie puts it ahead of
+// a step that has no reasoning of its own: no id, no seal, no summary, its
+// one text noReasoning. Neither the client nor the upstream wrote it, so a
+// turn that carries on from a reply of a call alone is matched against
+// that reply without it (#10684, ati121: an opencode-go reply of one
+// function_call, replayed as it came, sent 350 KB whole because "reasoning
+// is" next in the input where the reply had the call).
+func placedNoReasoning(raw []byte) bool {
+	if !bytes.Contains(raw, []byte(`"reasoning"`)) || topGet(raw, "id").Exists() {
+		return false
+	}
+	sum, ok := codexSocketItem(raw)
+	return ok && sum == noReasoningSum()
 }
 
 // reasonFirst has each step of the model's (a run of its reasoning, what it
@@ -1704,7 +2009,10 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	// gets it: OpenAI's and those in front of it read only their own
 	// sealed reasoning, and may refuse an item without it.
 	replay := replaysReasoning(model, host)
-	var input []any
+	// a second answer to one call is left out, as the Chat and Messages
+	// builds leave it (dropSecondAnswers)
+	ms := dropSecondAnswers(r.Messages)
+	slab, input := newRespSlab(ms)
 	// a deferred tool a result loaded goes in an additional_tools item
 	// after that result and the results beside it, once, where the
 	// upstream takes one (Request.LoadedInPlace, #2660)
@@ -1724,17 +2032,15 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 			loaded = nil
 		}
 	}
-	// a second answer to one call is left out, as the Chat and Messages
-	// builds leave it (dropSecondAnswers)
-	for _, m := range dropSecondAnswers(r.Messages) {
-		var content []map[string]any
+	for i := range ms {
+		m := &ms[i]
 		flushMsg := func() {
-			if len(content) == 0 {
+			content := slab.parts.made()
+			if content == nil {
 				return
 			}
 			flushLoaded()
-			input = append(input, map[string]any{"type": "message", "role": m.Role, "content": content})
-			content = nil
+			input = append(input, slab.items.one(respItem{kind: respMessage, name: m.Role, parts: content}))
 		}
 		for _, p := range m.Parts {
 			switch p.Kind {
@@ -1746,17 +2052,17 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 				if m.Role == "assistant" {
 					t = "output_text"
 				}
-				content = append(content, map[string]any{"type": t, "text": p.Text})
+				slab.parts.add(respPart{typ: t, text: p.Text})
 			case File:
 				if r.audioOn && isAudio(p) && p.Data != "" && m.Role == "user" {
 					// a sound, to a Codex account's model that hears
 					// one, in the shape Codex sends it (codex_audio.go)
-					content = append(content, map[string]any{"type": "input_audio", "audio_url": dataURL(p)})
+					slab.parts.add(respPart{media: map[string]any{"type": "input_audio", "audio_url": dataText(p)}})
 				} else if m.Role != "assistant" && p.MediaType == "application/pdf" && p.Data != "" {
 					// the file itself, in Responses' own tongue (#5452):
 					// file_data goes with a filename, and a PDF is the
 					// file every Responses model reads
-					content = append(content, map[string]any{"type": "input_file", "filename": "document.pdf", "file_data": "data:" + p.MediaType + ";base64," + p.Data})
+					slab.parts.add(respPart{media: map[string]any{"type": "input_file", "filename": "document.pdf", "file_data": dataText(p)}})
 				} else {
 					// a file only referenced (a Gemini fileUri, another
 					// host's file id) is told of: Responses' file_id is
@@ -1765,11 +2071,11 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 					if m.Role == "assistant" {
 						t = "output_text"
 					}
-					content = append(content, map[string]any{"type": t, "text": attachmentText(p)})
+					slab.parts.add(respPart{typ: t, text: attachmentText(p)})
 				}
 			case Image:
 				if m.Role != "assistant" {
-					content = append(content, map[string]any{"type": "input_image", "detail": responsesDetail(p.Detail), "image_url": dataURL(p)})
+					slab.parts.add(respPart{media: map[string]any{"type": "input_image", "detail": responsesDetail(p.Detail), "image_url": dataText(p)}})
 				}
 			case Thinking:
 				if !replay && sealedReasoning(p) {
@@ -1791,26 +2097,26 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 				if id == "" {
 					id = "call_" + newID()
 				}
-				input = append(input, map[string]any{"type": "function_call", "call_id": id, "name": p.Name, "arguments": argsString(p)})
+				// the arguments are read where the request holds them
+				input = append(input, slab.items.one(respItem{kind: respCall, name: p.Name, callID: id, text: bytesStr(argsOf(p))}))
 			case ToolResult:
 				flushMsg()
 				if p.Standalone != nil {
 					input = append(input, p.Standalone)
 					continue
 				}
-				var output any = p.Text
+				out := respItem{kind: respOutput, callID: p.CallID, text: p.Text}
 				if len(p.Images) > 0 {
 					// an output can be a list of text and images
-					var items []map[string]any
 					if strings.TrimSpace(p.Text) != "" {
-						items = append(items, map[string]any{"type": "input_text", "text": p.Text})
+						slab.parts.add(respPart{typ: "input_text", text: p.Text})
 					}
 					for _, im := range p.Images {
-						items = append(items, map[string]any{"type": "input_image", "detail": responsesDetail(im.Detail), "image_url": dataURL(im)})
+						slab.parts.add(respPart{media: map[string]any{"type": "input_image", "detail": responsesDetail(im.Detail), "image_url": dataText(im)}})
 					}
-					output = items
+					out.parts = slab.parts.made()
 				}
-				input = append(input, map[string]any{"type": "function_call_output", "call_id": p.CallID, "output": output})
+				input = append(input, slab.items.one(out))
 				for _, name := range p.Loads {
 					if t, ok := deferred[name]; ok && !placed[name] {
 						placed[name] = true
@@ -1832,6 +2138,8 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 				Role string `json:"role"`
 			}
 			switch v := it.(type) {
+			case *respItem:
+				k.Type, k.Role = v.typ(), v.role()
 			case map[string]any:
 				k.Type, _ = v["type"].(string)
 				k.Role, _ = v["role"].(string)
@@ -1841,9 +2149,6 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 			kinds[i] = stepKindOf(k.Type, k.Role)
 		}
 		input, _ = reasonFirst(input, kinds, any(noReasoningItem()))
-	}
-	if input == nil {
-		input = []any{}
 	}
 	out := map[string]any{"model": model, "input": input, "stream": r.Stream, "store": false}
 	if len(r.ClientMetadata) > 0 {
@@ -1912,11 +2217,13 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	// Output token replay's include is OpenAI's alone, as Codex sends it
 	// (forVendor): Copilot refuses it (echo_ts).
 	var include []string
+	asked := map[string]bool{}
 	for _, v := range r.Include {
-		if v == "" || slices.Contains(include, v) || (v == "reasoning.encrypted_content" && out["reasoning"] == nil) ||
+		if v == "" || asked[v] || (v == "reasoning.encrypted_content" && out["reasoning"] == nil) ||
 			v == outputReplay && host != "chatgpt.com" && host != "api.openai.com" || !includeTaken(host, v) {
 			continue
 		}
+		asked[v] = true
 		include = append(include, v)
 	}
 	if len(r.Tools) > 0 || r.WebSearch {
@@ -1960,19 +2267,23 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	if len(include) > 0 {
 		out["include"] = include
 	}
+	settled := toolsSettled(input) // before marshalBody lets the items go
 	b, _ := marshalBody(out, "input")
+	if settled {
+		return b
+	}
 	// an item a steer or a notice put inside a run of calls and results
 	// goes after the run, as a relayed request's does (joinToolRuns):
 	// a strict upstream reads the run as ended there and refuses the
 	// call's own answer "No tool output found for tool call <id>", every
 	// turn of the conversation after (#7975)
-	b = joinToolRuns(b)
-	// a call the client left unanswered (a turn it interrupted) gets its
-	// synthetic result, as buildChat's pairToolMessages and
+	//
+	// and a call the client left unanswered (a turn it interrupted) gets
+	// its synthetic result, as buildChat's pairToolMessages and
 	// buildAnthropic's pairToolBlocks give one: the Responses API refuses
 	// the lone call, "No tool output found for function call <id>", on
 	// every turn after it too (#2222)
-	return pairToolItems(b)
+	return mendToolItems(b, true, false)
 }
 
 // responsesTool is t as a Responses function tool. strict is said, as
@@ -2004,25 +2315,37 @@ type rUsage struct {
 	// MagpieDeferred: earlier calls of the turn, booked with this reply
 	// and told apart from input_tokens as billable usage that never counts
 	// toward context size (#9584)
-	MagpieDeferred *struct {
-		InputTokens      int `json:"input_tokens"`
-		OutputTokens     int `json:"output_tokens"`
-		CachedTokens     int `json:"cached_tokens"`
-		CacheWriteTokens int `json:"cache_write_tokens"`
-	} `json:"magpie_deferred,omitempty"`
+	MagpieDeferred *rCounts `json:"magpie_deferred,omitempty"`
+	// MagpieEstimated and MagpieCacheUnknown: as cUsage's. No plugin
+	// answers in Responses: another magpie says them (usage_marks.go)
+	MagpieEstimated    *rCounts `json:"magpie_estimated,omitempty"`
+	MagpieCacheUnknown bool     `json:"magpie_cache_unknown"`
+}
+
+// rCounts is cCounts in Responses' names.
+type rCounts struct {
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+}
+
+// usage is c as magpie counts, nil when it counts nothing.
+func (c *rCounts) usage() *Usage {
+	if c == nil {
+		return nil
+	}
+	return (&cCounts{PromptTokens: c.InputTokens, CompletionTokens: c.OutputTokens,
+		CachedTokens: c.CachedTokens, CacheWriteTokens: c.CacheWriteTokens}).usage()
 }
 
 // usage: input_tokens is the whole prompt, what was read from the cache and
 // what was written to it among it.
 func (u rUsage) usage() Usage {
 	d := u.InputTokensDetails
-	out := Usage{Input: max(u.InputTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: u.OutputTokens,
-		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota)}
-	if md := u.MagpieDeferred; md != nil && md.InputTokens+md.OutputTokens > 0 {
-		out.Deferred = &Usage{Input: max(md.InputTokens-md.CachedTokens-md.CacheWriteTokens, 0), Output: md.OutputTokens,
-			CacheRead: md.CachedTokens, CacheWrite: md.CacheWriteTokens}
-	}
-	return out
+	return Usage{Input: max(u.InputTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: u.OutputTokens,
+		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota),
+		Deferred: u.MagpieDeferred.usage(), Estimated: u.MagpieEstimated.usage(), cacheUnknown: u.MagpieCacheUnknown}
 }
 
 func (u Usage) responses() map[string]any {
@@ -2033,6 +2356,15 @@ func (u Usage) responses() map[string]any {
 	if d := u.Deferred; d != nil && d.prompt()+d.Output > 0 {
 		out["magpie_deferred"] = map[string]any{"input_tokens": d.prompt(), "output_tokens": d.Output,
 			"cached_tokens": d.CacheRead, "cache_write_tokens": d.CacheWrite}
+	}
+	if u.marked {
+		if e := u.Estimated.chatCounts(); e != nil {
+			out["magpie_estimated"] = &rCounts{InputTokens: e.PromptTokens, OutputTokens: e.CompletionTokens,
+				CachedTokens: e.CachedTokens, CacheWriteTokens: e.CacheWriteTokens}
+		}
+		if u.cacheUnknown {
+			out["magpie_cache_unknown"] = true
+		}
 	}
 	return out
 }
@@ -2054,12 +2386,17 @@ type responsesDecoder struct {
 	calling bool            // a function call is open
 	sent    strings.Builder // the open call's argument deltas given so far
 	held    string          // its deltas since they made whole JSON, not given yet
+	holds   growing         // where held is joined
 	whole   jsonWhole       // where its deltas stand in their JSON
 	full    string          // the open call's arguments as its done events give them
 	// waiting are the calls added but not given yet, in the order added;
 	// giving, while it lasts, is the call whose lines are being given
-	waiting []*rCall
+	waiting openList[*rCall]
 	giving  *rCall
+	// ready are those of them whose items ended while another was open,
+	// and waited is how many calls have waited
+	ready  []*rCall
+	waited int
 	// addedID is the id each reasoning item went out added by, by its
 	// output_index: an upstream whose ids change per event (Copilot's)
 	// does the same item done by another (#2974)
@@ -2069,28 +2406,54 @@ type responsesDecoder struct {
 	thought bool
 	// customs are the custom_tool_calls streaming, read as function calls
 	// (asFunctionCall)
-	customs []*customCall
+	customs openList[*customCall]
 	// given are the calls given the client, by "id:"+item id and
 	// "call:"+call_id: a call whose item is done with none of its events
 	// before is given then, once
 	given map[string]bool
+	// afterCall holds non-call completion events (sealed reasoning, search)
+	// that arrived while a function call was still open, so emitting them
+	// never closes the call before its remaining or held argument deltas
+	// arrive (#10996).
+	afterCall []Event
 	// gave: the client was given something (text, a call, a search);
 	// dropped and unknown are the output items it wasn't, a call it had
 	// to run and a kind magpie doesn't know (noteItem)
 	gave             bool
 	dropped, unknown []string
+	// what the deltas gave, for what a done item or the reply's last event
+	// says alone (responses_end.go): an event of any output item came; the
+	// messages and the reasoning given; a reasoning item is open
+	items           bool
+	texts, thoughts deltasGiven
+	thinkBegan      bool
 }
 
 // rCall is a function_call item added before its arguments came (#3985):
 // an upstream may add every call of a turn before any is argued, and a
 // start given then would close the call before it with none of its own.
 // Its lines are kept as they came and read when its own first arguments
-// or its item done arrives.
+// or its item done arrives. One added without a name waits until its done
+// events name it (#11235), since the client is told a call's name as it
+// starts.
 type rCall struct {
 	itemID string
+	callID string
 	index  int      // the output_index its events name
 	lines  []string // its added, argument and item done lines
 	ended  bool     // its output_item.done came
+	listed bool     // the reply's last event lists it (giveListed)
+	name   string   // the first name an event gave it; it waits for one
+	nth    int      // which of the reply's waiting calls it is
+	inOpen
+}
+
+func (c *rCall) keys() [3]foundBy {
+	k := [3]foundBy{keyOfPlace(int64(c.index))}
+	if c.itemID != "" {
+		k[1] = keyOfID(c.itemID)
+	}
+	return k
 }
 
 // waitingCall is the call waiting whose item an event names, by item_id
@@ -2101,21 +2464,15 @@ type rCall struct {
 // one as before, so a stream whose events name nothing still reads.
 func (d *responsesDecoder) waitingCall(itemID string, index *int) *rCall {
 	if itemID != "" {
-		for _, c := range d.waiting {
-			if c.itemID == itemID {
-				return c
-			}
+		if c := d.waiting.find(keyOfID(itemID)); c != nil {
+			return c
 		}
 	}
 	if index != nil {
-		for _, c := range d.waiting {
-			if c.index == *index {
-				return c
-			}
-		}
+		return d.waiting.find(keyOfPlace(int64(*index)))
 	}
-	if itemID == "" && index == nil && !d.calling && len(d.waiting) > 0 {
-		return d.waiting[0]
+	if itemID == "" && !d.calling {
+		return d.waiting.first()
 	}
 	return nil
 }
@@ -2125,7 +2482,7 @@ func (d *responsesDecoder) waitingCall(itemID string, index *int) *rCall {
 // done is then the open one, the rest of its arguments going on as they
 // come.
 func (d *responsesDecoder) give(c *rCall, emit func(Event)) error {
-	d.waiting = slices.DeleteFunc(d.waiting, func(w *rCall) bool { return w == c })
+	d.waiting.drop(c)
 	d.giving = c
 	defer func() { d.giving = nil }()
 	for _, line := range c.lines {
@@ -2140,15 +2497,22 @@ func (d *responsesDecoder) give(c *rCall, emit func(Event)) error {
 // one when the reply ends, else those whose items did while another call
 // was open.
 func (d *responsesDecoder) giveWaiting(all bool, emit func(Event)) error {
-	calls := slices.Clone(d.waiting)
-	slices.SortStableFunc(calls, func(a, b *rCall) int { return cmp.Compare(a.index, b.index) })
+	calls := d.ready
+	if all {
+		calls = d.waiting.all()
+	}
+	slices.SortFunc(calls, func(a, b *rCall) int {
+		return cmp.Or(cmp.Compare(a.index, b.index), cmp.Compare(a.nth, b.nth))
+	})
 	for _, c := range calls {
-		if all || c.ended {
-			if err := d.give(c, emit); err != nil {
-				return err
-			}
+		if c.gone {
+			continue // given as the rest of its arguments came
+		}
+		if err := d.give(c, emit); err != nil {
+			return err
 		}
 	}
+	d.ready = nil
 	if all {
 		d.endCall(emit) // the last one given may still be open
 	}
@@ -2159,7 +2523,7 @@ func (d *responsesDecoder) giveWaiting(all bool, emit func(Event)) error {
 // it the deltas are whole JSON, which the done events may yet replace.
 func (d *responsesDecoder) argsDelta(delta string, emit func(Event)) {
 	if d.whole.feed(delta) {
-		d.held += delta
+		d.held = d.holds.add(d.held, "", delta)
 		return
 	}
 	text := d.held + delta
@@ -2187,6 +2551,21 @@ func (d *responsesDecoder) endCall(emit func(Event)) {
 	if rest != "" {
 		emit(Event{Kind: KToolArgs, Text: rest})
 	}
+	if len(d.afterCall) > 0 {
+		pending := d.afterCall
+		d.afterCall = nil
+		for _, ev := range pending {
+			emit(ev)
+		}
+	}
+}
+
+func (d *responsesDecoder) emitAfterCall(ev Event, emit func(Event)) {
+	if d.calling {
+		d.afterCall = append(d.afterCall, ev)
+		return
+	}
+	emit(ev)
 }
 
 // jsonWhole follows a stream of JSON text, a piece at a time, for whether
@@ -2242,9 +2621,16 @@ func pickArgs(streamed, done string) string {
 }
 
 func (d *responsesDecoder) decode(data string, emit func(Event)) error {
+	// what is held is no event yet, so replyKept hasn't counted it
+	if max(d.waiting.n, d.customs.n, len(d.afterCall), len(d.addedID)) > placesMost {
+		return errPlacesTooMany()
+	}
+	if p, ok := pieceOf(data); ok {
+		return d.decodePiece(p, data, emit)
+	}
 	lines, ok := d.asFunctionCall(data)
 	if !ok {
-		return d.decodeEvent(data, emit)
+		return d.decodeWhole(data, emit)
 	}
 	for _, line := range lines {
 		if err := d.decodeEvent(line, emit); err != nil {
@@ -2273,6 +2659,14 @@ func (d *responsesDecoder) wasGiven(it rItem) bool {
 }
 
 func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
+	if p, ok := pieceOf(data); ok {
+		return d.decodePiece(p, data, emit)
+	}
+	return d.decodeWhole(data, emit)
+}
+
+// decodeWhole is decodeEvent of an event that isn't a piece pieceOf reads.
+func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 	var ev struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
@@ -2282,6 +2676,7 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 		OutputIndex *int   `json:"output_index"`
 		// function_call_arguments.done's
 		Arguments string `json:"arguments"`
+		Name      string `json:"name"`
 		Response  struct {
 			ID                string `json:"id"`
 			Model             string `json:"model"`
@@ -2318,24 +2713,30 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 			emit(Event{Kind: KStart, MsgID: ev.Response.ID, Model: ev.Response.Model})
 		}
 	case "response.output_item.added":
+		d.items = true
 		d.endCall(emit)
 		if ev.Item.Type == "function_call" {
 			if d.giving == nil {
 				// the call waits for its own arguments (#3985)
-				c := &rCall{itemID: ev.Item.ID, lines: []string{data}}
+				c := &rCall{itemID: ev.Item.ID, callID: ev.Item.CallID, name: ev.Item.Name, lines: []string{data}}
 				if ev.OutputIndex != nil {
 					c.index = *ev.OutputIndex
 				}
-				d.waiting = append(d.waiting, c)
+				d.waited++
+				c.nth = d.waited
+				d.waiting.add(c)
 				return nil
 			}
 			d.called, d.calling, d.gave = true, true, true
 			d.noteGiven(ev.Item)
-			emit(Event{Kind: KToolStart, ID: ev.Item.CallID, Name: ev.Item.Name})
+			emit(Event{Kind: KToolStart, ID: ev.Item.CallID, Name: cmp.Or(ev.Item.Name, d.giving.name)})
+		}
+		if ev.Item.Type == "message" {
+			d.texts.since = false
 		}
 		if ev.Item.Type == "reasoning" {
 			// an item of its own, by the id the upstream gave it (#1445)
-			d.thought = false
+			d.thought, d.thinkBegan, d.thoughts.since = false, true, false
 			emit(Event{Kind: KThinkStart, ID: ev.Item.ID})
 			if d.addedID == nil {
 				d.addedID = map[int]string{}
@@ -2344,10 +2745,6 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				d.addedID[*ev.OutputIndex] = ev.Item.ID
 			}
 		}
-	case "response.output_text.delta":
-		d.endCall(emit)
-		d.gave = d.gave || ev.Delta != ""
-		emit(Event{Kind: KText, Text: ev.Delta})
 	case "response.reasoning_summary_part.added":
 		// a summary comes in parts, each a heading and its paragraph; a
 		// client given them as one text is given them apart, as the
@@ -2357,31 +2754,19 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 			d.thought = false
 			emit(Event{Kind: KThink, Text: "\n\n"})
 		}
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		d.endCall(emit)
-		if ev.Delta != "" && ev.Type == "response.reasoning_summary_text.delta" {
-			d.thought = true
+	case "response.output_text.delta", "response.function_call_arguments.delta",
+		"response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+		"response.reasoning.delta", "response.reasoning_summary.delta":
+		p := replyPiece{typ: ev.Type, delta: ev.Delta, itemID: ev.ItemID}
+		if ev.OutputIndex != nil {
+			p.index, p.placed = *ev.OutputIndex, true
 		}
-		emit(Event{Kind: KThink, Text: ev.Delta})
-	case "response.function_call_arguments.delta":
-		if d.giving == nil {
-			if c := d.waitingCall(ev.ItemID, ev.OutputIndex); c != nil {
-				c.lines = append(c.lines, data)
-				if d.calling {
-					return nil // the open call keeps its own; this one waits its turn
-				}
-				return d.give(c, emit)
-			}
-		}
-		if d.calling {
-			d.argsDelta(ev.Delta, emit)
-		} else {
-			emit(Event{Kind: KToolArgs, Text: ev.Delta})
-		}
+		return d.decodePiece(p, data, emit)
 	case "response.function_call_arguments.done":
 		if d.giving == nil {
 			if c := d.waitingCall(ev.ItemID, ev.OutputIndex); c != nil {
 				c.lines = append(c.lines, data)
+				c.name = cmp.Or(c.name, ev.Name)
 				return nil
 			}
 		}
@@ -2389,11 +2774,16 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 			d.full = ev.Arguments
 		}
 	case "response.output_item.done":
+		d.items = true
 		d.noteItem(ev.Item.Type)
 		if ev.Item.Type == "function_call" {
 			if d.giving == nil {
 				if c := d.waitingCall(ev.Item.ID, ev.OutputIndex); c != nil {
 					c.lines = append(c.lines, data)
+					c.name = cmp.Or(c.name, ev.Item.Name)
+					if !c.ended && d.calling {
+						d.ready = append(d.ready, c)
+					}
 					c.ended = true
 					if d.calling {
 						return nil // it goes when the open call is done with its own
@@ -2426,6 +2816,7 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 			}
 			return nil
 		}
+		d.giveDone(ev.Item, ev.OutputIndex, emit)
 		if ev.Item.Type == "reasoning" && ev.Item.EncryptedContent != "" {
 			// sealed: the item as the upstream wrote it, for a Responses
 			// client and for its next request (#1445). An encoder knows
@@ -2440,7 +2831,7 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				Item json.RawMessage `json:"item"`
 			}
 			if decodeJSON([]byte(data), &whole) == nil && len(whole.Item) > 0 {
-				emit(Event{Kind: KSealed, Name: sealResponses, ID: ev.Item.ID, Text: string(whole.Item)})
+				d.emitAfterCall(Event{Kind: KSealed, Name: sealResponses, ID: ev.Item.ID, Text: string(whole.Item)}, emit)
 			}
 		}
 		if a := ev.Item.Action; ev.Item.Type == "web_search_call" && a != nil && a.Query != "" {
@@ -2451,7 +2842,7 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				}
 			}
 			d.gave = true
-			emit(Event{Kind: KSearch, Text: a.Query, Hits: hits})
+			d.emitAfterCall(Event{Kind: KSearch, Text: a.Query, Hits: hits}, emit)
 		}
 	case "response.completed", "response.incomplete", "response.failed":
 		d.endCall(emit)
@@ -2471,11 +2862,15 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				// its code and words, not its message alone (#9421)
 				status = eventStatus(data)
 			}
-			emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said,
-				Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+			emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(msg, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+				Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
 			return nil
 		}
-		// the reply ends: every call still waiting goes before its stop
+		// what only this event lists, then, as the reply ends, every call
+		// still waiting before its stop
+		if err := d.giveListed(data, ev.Response.Output, ev.Type == "response.completed" && ev.Response.Status != "incomplete", emit); err != nil {
+			return err
+		}
 		if err := d.giveWaiting(true, emit); err != nil {
 			return err
 		}
@@ -2492,14 +2887,7 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				stop = "filter"
 			}
 		} else if d.called {
-			// the ChatGPT backend's completed response lists no output
-			stop = "tool"
-		} else {
-			for _, it := range ev.Response.Output {
-				if it.Type == "function_call" || it.Type == "custom_tool_call" || it.Type == "tool_search_call" {
-					stop = "tool"
-				}
-			}
+			stop = "tool" // every call the reply made was given, one listed here alone included
 		}
 		emit(Event{Kind: KStop, Stop: stop})
 		u := ev.Response.Usage.usage()
@@ -2521,8 +2909,52 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 		if status == 0 {
 			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said,
-			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+		emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(msg, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
+	}
+	return nil
+}
+
+// decodePiece reads one piece of a reply's text, reasoning or arguments.
+// p.delta is kept with what it is said in; data and p's item id are the
+// caller's, copied where they are kept.
+func (d *responsesDecoder) decodePiece(p replyPiece, data string, emit func(Event)) error {
+	switch p.typ {
+	case "response.output_text.delta":
+		d.endCall(emit)
+		d.items = true
+		if p.delta != "" {
+			d.gave = true
+			d.texts.delta(p.itemID, p.at())
+		}
+		emit(Event{Kind: KText, Text: p.delta})
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+		"response.reasoning.delta", "response.reasoning_summary.delta":
+		d.endCall(emit)
+		if p.delta != "" && (p.typ == "response.reasoning_summary_text.delta" || p.typ == "response.reasoning_summary.delta") {
+			d.thought = true
+		}
+		d.items = true
+		if p.delta != "" {
+			d.thoughts.delta(p.itemID, p.at())
+		}
+		emit(Event{Kind: KThink, Text: p.delta})
+	case "response.function_call_arguments.delta":
+		d.items = true
+		if d.giving == nil {
+			if c := d.waitingCall(p.itemID, p.at()); c != nil {
+				c.lines = append(c.lines, strings.Clone(data))
+				if d.calling || c.name == "" {
+					return nil // the open call keeps its own; this one waits its turn, or its name
+				}
+				return d.give(c, emit)
+			}
+		}
+		if d.calling {
+			d.argsDelta(p.delta, emit)
+		} else {
+			emit(Event{Kind: KToolArgs, Text: p.delta})
+		}
 	}
 	return nil
 }
@@ -2607,6 +3039,7 @@ type responsesEncoder struct {
 	output []any
 	col    collector
 	named  map[string]nsTool // the request's namespaced tools
+	marked bool              // Request.marked
 	// call is the open function_call item's id and name, kept here: the
 	// collector's last part isn't it once a hidden thinking block (signed
 	// with no text, or redacted) has come after the call (#1786)
@@ -3042,6 +3475,7 @@ func (e *responsesEncoder) finish() {
 	}
 	e.closeItem()
 	status, typ := "completed", "response.completed"
+	res.Usage.marked = e.marked
 	extra := map[string]any{"usage": res.Usage.responses(), "incomplete_details": nil}
 	if res.Stop == "length" || res.Stop == "filter" {
 		status, typ = "incomplete", "response.incomplete"
@@ -3055,7 +3489,7 @@ func (e *responsesEncoder) finish() {
 		e.release(phaseFinal)
 	}
 	e.release("")
-	for range res.Usage.searches - e.searches {
+	for range res.Usage.untold(e.searches) {
 		e.item++
 		item := map[string]any{"id": "ws_" + newID(), "type": "web_search_call", "status": "completed"}
 		e.send("response.output_item.added", map[string]any{"output_index": e.item, "item": item})
@@ -3064,6 +3498,19 @@ func (e *responsesEncoder) finish() {
 		e.output = append(e.output, item)
 	}
 	e.send(typ, map[string]any{"response": e.response(status, extra)})
+}
+
+// searchItemsMost is the most web_search_call items a reply is given for
+// searches that only its usage told of. The number is the vendor's word: a
+// reply of a few bytes that counted two billion searches had an item, and
+// three events of a stream, made and kept for each, until magpie had no
+// memory left.
+const searchItemsMost = 200
+
+// untold is how many web_search_call items a Responses reply is still given
+// for the searches u counts, told of them already.
+func (u Usage) untold(told int) int {
+	return min(u.searches-told, searchItemsMost)
 }
 
 // responsesSearchItem keeps a completed search in both Responses reply forms.
@@ -3090,7 +3537,7 @@ func renderResponses(res Result, model string, named map[string]nsTool) []byte {
 			already++
 		}
 	}
-	for range res.Usage.searches - already {
+	for range res.Usage.untold(already) {
 		output = append(output, map[string]any{"id": "ws_" + newID(), "type": "web_search_call", "status": "completed"})
 	}
 	for _, p := range res.Parts {
@@ -3169,10 +3616,10 @@ func isCollaborationMode(p Part) bool {
 }
 
 // latestModeInSystem is system with each collaboration mode block lifted
-// into it (sysModes) saying the conversation's latest mode instead. The
-// system prompt is the history's first developer messages, so it holds
-// the mode the thread started in or was compacted in, and a switch made
-// after a reply goes in its turn as a reminder: the system prompt said
+// into it (sysModes, where each is) saying the conversation's latest mode
+// instead. The system prompt is the history's first developer messages, so
+// it holds the mode the thread started in or was compacted in, and a switch
+// made after a reply goes in its turn as a reminder: the system prompt said
 // Plan mode "until a developer message explicitly ends it", and the
 // Default switch a user turn carried did not end it, so the model kept
 // planning on every turn (#6835 after a compaction in Plan mode, through
@@ -3180,11 +3627,28 @@ func isCollaborationMode(p Part) bool {
 // changes when the mode does (a new run for the Claude subscription, a
 // cache write anew), not on every turn. Codex's words are kept; only which
 // of its blocks the prompt carries is the latest.
-func latestModeInSystem(system string, sysModes []string, mode string) string {
+//
+// The mode is said again for as long as that adds up to modesMost, and a
+// block past it is left out: a request of 202 KB, 1,500 blocks before a mode
+// of 60 KB, went on as 90 MB.
+func latestModeInSystem(system string, sysModes [][2]int, mode string) string {
+	if !slices.ContainsFunc(sysModes, func(m [2]int) bool { return system[m[0]:m[1]] != mode }) {
+		return system
+	}
+	var b strings.Builder
+	from, said := 0, 0
 	for _, m := range sysModes {
-		if m != mode {
-			system = strings.ReplaceAll(system, m, mode)
+		b.WriteString(system[from:m[0]])
+		from = m[1]
+		if said == 0 || said+len(mode) <= modesMost {
+			b.WriteString(mode)
+			said += len(mode)
 		}
 	}
-	return system
+	b.WriteString(system[from:])
+	return b.String()
 }
+
+// modesMost is how many bytes of a system prompt say the collaboration mode
+// (a Codex mode is a few KB; one thread's prompt said it 4 times).
+const modesMost = 1 << 20

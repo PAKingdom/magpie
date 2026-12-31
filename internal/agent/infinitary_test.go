@@ -3,8 +3,10 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -12,13 +14,15 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
 
 // Infinitary (#8465) reaches the gateway as a Custom API connection, and
 // its requests carry no User-Agent (node:http, customApiTransport.ts), so
-// it is known by the key it is given, magpie-infinitary, which the gateway
-// reads as the id after "magpie-", or by its address,
+// it is known by the key it is given (gateway.AppKey, or magpie-infinitary,
+// the one before it), which the gateway reads as the token
+// magpie-infinitary, the id after "magpie-", or by its address,
 // <gateway>/agent/infinitary/v1. Since jinpwng asked on X it is an agent
 // row too: magpie writes a connection file of its own (infinitary.go),
 // and stays a client the gateway names.
@@ -132,6 +136,13 @@ func infinitaryFormat(t *testing.T, raw []byte) (baseURL string, ids []string) {
 			if m["reasoning"] != true {
 				t.Errorf("%s: a level map with no reasoning goes unused", id)
 			}
+			// withHonestReasoning (src/core/pi/modelRuntime.ts at
+			// v0.8.20-alpha.235) reads a map with no level as no
+			// reasoning, and customStatedCapabilities refuses the
+			// connection whole on Approve
+			if !slices.ContainsFunc(slices.Collect(maps.Values(lv)), func(v any) bool { _, ok := v.(string); return ok }) {
+				t.Errorf("%s: reasoning with no level in %v: the connection is refused on Approve", id, lv)
+			}
 			for l, v := range lv {
 				if !slices.Contains([]string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}, l) {
 					t.Errorf("%s: level %q", id, l)
@@ -141,6 +152,7 @@ func infinitaryFormat(t *testing.T, raw []byte) (baseURL string, ids []string) {
 				}
 			}
 		}
+		infinitaryRetention(t, api, id, m)
 		if c, ok := m["cost"].(map[string]any); ok {
 			for k, v := range c {
 				if n, ok := v.(float64); !slices.Contains([]string{"input", "output", "cacheRead", "cacheWrite"}, k) || !ok || n < 0 || n > 1_000_000 {
@@ -150,6 +162,56 @@ func infinitaryFormat(t *testing.T, raw []byte) (baseURL string, ids []string) {
 		}
 	}
 	return baseURL, ids
+}
+
+// infinitaryRetention checks model m's own infinitary keys on api as
+// Infinitary's reader and Approve take them (src/core/pi/customApiFile.ts,
+// customApiAccounts.ts capabilitiesOf, customApiModels.ts
+// customStatedCapabilities, src/shared/customApi.ts, at
+// v0.8.20-alpha.235): a key other than cacheRetention, reasoningProfile
+// and compaction is listed as not used, a retention other than none, short
+// and long refuses the connection, and so, on Approve, does one the model
+// isn't offered. With no profile, a model the file says reasons is offered
+// none and short, but none alone on Chat; one that doesn't, short on
+// Messages alone. Left out, it is short on Messages, none elsewhere.
+func infinitaryRetention(t *testing.T, api, id string, m map[string]any) {
+	t.Helper()
+	own := map[string]any{}
+	if v, ok := m["infinitary"]; ok {
+		if own, ok = v.(map[string]any); !ok {
+			t.Errorf("%s: infinitary %v", id, v)
+		}
+	}
+	for k := range own {
+		if !slices.Contains([]string{"cacheRetention", "reasoningProfile", "compaction"}, k) {
+			t.Errorf("%s: infinitary.%s, which Infinitary lists as not used", id, k)
+		}
+	}
+	if p, ok := own["reasoningProfile"]; ok {
+		// its ids are that computer's Pi catalog's (infinitaryCache)
+		t.Errorf("%s: reasoningProfile %v, which refuses the connection where that Infinitary's catalog lacks it", id, p)
+	}
+	retention := "none"
+	if api == "anthropic-messages" {
+		retention = "short"
+	}
+	if v, ok := own["cacheRetention"]; ok {
+		s, _ := v.(string)
+		if !slices.Contains([]string{"none", "short", "long"}, s) {
+			t.Errorf("%s: cacheRetention %v refuses the connection", id, v)
+		}
+		retention = s
+	}
+	offered := []string{"none"}
+	switch {
+	case m["reasoning"] == true && api != "openai-completions":
+		offered = append(offered, "short")
+	case m["reasoning"] != true && api == "anthropic-messages":
+		offered = append(offered, "short")
+	}
+	if !slices.Contains(offered, retention) {
+		t.Errorf("%s on %s: cacheRetention %s, where %v are offered: Approve refuses the connection", id, api, retention, offered)
+	}
 }
 
 // Connect writes magpie's connection into a file of magpie's own, which
@@ -214,9 +276,8 @@ func TestInfinitaryConnectionFile(t *testing.T) {
 	if strings.Contains(readFile(path), gateway.Token) && strings.Contains(readFile(path), "apiKey") {
 		t.Error("the file carries a key")
 	}
-	where, key := a.ChosenIn()
-	if where != "Settings › Intelligence › Connection file" || key != gateway.TokenFor("infinitary") {
-		t.Errorf("ChosenIn = %q, %q", where, key)
+	if c := a.ChosenIn(); c.Where != "Settings › Intelligence › Connection file" || c.Key == "" || c.Err != nil || strings.Contains(readFile(path), c.Key) {
+		t.Errorf("ChosenIn = %+v", c)
 	}
 
 	// a model magpie adds is in the file on the next sync
@@ -251,6 +312,209 @@ func TestInfinitaryConnectionFile(t *testing.T) {
 	}
 	if after := snapshot(t, data); !maps2Equal(before, after) {
 		t.Errorf("Infinitary's own folder changed:\nbefore %v\nafter  %v", before, after)
+	}
+}
+
+// Infinitary refuses a whole reply with its connection's key anywhere in it
+// (echoes, src/core/pi/customApiTransport.ts at c6e78e76da), so the key it
+// is given can't be a word a reply may have: jinpwng's agent worked in
+// runbooks/magpie-infinitary-models with the key magpie-infinitary, and
+// every reply naming a file there was thrown away (#11235). Nor one of the
+// words magpie itself writes for it, which an agent asked about its own
+// setup reads back.
+func TestInfinitaryKeyIsNoWordOfAReply(t *testing.T) {
+	home := syncHome(t)
+	a := infinitary(home, filepath.Join(home, ".config"))
+	if err := a.Field("provider").Set(magpieID); err != nil {
+		t.Fatal(err)
+	}
+	k := a.ChosenIn().Key
+	for name, reply := range map[string]string{
+		"the reporter's folder":    "{\"path\":\"/Users/u/work/runbooks/magpie-infinitary-models/README.md\"}",
+		"magpie's connection file": a.Path + "\n" + readFile(a.Path),
+		"magpie's address":         gateway.AgentURL(gateway.URL(), "infinitary") + "/v1",
+		"magpie by name":           "magpie, magpie-infinitary, Magpie and Infinitary",
+	} {
+		if strings.Contains(reply, k) {
+			t.Errorf("the key %q is in a reply with %s: %s", k, name, reply)
+		}
+	}
+	// what Infinitary's form takes: printable ASCII with no space at an end
+	for _, c := range k {
+		if c <= ' ' || c > '~' {
+			t.Errorf("Infinitary's form refuses the key: %q", k)
+		}
+	}
+}
+
+// Every app whose key the user pastes in it (ChosenIn) has one made for it,
+// and no other agent has.
+func TestAppKeyForEveryPastedKey(t *testing.T) {
+	syncHome(t)
+	n := 0
+	for _, a := range All() {
+		if a.ChosenIn != nil {
+			n++
+		}
+		if has := gateway.HasAppKey(a.ID); has != (a.ChosenIn != nil) {
+			t.Errorf("%s: a key of its own %v, pasted by the user %v (gateway's appKeyAgents)", a.ID, has, a.ChosenIn != nil)
+		}
+		if a.ChosenIn != nil && a.Left == nil {
+			t.Errorf("%s: its key isn't ended by the user's Disconnect", a.ID)
+		}
+	}
+	if n == 0 {
+		t.Fatal("no agent has a key pasted")
+	}
+}
+
+// The user's own Disconnect ends the pasted key, and connecting again gives
+// a new one. A pause's or a quit's Disconnect, which connects it again
+// after, keeps it, as do a sync and a key asked on this computer: it is
+// still the one in the app.
+func TestInfinitaryKeyEndsWithTheUsersDisconnect(t *testing.T) {
+	home := syncHome(t)
+	a := infinitary(home, filepath.Join(home, ".config"))
+	f := a.Field("provider")
+	if err := f.Set(magpieID); err != nil {
+		t.Fatal(err)
+	}
+	k := a.ChosenIn().Key
+	if err := a.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Set(magpieID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if now := a.ChosenIn().Key; now != k {
+		t.Fatalf("after a pause %q, was %q", now, k)
+	}
+	if gateway.LocalKey() == "" {
+		t.Fatal("no local key")
+	}
+	for _, on := range []bool{true, false} {
+		if err := settings.SetLocalKey(on); err != nil {
+			t.Fatal(err)
+		}
+		if now := a.ChosenIn().Key; now != k {
+			t.Fatalf("a key asked here %v: %q, was %q", on, now, k)
+		}
+	}
+	if err := a.Leave(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Set(magpieID); err != nil {
+		t.Fatal(err)
+	}
+	if now := a.ChosenIn(); now.Err != nil || now.Key == "" || now.Key == k {
+		t.Fatalf("after the user's Disconnect: %+v, was %q", now, k)
+	}
+}
+
+// While Infinitary still sends a word it was given before, its new key is
+// given with what the old one does, by name: nobody would guess why a key
+// turns up in a reply. The new key is never in the line.
+func TestInfinitaryOldKeyIsSaid(t *testing.T) {
+	home := syncHome(t)
+	a := infinitary(home, filepath.Join(home, ".config"))
+	if err := a.Field("provider").Set(magpieID); err != nil {
+		t.Fatal(err)
+	}
+	if c := a.ChosenIn(); c.Old || c.Say != "" {
+		t.Fatalf("before any request: %+v", c)
+	}
+	for _, word := range []string{"magpie-infinitary", "magpie"} {
+		writeFile(t, filepath.Join(settings.Dir(), "app-key-infinitary-old"), word+"\n")
+		c := a.ChosenIn()
+		if !c.Old || c.Key == "" || c.Say != oldKeyNotice.say("key", word, "agent", "Infinitary") {
+			t.Fatalf("with its old key %s: %+v", word, c)
+		}
+		if !strings.Contains(c.Say, " "+word+":") || strings.Contains(c.Say, c.Key) {
+			t.Fatalf("the line doesn't name the old key, or has the new one: %q", c.Say)
+		}
+	}
+}
+
+// A key file that can't be read is said, with where it is, and no key is
+// given in its place.
+func TestInfinitaryKeyUnreadIsSaid(t *testing.T) {
+	home := syncHome(t)
+	a := infinitary(home, filepath.Join(home, ".config"))
+	if err := a.Field("provider").Set(magpieID); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(settings.Dir(), "app-key-infinitary")
+	writeFile(t, file, "not a key")
+	if c := a.ChosenIn(); c.Key != "" || c.Err == nil || !strings.Contains(c.Err.Error(), file) ||
+		c.Say != unreadKeyNotice.say("agent", "Infinitary", "error", c.Err.Error()) {
+		t.Fatalf("ChosenIn = %+v", c)
+	}
+	if readFile(file) != "not a key" {
+		t.Fatalf("written over: %q", readFile(file))
+	}
+}
+
+// The line over a key that can't be read says to disconnect and connect
+// again for a new one, and that is what it gives, whatever is in the key's
+// place. What was in a folder there is still on the disk.
+func TestInfinitaryUnreadKeyEndsWithADisconnect(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		put  func(t *testing.T, file string)
+	}{
+		{"a file no one may read", func(t *testing.T, file string) {
+			if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+				t.Skip("a file's mode keeps no one out here")
+			}
+			writeFile(t, file, "local-x\n")
+			if err := os.Chmod(file, 0); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"another file", func(t *testing.T, file string) { writeFile(t, file, "not a key") }},
+		{"an empty folder", func(t *testing.T, file string) {
+			if err := os.MkdirAll(file, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a folder with a file in it", func(t *testing.T, file string) { writeFile(t, filepath.Join(file, "mine.txt"), "kept") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home := syncHome(t)
+			a := infinitary(home, filepath.Join(home, ".config"))
+			f := a.Field("provider")
+			if err := f.Set(magpieID); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(settings.Dir(), "app-key-infinitary")
+			os.Remove(file)
+			c.put(t, file)
+			if got := a.ChosenIn(); got.Err == nil || got.Key != "" || got.Say == "" {
+				t.Fatalf("before: %+v", got)
+			}
+			if err := a.Leave(); err != nil {
+				t.Fatalf("the Disconnect: %v", err)
+			}
+			if err := f.Set(magpieID); err != nil {
+				t.Fatal(err)
+			}
+			got := a.ChosenIn()
+			if got.Err != nil || got.Say != "" || !strings.HasPrefix(got.Key, "local-") {
+				t.Fatalf("connected again: %+v", got)
+			}
+			if again := a.ChosenIn(); again.Key != got.Key {
+				t.Fatalf("not kept: %q, then %q", got.Key, again.Key)
+			}
+			if c.name == "a folder with a file in it" {
+				l, _ := filepath.Glob(file + "-aside-*/mine.txt")
+				if len(l) != 1 || readFile(l[0]) != "kept" {
+					t.Fatalf("what the folder held is gone: %v", l)
+				}
+			}
+		})
 	}
 }
 
@@ -375,6 +639,51 @@ func TestInfinitaryProtocolPicked(t *testing.T) {
 	}
 }
 
+// The file asks Infinitary for the prompt cache wherever it takes it for a
+// model with no reasoningProfile (Arobotmaster, #10853): on Responses for
+// a model that reasons, which has Pi send the session's prompt_cache_key,
+// and on Messages, Pi's default there already. On Chat, and on Responses
+// for a model that doesn't reason, short would refuse the connection on
+// Approve, so it is left at Infinitary's none (infinitaryRetention holds
+// each file to that).
+func TestInfinitaryPromptCache(t *testing.T) {
+	home := syncHome(t)
+	protoCatalog(t)
+	if err := provider.Save(provider.Provider{ID: "plain", Name: "Plain", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"no-think"}}); err != nil {
+		t.Fatal(err)
+	}
+	a := infinitary(home, filepath.Join(home, ".config"))
+	if err := a.Field("provider").Set(magpieID); err != nil {
+		t.Fatal(err)
+	}
+	cache := func(m map[string]any) any {
+		own, _ := m["infinitary"].(map[string]any)
+		return own["cacheRetention"]
+	}
+	for _, c := range []struct {
+		api           string
+		thinks, plain any
+	}{
+		{"openai-completions", nil, nil},
+		{"openai-responses", "short", nil},
+		{"anthropic-messages", "short", "short"},
+	} {
+		if err := a.Field("protocol").Set(c.api); err != nil {
+			t.Fatal(err)
+		}
+		_, api, ms := infinitaryFileProvider(t, a.Path)
+		if api != c.api || ms["pr/gpt-6.1"] == nil || ms["plain/no-think"] == nil {
+			t.Fatalf("%s: %s", c.api, readFile(a.Path))
+		}
+		if got := cache(ms["pr/gpt-6.1"]); got != c.thinks || ms["pr/gpt-6.1"]["reasoning"] != true {
+			t.Errorf("%s: a model that reasons caches %v, want %v", c.api, got, c.thinks)
+		}
+		if got := cache(ms["plain/no-think"]); got != c.plain || ms["plain/no-think"]["reasoning"] == true {
+			t.Errorf("%s: a model that doesn't reason caches %v, want %v", c.api, got, c.plain)
+		}
+	}
+}
+
 // Infinitary refuses a connection of more than 100 models whole, so the
 // file lists the first 100 of the models picked for it.
 func TestInfinitaryHundredModels(t *testing.T) {
@@ -400,21 +709,29 @@ func TestInfinitaryHundredModels(t *testing.T) {
 // that isn't a whole number over 0 is never written.
 func TestInfinitaryModelEntry(t *testing.T) {
 	levels := map[string]any{"off": nil, "low": "low", "high": "high"}
-	got := infinitaryModel(map[string]any{"id": "a", "name": "A", "reasoning": true, "thinkingLevelMap": levels, "contextWindow": 200000, "maxTokens": 32000, "api": "anthropic-messages", "baseUrl": "x", "compat": map[string]any{}})
+	got := infinitaryModel(map[string]any{"id": "a", "name": "A", "reasoning": true, "thinkingLevelMap": levels, "contextWindow": 200000, "maxTokens": 32000, "api": "anthropic-messages", "baseUrl": "x", "compat": map[string]any{}}, openCodeChat)
 	want := map[string]any{"id": "a", "name": "A", "reasoning": true, "thinkingLevelMap": levels, "contextWindow": 200000, "maxTokens": 32000}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("thinking model: %v", got)
 	}
 	// compat: what Infinitary reads beside reasoning, nothing else
-	got = infinitaryModel(map[string]any{"id": "a", "reasoning": true, "contextWindow": 1, "maxTokens": 1, "compat": map[string]any{"forceAdaptiveThinking": true, "supportsStrictMode": true}})
+	got = infinitaryModel(map[string]any{"id": "a", "reasoning": true, "contextWindow": 1, "maxTokens": 1, "compat": map[string]any{"forceAdaptiveThinking": true, "supportsStrictMode": true}}, openCodeChat)
 	if fmt.Sprint(got["compat"]) != "map[forceAdaptiveThinking:true]" {
 		t.Errorf("compat %v", got["compat"])
 	}
-	got = infinitaryModel(map[string]any{"id": "a", "reasoning": true, "contextWindow": 1, "maxTokens": 1, "compat": map[string]any{"supportsStrictMode": true}})
+	got = infinitaryModel(map[string]any{"id": "a", "reasoning": true, "contextWindow": 1, "maxTokens": 1, "compat": map[string]any{"supportsStrictMode": true}}, openCodeChat)
 	if _, ok := got["compat"]; ok {
 		t.Errorf("compat with nothing Infinitary reads: %v", got)
 	}
-	got = infinitaryModel(map[string]any{"id": "b", "reasoning": false, "thinkingLevelMap": levels, "contextWindow": 0, "compat": map[string]any{"forceAdaptiveThinking": true}})
+	// a model that thinks at levels none of Pi's name: no map, as one
+	// with no levels magpie knows
+	got = infinitaryModel(map[string]any{"id": "a", "reasoning": true, "contextWindow": 1, "maxTokens": 1, "thinkingLevelMap": piThinkingLevels([]string{"auto"}, false)}, openCodeChat)
+	if _, ok := got["thinkingLevelMap"]; ok || got["reasoning"] != true {
+		t.Errorf("levels Pi has no name for: %v", got)
+	}
+	b, _ := json.Marshal(map[string]any{"name": "magpie", "baseUrl": "x", "api": "openai-completions", "models": []any{got}})
+	infinitaryFormat(t, b)
+	got = infinitaryModel(map[string]any{"id": "b", "reasoning": false, "thinkingLevelMap": levels, "contextWindow": 0, "compat": map[string]any{"forceAdaptiveThinking": true}}, openCodeChat)
 	if _, ok := got["thinkingLevelMap"]; ok {
 		t.Errorf("a level map without reasoning: %v", got)
 	}
@@ -427,7 +744,7 @@ func TestInfinitaryModelEntry(t *testing.T) {
 	if n, _ := got["maxTokens"].(int); n <= 0 || n > got["contextWindow"].(int) {
 		t.Errorf("output %v", got["maxTokens"])
 	}
-	b, _ := json.Marshal(map[string]any{"name": "magpie", "baseUrl": "http://127.0.0.1:1/agent/infinitary/v1", "api": "openai-completions", "models": []any{got, infinitaryModel(map[string]any{"id": "a", "reasoning": true, "thinkingLevelMap": levels, "contextWindow": 1, "maxTokens": 1})}})
+	b, _ = json.Marshal(map[string]any{"name": "magpie", "baseUrl": "http://127.0.0.1:1/agent/infinitary/v1", "api": "openai-completions", "models": []any{got, infinitaryModel(map[string]any{"id": "a", "reasoning": true, "thinkingLevelMap": levels, "contextWindow": 1, "maxTokens": 1}, openCodeChat)}})
 	infinitaryFormat(t, b)
 }
 

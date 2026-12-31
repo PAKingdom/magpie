@@ -172,6 +172,16 @@ func TestVideoGenCheckedAndKept(t *testing.T) {
 	if got := settings.Load().VideoGen; got != "" {
 		t.Fatalf("Automatic left videoGen %q", got)
 	}
+	// Off, as Image generation has (amuwall on X), kept by another row's save
+	if _, _, err := Apply([]byte(`{"videoGen":"off"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Apply([]byte(`{"theme":"light"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := settings.Load().VideoGen; got != "off" {
+		t.Fatalf("videoGen %q after Off", got)
+	}
 }
 
 func minus(a, b []string) []string {
@@ -553,6 +563,22 @@ func TestCardHideKeptUnlessSent(t *testing.T) {
 	}
 }
 
+// The Usage cards' columns (VIDDsys39 on X): a save that doesn't send
+// cardColumns keeps the number, and one that sends 0 is Automatic again.
+func TestCardColumnsKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.CardColumns = 3
+	for body, want := range map[string]int{`{"theme":"dark"}`: 3, `{"theme":"dark","cardColumns":0}`: 0, `{"theme":"dark","cardColumns":2}`: 2} {
+		in, err := Merge([]byte(body), cur, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in.CardColumns != want {
+			t.Errorf("%s: %d columns, want %d", body, in.CardColumns, want)
+		}
+	}
+}
+
 // Settings › Models › Speech (Hank on Discord) takes a model of its own
 // API, "off" or Automatic, and turns away one magpie can't find, as
 // Images does: a transcription model isn't one to read text aloud with.
@@ -679,5 +705,53 @@ func TestWhatsNewAndTheOldSwitchFollowEachOther(t *testing.T) {
 		if (pair{got.WhatsNew, got.NoWhatsNew}) != c.want {
 			t.Errorf("set %s %s over %+v: whatsNew %q noWhatsNew %v, want %+v", c.key, c.value, c.cur, got.WhatsNew, got.NoWhatsNew, c.want)
 		}
+	}
+}
+
+// The check-in alert turned off (join_xin on X) stays off when a save
+// doesn't send it, and is on until turned off.
+func TestCheckinAlertOffKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	if cur.CheckinAlertOff {
+		t.Error("off by default")
+	}
+	cur.CheckinAlertOff = true
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.CheckinAlertOff {
+		t.Error("a save that didn't send checkinAlertOff turned the alert back on")
+	}
+	if in, err = Merge([]byte(`{"checkinAlertOff":false}`), cur, false); err != nil {
+		t.Fatal(err)
+	}
+	if in.CheckinAlertOff {
+		t.Error("checkinAlertOff sent false left the alert off")
+	}
+}
+
+// The skill check turned off (gandli on X) is the user's own choice: a
+// save that doesn't send skillCheckOff (the tray panel, a page from
+// before it) leaves it off, and one that sends false turns it back on.
+func TestSkillCheckOffKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.SkillCheckOff = true
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.SkillCheckOff {
+		t.Error("a save that didn't send skillCheckOff turned the check back on")
+	}
+	in, err = Merge([]byte(`{"theme":"dark","skillCheckOff":false}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.SkillCheckOff {
+		t.Error("skillCheckOff sent false left the check off")
+	}
+	if settings.Defaults().SkillCheckOff {
+		t.Error("off by default")
 	}
 }

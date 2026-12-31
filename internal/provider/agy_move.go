@@ -24,7 +24,18 @@ import (
 const (
 	agyCLIID      = "agy-cli"
 	agyCLIPackage = "@magpie-community/opencode-agy-cli-auth"
-	// 0.1.224: a list that isn't the account's says why, beside the
+	// 0.1.293: on Windows, a folder on a stranger's computer named in a
+	// request isn't looked at, which made Windows connect to it and offer
+	// the user's sign-in;
+	// 0.1.272: an agy that gave up on the bridge's tool server (agy 1.6
+	// preloads it once, for 15s, and never tries again) no longer fails
+	// every request with tools: the session opens again in a new agy,
+	// and a 502 that still comes says agy gave up (GoldenLoaf12h on X);
+	// 0.1.266: a prompt's images stay within the 30 MiB agy takes in one
+	// (decoded): the newest message's whole, the newest three earlier ones
+	// within 4 MiB, a note for each older one, so a long conversation of
+	// screenshots no longer fails every turn with "total inline media
+	// exceeds 30MB limit" (GoldenLoaf12h on X); 0.1.224: a list that isn't the account's says why, beside the
 	// fellBack mark (Symbol.for("magpie.fellBackWhy")): agy not found and
 	// where it looked, agy not signed in, `agy models` failing with agy's
 	// own last line, or agy still listing, instead of the host's "couldn't
@@ -99,7 +110,7 @@ const (
 	// of its own, and a request of one never goes on in another's agy, so
 	// one account's 429 no longer rests the other (Archivemylife on X);
 	// 0.1.68: auth.import takes the old plugin's sign-ins
-	agyCLIMin = "0.1.224"
+	agyCLIMin = "0.1.293"
 )
 
 // AgyCLIID and AgyCLIPackage are agy-cli's plugin: its users keep it,
@@ -338,7 +349,7 @@ func carryAgyProxy(accts []map[string]any) error {
 func agyProxyFrom() (Provider, bool) {
 	for _, id := range []string{PluginID("antigravity"), "antigravity", "antigravity-plugin"} {
 		if p, ok := storedPicks(id); ok && (p.Proxy != "" || len(p.AccountProxies) > 0) {
-			return p, true
+			return *p, true
 		}
 	}
 	return Provider{}, false

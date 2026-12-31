@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,8 +33,9 @@ import (
 // ids, and a later request whose assistant message carries those calls
 // and no reasoning of its own is given it back, before it goes to such
 // an upstream again. It is kept in memory only, for recallTTL and within
-// recallEntries and recallBytes, and is read back only by the client
-// that was given it: the same key and the same agent (recallScopeOf).
+// recallEntries and recallBytes, and is read back only in the
+// conversation that was given it: the same key, the same agent and the
+// same conversation (withRecallConversation).
 // It goes nowhere but the upstream route the next request takes, which
 // is where the client's own copy would have gone. A Messages upstream's
 // thinking is remembered and given back the same way
@@ -44,8 +46,12 @@ const (
 	recallEntries = 4096
 	recallBytes   = 32 << 20
 	// recallOne is the most reasoning one reply is remembered with: a
-	// reply that thought more goes back with a space, as before
+	// reply that thought more goes back with a space, as before. Its
+	// calls are held to as much again.
 	recallOne = 1 << 20
+	// recallCallCost is what a remembered call takes beside its words:
+	// its places in the maps
+	recallCallCost = 128
 	// recallWhole is the most of a reply asked whole that is read for it
 	recallWhole = 8 << 20
 )
@@ -62,6 +68,46 @@ type recallEntry struct {
 	calls     []recallCall
 	at        time.Time
 	el        *list.Element
+	// of more than a few calls (scanCalls): each, and where each id is
+	// first
+	named map[recallCall]bool
+	first map[string]int
+}
+
+// scanCalls is how many calls of a reply are looked through one by one.
+const scanCalls = 16
+
+// index has e's calls found without looking through them all.
+func (e *recallEntry) index() {
+	if len(e.calls) <= scanCalls {
+		return
+	}
+	e.named, e.first = make(map[recallCall]bool, len(e.calls)), make(map[string]int, len(e.calls))
+	for i, c := range e.calls {
+		e.named[c] = true
+		if _, ok := e.first[c.id]; !ok {
+			e.first[c.id] = i
+		}
+	}
+}
+
+// has is whether c is one of e's calls.
+func (e *recallEntry) has(c recallCall) bool {
+	if e.named != nil {
+		return e.named[c]
+	}
+	return slices.Contains(e.calls, c)
+}
+
+// firstOf is where e's first call of the id is, -1 for none.
+func (e *recallEntry) firstOf(id string) int {
+	if e.first == nil {
+		return slices.IndexFunc(e.calls, func(c recallCall) bool { return c.id == id })
+	}
+	if i, ok := e.first[id]; ok {
+		return i
+	}
+	return -1
 }
 
 // reasoningRecall is the remembered reasoning of the gateway's replies
@@ -97,9 +143,11 @@ func (rr *reasoningRecall) remember(scope, think string, calls []recallCall) {
 
 // keep remembers e in scope: its thinking, for its calls.
 func (rr *reasoningRecall) keep(scope string, e recallEntry) {
-	if scope == "" || strings.TrimSpace(e.think) == "" || len(e.calls) == 0 || e.bytes() > recallOne {
+	if scope == "" || strings.TrimSpace(e.think) == "" || len(e.calls) == 0 ||
+		len(e.think)+len(e.sig) > recallOne || e.callBytes() > recallOne {
 		return
 	}
+	e.index()
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
 	if rr.byCall == nil {
@@ -132,12 +180,15 @@ func (rr *reasoningRecall) recall(scope, id, name string) (*recallEntry, bool) {
 	rr.expireLocked()
 	e := rr.byCall[scope+"\x00"+id]
 	if e == nil {
+		// an id the upstream had given before (distinct_call_ids.go)
+		id = firstCallID(id)
+		e = rr.byCall[scope+"\x00"+id]
+	}
+	if e == nil {
 		return nil, false
 	}
-	for _, c := range e.calls {
-		if c.id == id && c.name == name {
-			return e, true
-		}
+	if e.has(recallCall{id, name}) {
+		return e, true
 	}
 	return nil, false
 }
@@ -171,22 +222,62 @@ func (rr *reasoningRecall) dropLocked(e *recallEntry) {
 }
 
 // bytes is what e holds, as recallBytes counts it.
-func (e *recallEntry) bytes() int { return len(e.think) + len(e.sig) }
+func (e *recallEntry) bytes() int { return len(e.think) + len(e.sig) + e.callBytes() }
+
+// callBytes is what e's calls take of it.
+func (e *recallEntry) callBytes() int {
+	n := 0
+	for _, c := range e.calls {
+		n += c.bytes()
+	}
+	for _, in := range e.ins {
+		n += len(in)
+	}
+	return n
+}
+
+func (c recallCall) bytes() int { return len(c.id) + len(c.name) + recallCallCost }
 
 type recallScopeKey struct{}
 
-// withRecallScope puts the request's recall scope in its context: a hash
-// of the key it carries (none kept as it is) and the agent it is from.
-// A request magpie makes on its own has none, and nothing is remembered
-// or given back for it.
+// recallCaller is a request's recall scope before its conversation is
+// known (withRecallScope): nothing is remembered or given back under it
+// until withRecallConversation makes it the scope.
+type recallCaller string
+
+// withRecallScope puts the request's caller in its context, for its
+// recall scope: a hash of the key it carries (none kept as it is) and
+// the agent it is from. A request magpie makes on its own has none, and
+// nothing is remembered or given back for it.
 func withRecallScope(r *http.Request) *http.Request {
-	if _, ok := r.Context().Value(recallScopeKey{}).(string); ok {
+	switch r.Context().Value(recallScopeKey{}).(type) {
+	case string, recallCaller:
 		return r
 	}
 	// identifyCaller puts Token in place of every accepted gateway key before
 	// this runs, so the key's own KeyID keeps callers apart (#10126).
 	sum := sha256.Sum256([]byte(access.Caller(r.Context()).KeyID + "\x00" + callerKey(r)))
-	scope := hex.EncodeToString(sum[:16]) + "/" + agentOf(r)
+	caller := hex.EncodeToString(sum[:16]) + "/" + agentOf(r)
+	return r.WithContext(context.WithValue(r.Context(), recallScopeKey{}, recallCaller(caller)))
+}
+
+// withRecallConversation makes the recall scope of r, whose caller
+// withRecallScope put in, its caller's and the conversation's: conv is
+// the conversation as its account is kept for it (stickKeyOf with no
+// scope: the agent's session, else the opening's hash, a subagent apart
+// from its lead). Two conversations of one agent at once (two OpenCode
+// sessions, a lead and its subagent) are given back only their own
+// reasoning: a vendor whose call ids repeat across conversations, as
+// Kimi's functions.Read:0 do, had one given the other's thinking on a
+// call of the same id and name (hnss on X). A request that already has
+// its scope (one serve asks again for the same request) keeps it.
+func withRecallConversation(r *http.Request, conv string) *http.Request {
+	caller, ok := r.Context().Value(recallScopeKey{}).(recallCaller)
+	if !ok {
+		return r
+	}
+	sum := sha256.Sum256([]byte(conv))
+	scope := string(caller) + "/" + hex.EncodeToString(sum[:12])
 	return r.WithContext(context.WithValue(r.Context(), recallScopeKey{}, scope))
 }
 
@@ -205,13 +296,20 @@ func recallScopeOf(ctx context.Context) string {
 // reasoning tokens 3 times of 3 without it, and with reasoning 3 of 3
 // with it put back. Mistral turns reasoning_content away (#494), so its
 // thinking goes back as the typed thinking part it returns it in
-// (recalledReasoning, mistralThinking).
+// (recalledReasoning, mistralThinking). A provider the user set
+// ReplayReasoning on (provider.ReplayReasoning) is covered too, its host
+// and model known or not: only thinking its reply came with is
+// remembered, and chatWantsReasoning still decides the space a tool turn
+// without thinking is sent.
 func (s *Server) recallsReasoning(p provider.Provider, to provider.Protocol, model string, body []byte) bool {
 	if to == provider.Anthropic {
 		return s.recallsThinking(p, model, body)
 	}
 	if to != provider.Chat {
 		return false
+	}
+	if p.ReplayReasoning {
+		return true
 	}
 	if recallMistral(p) {
 		return true
@@ -266,6 +364,7 @@ func sameBytes(a, b []byte) bool {
 }
 
 func recallInto(rr *reasoningRecall, scope string, body []byte) []byte {
+	var said copies
 	return editMessages(body, []string{"tool_calls"}, func(m map[string]json.RawMessage) bool {
 		var role string
 		decodeJSON(m["role"], &role)
@@ -292,7 +391,7 @@ func recallInto(rr *reasoningRecall, scope string, body []byte) []byte {
 		var got []*recallEntry
 		for _, c := range calls {
 			e, ok := rr.recall(scope, c.ID, c.Function.Name)
-			if ok && !containsEntry(got, e) {
+			if ok && !containsEntry(got, e) && said.take(e, len(e.think)+len(e.sig)) {
 				got = append(got, e)
 			}
 		}
@@ -340,6 +439,7 @@ type recallTap struct {
 	over   bool // more than is remembered: nothing is
 	think  strings.Builder
 	calls  []recallCall
+	callsN int // their bytes
 	byIdx  map[int]int
 	closed bool
 	// a Messages reply's: its thinking's signature, how many thinking
@@ -398,7 +498,7 @@ func (t *recallTap) feed(b []byte) {
 		t.whole = append(t.whole, b...)
 	}
 	t.line = append(t.line, b...)
-	for {
+	for more := lineEnded(t.line, len(b)) >= 0; more; {
 		i := bytes.IndexByte(t.line, '\n')
 		if i < 0 {
 			break
@@ -475,6 +575,9 @@ func (t *recallTap) add(m recallMessage) {
 		return
 	}
 	for i, c := range m.ToolCalls {
+		if t.over {
+			return
+		}
 		at := i
 		if c.Index != nil {
 			at = *c.Index
@@ -489,13 +592,24 @@ func (t *recallTap) add(m recallMessage) {
 			}
 			t.byIdx[at], k = len(t.calls), len(t.calls)
 			t.calls = append(t.calls, recallCall{})
+			t.held(recallCallCost)
 		}
 		if c.ID != "" && t.calls[k].id == "" {
 			t.calls[k].id = c.ID
+			t.held(len(c.ID))
 		}
 		if c.Function.Name != "" && t.calls[k].name == "" {
 			t.calls[k].name = c.Function.Name
+			t.held(len(c.Function.Name))
 		}
+	}
+}
+
+// held counts n bytes more of the reply's calls: past recallOne no more
+// of the reply is read, and nothing of it is remembered.
+func (t *recallTap) held(n int) {
+	if t.callsN += n; t.callsN > recallOne {
+		t.over = true
 	}
 }
 

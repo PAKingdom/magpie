@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -53,6 +54,23 @@ func refused() []string {
 }
 
 func isRefused(v string) bool { return slices.Contains(refused(), v) }
+
+// HeldBack is the newest release after v found not to load the tap, ""
+// when there is none: magpie's download stays at v because of it, which
+// the Agents card says (wallance on Discord read 2.1.337 beside a
+// Claude Code at 2.1.353 as magpie not keeping it current).
+func HeldBack(v string) string {
+	held := ""
+	if !versionRe.MatchString(v) {
+		return ""
+	}
+	for _, r := range refused() {
+		if newer(r, v) && (held == "" || newer(r, held)) {
+			held = r
+		}
+	}
+	return held
+}
 
 // refuse lists v, written whole to a file beside the list and renamed over
 // it: a Downloaded reading it meanwhile reads the old list or the new one.
@@ -117,7 +135,7 @@ func probePreload(path string) (loads, known bool) {
 		return false, false
 	}
 	word := "claude-preload-" + hex.EncodeToString(nonce[:])
-	dir, err := os.MkdirTemp("", "claude-preload-")
+	dir, err := appdir.MkdirTemp("", "claude-preload-")
 	if err != nil {
 		return false, false
 	}
@@ -144,7 +162,7 @@ func probePreload(path string) (loads, known bool) {
 		}
 	}
 	cmd.Env = append(env, "BUN_OPTIONS=--preload "+script, "DISABLE_AUTOUPDATER=1", "NO_COLOR=1")
-	out, err := cmd.CombinedOutput()
+	out, err := proc.CombinedOutputOf(cmd)
 	if ctx.Err() != nil {
 		return false, false
 	}

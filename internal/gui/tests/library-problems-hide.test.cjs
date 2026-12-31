@@ -86,6 +86,7 @@ function server(lang, st, posts, web) {
       st.last = [...st.last.filter((p) => p.what !== "instructions"), ...result.problems];
       return route.fulfill({ json: { part: "instructions", instructions: view(st).instructions, result, ...omit(st.last) } });
     }
+    if (url.pathname === "/api/library/market/translate") return route.fulfill({ json: { texts: [] } });
     if (url.pathname.startsWith("/api/library/") && post) {
       posts.push(url.pathname);
       if (url.pathname === "/api/library/skills/agents") {
@@ -129,7 +130,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     // after it fails on (the same, unless a test says otherwise)
     const open = async (lang, problems, { width = 980, tab = "skills", web = true, fails } = {}) => {
       const ctx = await browser.newContext({ viewport: { width, height: 700 }, reducedMotion: "reduce" });
-      await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, tab);
+      // the skills' rows are in the library part: Skills opens on its router part
+      await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.mcpPart", "servers"); localStorage.setItem("magpie.skillPart", "library"); } catch {} }, tab);
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000); // the page's first load, slow on a busy machine (#4470)
@@ -258,7 +260,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // another set switched on: the instructions are written into every
       // agent, and Grok Build's still can't be stat'ed
       const saved = page.waitForResponse((r) => r.url().endsWith("/api/library/instructions/save"));
-      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(".lib-switch"));
+      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(":scope > .lib-agents > .lib-ag").first());
       await saved;
       await page.waitForFunction((v) => !document.querySelector(v).hasAttribute("aria-busy"), lib);
       await page.locator(`${lib} .lib-set.on`, { hasText: "Work" }).waitFor();
@@ -299,7 +301,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await card(page).waitFor();
       await hidden(page, "en");
       const saved = page.waitForResponse((r) => r.url().endsWith("/api/library/instructions/save"));
-      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(".lib-switch"));
+      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(":scope > .lib-agents > .lib-ag").first());
       await saved;
       await page.waitForFunction((v) => !document.querySelector(v).hasAttribute("aria-busy"), lib);
       assert.notEqual(grokTemp(1).error, grokTemp(0).error);

@@ -1,13 +1,18 @@
 /* Sessions: every session of an agent, by folder, to resume or delete (sessions.js) */
-.sm-head { gap: 8px; height: auto; min-height: 34px; }
+.sm-head { gap: 8px; height: auto; min-height: 34px; flex-wrap: nowrap; }
 .sm-switch { min-width: 0; flex: 1; display: flex; align-items: center; }
-.sm-agents { min-width: 0; max-width: 100%; }
+/* the menu keeps its width; the search beside it gives way (client.js fit) */
+.sm-switch.menu { min-width: max-content; }
+.sm-agents { min-width: 0; max-width: 100%; scrollbar-width: none; }
+.sm-agents::-webkit-scrollbar { display: none; }
 .segs.sm-agents { background: var(--seg-track); }
 .sm-agents .opt:not(.on, :hover) { color: var(--ctl-fg); }
 .sm-agents .opt { display: inline-flex; align-items: center; gap: 5px; }
 .sm-agents .opt.on { background: var(--mark-fill, var(--seg-thumb)); box-shadow: var(--seg-edge); }
 .sm-agents .opt.on em { color: var(--muted); }
 .sm-agents .opt .ic { width: 13px; height: 13px; }
+/* the counts go, rather than tabs that fit but for the one of every agent */
+.sm-agents.bare em { display: none; }
 .sm-agent-pick { min-width: 0; max-width: 220px; gap: 6px; color: var(--fg); }
 .sm-agent-pick .ic { width: 13px; height: 13px; flex: none; }
 .sm-agent-pick em, .sm-agents em, .sm-trash-btn em { font-style: normal; font-size: 10.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
@@ -59,6 +64,19 @@ button.row.sm-else-row { width: 100%; gap: 10px; text-align: left; cursor: point
 .sm-folders > .sm-group + .sm-group, .sm-folders > .sm-group + .sm-more-folders,
 .sm-others > .sm-group, .sm-others > .sm-more-folders { border-top: 1px solid var(--line-2); }
 .sm-group > .row.sm-folder + .sm-item { border-top: 1px solid var(--line-2); }
+/* a project reads as a section of the list, as a grouped list's header does
+   (zty012x on X: the header was the rows' weight on their ground, and the
+   sessions were parted only by lines as long as the projects'): its row is
+   a shade toward the text, its name larger and bolder; the line between
+   two projects is the list's own, across it; the line between two sessions
+   starts at their titles; and an open project's last session has room under
+   it before the next one */
+.sm-folders > .sm-group + .sm-group, .sm-folders > .sm-group + .sm-more-folders { border-top-color: var(--line); }
+.row.sm-folder, .row.sm-others-row { background: color-mix(in srgb, var(--fg) 4%, var(--card)); }
+.sm-folders > .sm-group > .row.sm-folder ~ :last-child { margin-bottom: 6px; }
+.sm-group > .sm-item + .sm-item { position: relative; border-top: 0; }
+.sm-group > .sm-item + .sm-item::before { content: ""; position: absolute; top: 0; right: 0; left: calc(29px + var(--fd-in)); border-top: 1px solid var(--line-2); pointer-events: none; }
+body.window .sm-group > .sm-item + .sm-item::before { left: calc(32px + var(--fd-in)); }
 /* a folder in a folder (folderTree) goes on in it the same way, set in a
    step under its folder's name with its sessions, --fd steps deep */
 .sm-group { --fd-step: 16px; --fd-in: calc(var(--fd, 0) * var(--fd-step)); }
@@ -71,10 +89,11 @@ body.window .sm-group > .row.sm-folder { padding-left: calc(14px + var(--fd-in))
 .row.sm-folder, .row.sm-others-row { min-height: 44px; gap: 8px; }
 .row.sm-folder .fold, .row.sm-others-row .fold { flex: 1; min-width: 0; margin: 0 0 0 -4px; padding: 4px 6px 4px 4px; gap: 8px; text-align: left; color: var(--faint); }
 .row.sm-folder .fold:hover, .row.sm-others-row .fold:hover { background: none; }
-.row.sm-folder:hover, .row.sm-others-row:hover { background: color-mix(in srgb, var(--pill) 40%, transparent); }
+.row.sm-folder:hover, .row.sm-others-row:hover { background: color-mix(in srgb, var(--fg) 7%, var(--card)); }
 .sm-fwords { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
 .sm-fline { min-width: 0; display: flex; align-items: baseline; gap: 8px; }
-.sm-fline .name, .sm-others-row .name { flex: none; max-width: 60%; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--fg); }
+.sm-fline .name, .sm-others-row .name { flex: none; max-width: 60%; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: calc(600 + var(--ui-shift, 0)); letter-spacing: -.01em; color: var(--fg); }
+.sm-group .sm-group > .row.sm-folder .sm-fline .name, .sm-others .sm-group > .row.sm-folder .sm-fline .name { font-size: 13px; }
 .row.sm-folder .sm-path { flex: 0 1 auto; min-width: 0; margin: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--faint); }
 .sm-latest { min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
 .sm-when { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
@@ -86,6 +105,14 @@ body.window .sm-group > .row.sm-folder { padding-left: calc(14px + var(--fd-in))
 @media (hover: none) { .sm-folder-more { opacity: 1; } }
 .sm-group .row.sm-sess { padding-left: calc(29px + var(--fd-in)); }
 body.window .sm-group .row.sm-sess { padding-left: calc(32px + var(--fd-in)); }
+/* every agent's in one list: no folder over the rows, so a row starts with
+   its agent's icon at the list's edge; --fd-in brings what goes by the
+   titles (the lines between rows, details, subagents) under them */
+.sm-every { --fd-in: 10px; }
+.sm-every > .sm-item > .row.sm-sess { padding-left: 11px; }
+body.window .sm-every > .sm-item > .row.sm-sess { padding-left: 14px; }
+.sm-whose { flex: none; display: inline-flex; width: 16px; height: 16px; }
+.row .sm-whose .ic, body.window .row .sm-whose .ic { width: 16px; height: 16px; }
 .sm-others { margin-top: 4px; }
 .row.sm-sess { min-height: 44px; }
 .sm-item .sess-detail { padding-left: calc(34px + var(--fd-in, 0px)); }
@@ -126,6 +153,7 @@ body.window .sm-group .row.sm-sess { padding-left: calc(32px + var(--fd-in)); }
   /* five gaps of 12px left a 420px window's title 90px once the list
      scrolled and its scrollbar took 10px */
   .row.sess.sm-sess { gap: 8px; }
+  .sm-every { --fd-in: 6px; }
 }
 /* the list's own width, not the window's: beside the sidebar a 780px
    window left a row's title "7" of its name, its tokens, cost, Resume and
@@ -134,6 +162,7 @@ body.window .sm-group .row.sm-sess { padding-left: calc(32px + var(--fd-in)); }
   .row.sm-sess .num { display: none; }
   .row.sm-sess .cost { min-width: 0; }
   .row.sess.sm-sess { gap: 8px; }
+  .sm-every { --fd-in: 6px; }
 }
 /* narrower still, the title has the first line to itself and what is done
    with the session goes under it, on the right */
@@ -142,6 +171,7 @@ body.window .sm-group .row.sm-sess { padding-left: calc(32px + var(--fd-in)); }
   .row.sess.sm-sess { flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; padding-top: 7px; padding-bottom: 7px; }
   .row.sm-sess > .who { flex-basis: 100%; }
   .row.sm-sess:has(> .sm-check) > .who { flex-basis: calc(100% - 22px); }
+  .sm-every > .sm-item > .row.sm-sess > .who { flex-basis: calc(100% - 24px); }
   /* the title has its own line: the cost keeps its width again, so each
      row's second line wraps at the same place and lines up (ysm119) */
   .row.sm-sess .cost { min-width: 58px; }
@@ -150,7 +180,7 @@ body.window .sm-group .row.sm-sess { padding-left: calc(32px + var(--fd-in)); }
   /* the search field fills the head's last row here, so the head's own
      margin is the whole space to the list */
   .sm-head { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto auto; row-gap: 6px; margin-bottom: var(--find-gap); }
-  .sm-switch { grid-column: 1 / -1; }
+  .sm-switch, .sm-switch.menu { grid-column: 1 / -1; min-width: 0; }
   .sm-agent-pick { max-width: 100%; }
   .sm-filter { grid-column: 1; grid-row: 2; width: 100%; min-width: 0; }
   .sm-find-opts { grid-column: 2; grid-row: 2; margin-left: 0; }
@@ -189,7 +219,12 @@ body.window .sm-group .row.sm-sess { padding-left: calc(32px + var(--fd-in)); }
 .sm-subs { --sub-step: 16px; padding: 0 12px 6px calc(30px + var(--fd-in, 0px) + var(--sub-depth, 0) * var(--sub-step)); }
 .sm-subs-fold { font-size: 11.5px; }
 .sm-subs-fold span { font-variant-numeric: tabular-nums; }
-.sm-subs-list { display: flex; flex-direction: column; margin-top: 2px; border: 1px solid var(--line-2); border-radius: 9px; overflow: hidden; background: var(--card); }
+.sm-subs-list { display: flex; flex-direction: column; margin-top: 2px; border: 1px solid var(--line-2); border-radius: 9px; overflow: hidden; margin-bottom: 4px; background: var(--card-2); }
+/* a session's subagents are quieter than it: set in a sunken box, their
+   titles smaller and in the second ink, so where its own end and the next
+   session starts is plain (zty012x on X) */
+.sm-subs-list .row.sm-sess > .who > .name, .sm-subs-list .row.sm-sub-row .name { font-size: 12.5px; font-weight: calc(400 + var(--ui-shift, 0)); color: var(--fg-2); }
+.sm-subs-list .row.sm-sess { min-height: 40px; }
 .sm-subs-list > .sess-item .sess-detail { padding-left: 12px; }
 /* set in, a thread's details have less room: a line's buttons go under it */
 .sm-subs-list .sess-line { flex-wrap: wrap; }
@@ -308,5 +343,19 @@ body.window .row.sm-sub-row { min-height: 42px; padding-left: calc(14px + var(--
    stays beside it */
 @media (max-width: 760px), (pointer: coarse) and (max-width: 1024px) {
   body.web .sm-head > .sm-filter { flex: 1 1 calc(100% - 40px); }
-  body.web .sm-head > .sm-find-opts { order: 1; margin-left: 0; }
+  body.web .sm-head > .sm-find-opts { order: 1; margin-left: 0; padding: 0; }
 }
+/* where one line would cut the menu or the search (client.js fit): the
+   agents and Settings, then the search with its buttons. The break between
+   them is a line of its own, so the row gap counts twice */
+.usage-head.sm-head.two-lines { display: flex; flex-wrap: wrap; row-gap: 3px; margin-bottom: var(--find-gap); }
+.sm-head.two-lines::before { content: ""; order: 1; flex: 0 0 100%; }
+.sm-head.two-lines > .sm-switch.menu { min-width: 0; }
+.sm-head.two-lines > input.sm-filter { order: 2; flex: 1 1 0; width: 0; min-width: 0; }
+.sm-head.two-lines > button.sm-find-opts { order: 2; margin-left: 0; }
+.sm-head.two-lines > :is(.sm-select, .sm-trash-btn) { order: 2; }
+.sm-head.two-lines > .sm-filter[hidden] ~ .sm-trash-btn { margin-left: auto; }
+
+/* a session's labels, the user's own: on its row, and on the opened one with Add */
+.sess-line .v.sm-labels { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.sm-label-add { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }

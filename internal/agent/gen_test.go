@@ -28,7 +28,12 @@ func genHome(t *testing.T) string {
 	return home
 }
 
-// genTree is every file under dirs, by path, as its mode and content.
+// genTree is every file under dirs, by path, as its mode and content. It
+// leaves out logins.json.lock while it is empty: the look at the agents'
+// sign-ins comes due 30 seconds after the last one (rememberLogins), takes
+// that lock and leaves its empty file, during whichever test is running
+// then (#11970, as in TestSecondSyncWritesNothing and internal/cli's
+// homeFiles).
 func genTree(t *testing.T, dirs ...string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -39,6 +44,9 @@ func genTree(t *testing.T, dirs ...string) map[string]string {
 			}
 			info, _ := d.Info()
 			b, _ := os.ReadFile(p)
+			if d.Name() == "logins.json.lock" && len(b) == 0 {
+				return nil
+			}
 			out[p] = fmt.Sprintf("%v\n%s", info.Mode(), b)
 			return nil
 		})
@@ -138,6 +146,15 @@ func TestGenerateIsTheAdapters(t *testing.T) {
 					// Codex's catalog: beside config.toml, written
 					// relative to it for another computer's HOME
 					content = strings.ReplaceAll(content, `"`+filepath.ToSlash(filepath.Join(home2, ".codex", "magpie-models.json"))+`"`, `"magpie-models.json"`)
+					// where Codex joins a voice call: this computer's alone, as
+					// the gateway joins none for another (codexVoiceSync)
+					if rel == filepath.Join(".codex", "config.toml") {
+						voice := codexVoiceKey + ` = "` + genTestGW + `/v1/realtime"` + "\n"
+						if !strings.Contains(content, voice) {
+							t.Errorf("%s: no %s written here:\n%s", rel, codexVoiceKey, content)
+						}
+						content = strings.Replace(content, voice, "", 1)
+					}
 				}
 				local[filepath.ToSlash(rel)] = mode + "\n" + content
 			}

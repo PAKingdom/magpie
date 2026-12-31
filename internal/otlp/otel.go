@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
@@ -71,6 +72,9 @@ type otelExporter struct {
 	bytes      atomic.Int64 // the queued records' bodies, in bytes
 	sessions   atomic.Pointer[sessionAvailability]
 	identities sessions.TraceSessionIndex
+	// takes is the form (a Content-Type) each endpoint took its last batch
+	// in, for one that answered 415 to the other. The run loop's own.
+	takes map[string]string
 }
 
 // OTelEvery is how often the exporter sends what it holds, and
@@ -113,7 +117,7 @@ func newOTelExporter() *otelExporter {
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &otelExporter{queue: make(chan otelItem, otelQueueSize), stop: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		last: time.Now(), moved: netproxy.Watch(), client: &http.Client{Timeout: 3 * time.Second,
-			Transport:     &http.Transport{Proxy: netproxy.Func, MaxIdleConnsPerHost: 2, IdleConnTimeout: 90 * time.Second},
+			Transport:     &http.Transport{Proxy: netproxy.Func, MaxIdleConnsPerHost: 2, IdleConnTimeout: 90 * time.Second, DialContext: netguard.Dial(nil), ForceAttemptHTTP2: true},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	rand.Read(e.salt[:])
 	return e
@@ -126,6 +130,13 @@ func (x *Exporter) enabled() bool {
 	}
 	config, err := settings.OTelExport()
 	return err == nil && config.Enabled
+}
+
+// transcriptTells is whether an agent's own transcript holds its calls of
+// this kind: its turns, and omp's requests for a title, each of which it
+// keeps as a model_usage entry (sessions' traces read it).
+func transcriptTells(agent, kind string) bool {
+	return kind == "" || agent == "omp" && kind == "title"
 }
 
 // Ledger offers a usage row. One of a request the gateway sent as spans
@@ -147,7 +158,7 @@ func (x *Exporter) Ledger(r Record) {
 	if session == "" {
 		session = r.Session
 	}
-	if r.Local && r.CallerKeyID == "" && r.Via == "" && r.Kind == "" && e.sessionObserved(r.Agent, session, config) {
+	if r.Local && r.CallerKeyID == "" && r.Via == "" && transcriptTells(r.Agent, r.Kind) && e.sessionObserved(r.Agent, session, config) {
 		return
 	}
 	e.offerWith(r, nil, config)
@@ -325,10 +336,17 @@ func (e *otelExporter) flush(batch []otelItem) {
 }
 
 func (e *otelExporter) send(config settings.OTel, signal string, payload any) {
-	b, _ := json.Marshal(payload)
+	body, _ := json.Marshal(payload)
 	base := strings.TrimRight(config.Endpoint, "/")
 	base = strings.TrimSuffix(strings.TrimSuffix(base, "/v1/traces"), "/v1/metrics")
 	endpoint := base + "/v1/" + signal
+	form, b := otelJSON, body
+	if e.takes[endpoint] == otelProtobuf {
+		if p, err := otelProto(signal, body); err == nil {
+			form, b = otelProtobuf, p
+		}
+	}
+	other := false // the other form was tried too
 	delay := time.Second
 	for attempt := 0; attempt < 3; attempt++ {
 		current, err := settings.OTelExport()
@@ -342,7 +360,7 @@ func (e *otelExporter) send(config settings.OTel, signal string, payload any) {
 		for k, v := range config.Headers {
 			req.Header.Set(k, v)
 		}
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", form)
 		if e.moved != nil && e.moved() {
 			e.client.CloseIdleConnections()
 		}
@@ -351,7 +369,33 @@ func (e *otelExporter) send(config settings.OTel, signal string, payload any) {
 		if res != nil {
 			response, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 			res.Body.Close()
+			// a collector may take only one of OTLP's two forms (Phoenix takes
+			// Protobuf alone): it gets the batch in the other at once, and
+			// every later one in the form it took
+			if res.StatusCode == http.StatusUnsupportedMediaType && !other {
+				was, next, nb := form, otelJSON, body
+				var err error
+				if was == otelJSON {
+					next = otelProtobuf
+					nb, err = otelProto(signal, body)
+				}
+				if err == nil {
+					form, b, other = next, nb, true
+					attempt--
+					continue
+				}
+				log.Printf("otel: %s as Protobuf: %v", signal, err)
+			}
 			if res.StatusCode == http.StatusOK {
+				if other {
+					if e.takes == nil {
+						e.takes = map[string]string{}
+					}
+					e.takes[endpoint] = form
+				}
+				if form == otelProtobuf && pbRejected(response) > 0 {
+					log.Printf("otel: %s export partially rejected", signal)
+				}
 				var result struct {
 					PartialSuccess struct {
 						RejectedSpans      json.Number `json:"rejectedSpans"`

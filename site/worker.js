@@ -12,10 +12,11 @@
 //                          the same for the Daily channel: the newest release
 //                          with a green CI run and all its files, picked once
 //                          a day at 20:00 UTC ("The Daily channel" below)
-//   /api/notes?after=&upto=&limit=&tables= {releases: [{version, notes, url, published}]}, newest
+//   /api/notes?after=&upto=&limit=&tables=&areas= {releases: [{version, notes, url, published}]}, newest
 //                          first: what changed since the version an app last ran;
 //                          tables as bullets for an app from before it drew them
-//                          (TABLES_FROM), unless it says tables=1
+//                          (TABLES_FROM), unless it says tables=1; area headings
+//                          (### Routing, notes.mjs) taken out unless it says areas=1
 //                          Both take ?lang=zh for the notes in Chinese, where a
 //                          release has them (below its <!-- lang:zh --> marker);
 //                          any other lang, or none, is the English alone.
@@ -65,10 +66,12 @@
 //                          until a language is picked on the page (the lang
 //                          cookie). /zh-tw/'s docs links go to the Chinese
 //                          docs, /de/'s to English.
-//   /a/<id>, /api/shares, /api/shares/<id>
-//                          shared artifacts: a page a magpie user shared,
-//                          and sharing, updating and taking one down
-//                          (shares.js); a.usemagpie.ai serves their files
+//   /api/shares, /api/shares/<id>
+//                          shared artifacts: sharing a page, updating and
+//                          taking one down (shares.js). The pages are at
+//                          magpieusercontent.com/a/<id>, which answers these
+//                          too and nothing else; a.magpieusercontent.com
+//                          serves their files. /a/<id> here goes there.
 //   /g/<id>, /groups, /api/groups, /api/groups/<id>, /api/groups/report,
 //   /api/groups/like       shared routing groups: a group's page and the
 //                          gallery, and sharing, listing, counting and
@@ -93,11 +96,13 @@ import { SPONSORS } from "./sponsors.js";
 import { serve as serveFile, held, onR2, mirror, githubFile } from "./files.js";
 import { handle as pluginStats, prune as prunePlugins } from "./pluginstats.js";
 import { page as pluginPage } from "./pluginpage.js";
-import { api as shareAPI, page as sharePage, content as shareContent, prune as pruneShares, CONTENT as SHARE_HOST } from "./shares.js";
+import { ICON_MAX, imageType, pictureHeaders } from "./picture.js";
+import { api as shareAPI, page as sharePage, content as shareContent, oembed as shareOEmbed, prune as pruneShares, moved as shareMoved, PAGES as SHARE_PAGES, CONTENT as SHARE_HOST } from "./shares.js";
 import { api as groupAPI, page as groupPage, prune as pruneGroups } from "./groups.js";
 import { api as libraryAPI, page as libraryPage, prune as pruneLibrary } from "./libshares.js";
 import { api as liveAPI, ShareLive } from "./live.js";
 import { page as cardPage, ogImage as cardPicture, deckPage } from "./cards.js";
+import { withoutAreas } from "./notes.mjs";
 
 // each shared page's data and room (live.js)
 export { ShareLive };
@@ -126,27 +131,39 @@ const MOVED = { "/docs/mcp-hub": "/docs/mcp-router", "/docs/zh/mcp-hub": "/docs/
 // the languages the docs are written in besides English
 const DOC_LANGS = ["zh", "ja"];
 
+// shares answers a shared page and what it and its magpie ask, or null for
+// another path
+async function shares(req, env, ctx, url) {
+  if (url.pathname === "/api/oembed") return shareOEmbed(req, env);
+  if (url.pathname.startsWith("/api/visitors") || url.pathname.startsWith("/api/shares/")) {
+    const got = await liveAPI(req, env, ctx);
+    if (got) return got;
+  }
+  // a path neither knows (a malformed id, an unknown call) is a 404,
+  // not a Worker exception
+  if (url.pathname === "/api/shares" || url.pathname.startsWith("/api/shares/"))
+    return (await shareAPI(req, env, ctx)) || Response.json({ error: "no such call" }, { status: 404 });
+  return url.pathname.startsWith("/a/") ? sharePage(req, env) : null;
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
-    // shared artifacts' own host serves their files and nothing else
+    const gone = shareMoved(req);
+    if (gone) return gone;
+    // shared artifacts' files have a host that serves nothing else, and
+    // their pages a domain with none of the site's own on it
     if (url.hostname === SHARE_HOST) return shareContent(req, env);
+    if (url.hostname === new URL(SHARE_PAGES).hostname) {
+      if (url.pathname === "/") return Response.redirect(SITE, 302);
+      return (await shares(req, env, ctx, url)) || new Response("not found\n", { status: 404 });
+    }
     if (url.hostname.startsWith("www.")) {
       url.hostname = url.hostname.slice(4);
       return Response.redirect(url.toString(), 301);
     }
-    if (url.pathname.startsWith("/api/visitors") || url.pathname.startsWith("/api/shares/")) {
-      const got = await liveAPI(req, env, ctx);
-      if (got) return got;
-    }
-    // a path neither knows (a malformed id, an unknown call) is a 404,
-    // not a Worker exception
-    if (url.pathname === "/api/shares" || url.pathname.startsWith("/api/shares/"))
-      return (await shareAPI(req, env, ctx)) || Response.json({ error: "no such call" }, { status: 404 });
-    if (url.pathname.startsWith("/a/")) {
-      const got = await sharePage(req, env);
-      if (got) return got;
-    }
+    const share = await shares(req, env, ctx, url);
+    if (share) return share;
     if (url.pathname === "/api/groups" || url.pathname.startsWith("/api/groups/")) return groupAPI(req, env, ctx);
     if (url.pathname.startsWith("/g/") || url.pathname === "/groups" || url.pathname === "/groups/") {
       const got = await groupPage(req, env);
@@ -180,14 +197,13 @@ export default {
       // Settings' Stable and Daily channels; any other channel, or none,
       // is every version as it comes out
       const ch = url.searchParams.get("channel");
-      if (CHANNELS[ch]) {
-        const got = await CHANNELS[ch](ctx, env, Date.now());
-        if (!got) return json({ error: `the ${ch} version isn't known yet` }, 503, NO_STORE);
-        return json({ ...(await fromR2(ctx, env, got.rel)), notes: inLang(got.rel.notes, lang) }, 200, cacheFor(got));
-      }
-      const got = await latest(ctx, env);
-      if (!got) return json({ error: "no release yet" }, 503, NO_STORE);
-      return json({ ...(await fromR2(ctx, env, got.rel)), notes: inLang(got.rel.notes, lang) }, 200, cacheFor(got));
+      const found = CHANNELS[ch] ? await CHANNELS[ch](ctx, env, Date.now()) : await latest(ctx, env);
+      if (!found) return json({ error: CHANNELS[ch] ? `the ${ch} version isn't known yet` : "no release yet" }, 503, NO_STORE);
+      const got = await forMac(ctx, env, found, url.searchParams.get("older"), req.headers.get("User-Agent"));
+      if (!got) return json({ error: "the version for an older macOS couldn't be read" }, 503, NO_STORE);
+      // who asks decides which release it is, so nothing between keeps one
+      // for the other
+      return json({ ...(await fromR2(ctx, env, got.rel)), notes: inLang(got.rel.notes, lang) }, 200, { ...cacheFor(got), Vary: "User-Agent" });
     }
     if (url.pathname === "/api/partners") {
       const now = Date.now();
@@ -222,9 +238,12 @@ export default {
       const oldest = got.list.at(-1);
       const short = after ? !oldest || newer(oldest.version, after) : limit > 0 ? pick.length < limit : !pick.some((r) => r.version === upto);
       if (short && upto) pick = [...pick, ...(await fromLedger(env, oldest && oldest.version, after, upto, limit > 0 ? limit - pick.length : LEDGER_MOST))];
-      // an app from before tables gets each table's rows as bullets
-      const tables = drawsTables(after, upto, url.searchParams.has("tables"));
-      pick = pick.slice(0, limit > 0 ? limit : undefined).map((r) => ({ ...r, notes: tables ? inLang(r.notes, lang) : tablesAsLines(inLang(r.notes, lang)) }));
+      // an app from before tables gets each table's rows as bullets, and
+      // one that doesn't say areas=1 each entry under its kind with no
+      // area heading (notes.mjs withoutAreas)
+      const tables = drawsTables(after, upto, url.searchParams.has("tables")), areas = url.searchParams.has("areas");
+      const told = (md) => (areas ? md : withoutAreas(md));
+      pick = pick.slice(0, limit > 0 ? limit : undefined).map((r) => ({ ...r, notes: told(tables ? inLang(r.notes, lang) : tablesAsLines(inLang(r.notes, lang))) }));
       return json({ releases: pick }, 200, cacheFor(got));
     }
     if (url.pathname === "/api/icon") return icon(url.searchParams.get("url"));
@@ -244,7 +263,7 @@ export default {
       const asset = rel && rel.assets && rel.assets[SHORT[want] || want];
       if (!asset) return new Response(ch && !got ? `the ${ch} version isn't known yet\n` : "not found\n", { status: ch && !got ? 503 : 404, headers: NO_STORE });
       if (req.method === "GET") ctx.waitUntil(capture("magpie site download", { link: ch ? ch + "/" + want : want, file: SHORT[want] || want, client: client(req), country: country(req) }));
-      return Response.redirect(asset.url, 302);
+      return new Response(null, { status: 302, headers: { Location: asset.url, ...NO_STORE } });
     }
     // crawlers and old browsers ask for /favicon.ico whatever the page links
     if (url.pathname === "/favicon.ico") return Response.redirect(new URL("/favicon.png", url).toString(), 301);
@@ -489,11 +508,18 @@ export async function relay(req, url) {
 // errors, and a session recording with every input masked and every
 // [data-no-record] element left out (the contributors table's ~47,000
 // elements and the replay's canvas, which would otherwise be copied whole
-// at load and again at every change, at a cost a visitor feels); the recording
+// at load and again at every change, at a cost a visitor feels), and which of
+// the home page's sponsor cards came on screen (index.html); the recording
 // and the rest of the project's settings come from its remote config, so
 // flags aren't turned off. Nothing is loaded under Do Not Track or Global
 // Privacy Control. Its project is the daily count's.
-const WEB_ANALYTICS = `<script>if(!(navigator.doNotTrack=="1"||window.doNotTrack=="1"||navigator.globalPrivacyControl)){!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+" (stub)"},o="capture register unregister opt_out_capturing opt_in_capturing has_opted_out_capturing set_config".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);posthog.init("${POSTHOG_KEY}",{api_host:location.origin+"/r",ui_host:"https://us.posthog.com",persistence:"localStorage",person_profiles:"identified_only",capture_pageview:true,capture_pageleave:true,autocapture:true,enable_heatmaps:true,capture_dead_clicks:true,capture_exceptions:true,capture_performance:{web_vitals:true,network_timing:true},session_recording:{maskAllInputs:true,blockSelector:"[data-no-record]"},disable_surveys:true,respect_dnt:true})}</script>`;
+// PostHog reports a page's address with what follows its #, the addresses of
+// the links clicked and what the page shows, so a page whose address or text
+// can hold a key says data-no-analytics on its body and gets none of it:
+// /import, whose # carries a provider's key, and the docs page that builds
+// those links. Elsewhere the # is left out of every address
+// (disable_capture_url_hashes), those a browser kept from before included.
+const WEB_ANALYTICS = `<script>if(!(navigator.doNotTrack=="1"||window.doNotTrack=="1"||navigator.globalPrivacyControl)){!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+" (stub)"},o="capture register unregister opt_out_capturing opt_in_capturing has_opted_out_capturing set_config".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);posthog.init("${POSTHOG_KEY}",{api_host:location.origin+"/r",ui_host:"https://us.posthog.com",persistence:"localStorage",person_profiles:"identified_only",capture_pageview:true,capture_pageleave:true,autocapture:true,enable_heatmaps:true,capture_dead_clicks:true,capture_exceptions:true,capture_performance:{web_vitals:true,network_timing:true},session_recording:{maskAllInputs:true,blockSelector:"[data-no-record]"},disable_surveys:true,disable_capture_url_hashes:true,respect_dnt:true})}</script>`;
 const BEACON = WEB_ANALYTICS;
 
 // The contributors page: its #wall gets the lean head table credits-cli.mjs
@@ -523,7 +549,7 @@ export async function withWall(res, env, url) {
 
 function beacon(res) {
   if (!(res.headers.get("Content-Type") || "").startsWith("text/html")) return res;
-  return new HTMLRewriter().on("body", { element: (el) => el.append(BEACON, { html: true }) }).transform(res);
+  return new HTMLRewriter().on("body", { element: (el) => { if (!el.hasAttribute("data-no-analytics")) el.append(BEACON, { html: true }); } }).transform(res);
 }
 
 // How long answers are kept. A whole answer (from GitHub's API) for TTL; a
@@ -607,9 +633,9 @@ async function fromR2(ctx, env, rel) {
   return onR2(rel, have, REPO, SITE);
 }
 
-// keepFiles is the five-minute cron's run: the newest release's files and
-// the Stable one's into R2, each from github.com's address or, when that
-// fails, by way of GitHub's API (located).
+// keepFiles is the five-minute cron's run: the newest release's files, the
+// Stable one's, and the last ones' for an older macOS into R2, each from
+// github.com's address or, when that fails, by way of GitHub's API (located).
 async function keepFiles(ctx, env) {
   if (!env.RELEASES) return;
   const rels = [];
@@ -619,6 +645,12 @@ async function keepFiles(ctx, env) {
   if (st) rels.push(st.rel);
   const dy = await daily(ctx, env, Date.now()).catch((e) => console.log("r2: daily", String(e)));
   if (dy && !rels.some((r) => r.version === dy.rel.version)) rels.push(dy.rel);
+  for (let i = 0; i < rels.length && i < 9; i++) {
+    const need = macOSNeed(rels[i]);
+    if (!need || rels.some((r) => r.version === need.last)) continue;
+    const old = await released(ctx, env, need.last).catch((e) => console.log("r2: older macOS", String(e)));
+    if (old) rels.push(old.rel);
+  }
   const open = async (name, a, tag) => {
     let res = null;
     try {
@@ -639,6 +671,58 @@ async function keepFiles(ctx, env) {
   };
   const done = await mirror(env, rels, open, Date.now, attest);
   if (done.copied.length || done.failed.length) console.log("r2", JSON.stringify(done));
+}
+
+// macOSNeed is the least macOS rel's magpie.app runs on and the last version
+// for an older one, {least, last}, or null when rel doesn't say: a comment
+// line of SHA256SUMS, which internal/update/macos.go reads too.
+export function macOSNeed(rel) {
+  const m = /^# magpie\.app needs macOS (\d+(?:\.\d+)*) or newer; the last for an older macOS is (\d+\.\d+\.\d+)\r?$/m.exec((rel && rel.signed && rel.signed.sums) || "");
+  return m && { least: m[1], last: m[2] };
+}
+
+const MOST_OLDER = 5; // as mostOlder in internal/update/macos.go
+
+// forMac is the release an ask for found's gets, as {rel, degraded}, or null
+// when an older one asked for can't be read:
+//
+//   - a magpie on a Mac whose macOS found's app doesn't run on asks again
+//     with older=1, and gets the last release for the macOS before; older=2
+//     the one before that, and so on;
+//   - a magpie from before that was heeded would install found's app on any
+//     macOS, and be left with none that starts. It asks as Go's client does
+//     (the ones since say "magpie"), and doesn't say its system. It gets the
+//     last release for every macOS, which heeds it, and asks for the newest
+//     from there: one update more on its way. When that one can't be read,
+//     found's, as before.
+//
+// Everyone else gets found.
+async function forMac(ctx, env, found, older, agent) {
+  const asked = /^[1-9]$/.test(older || "") ? Math.min(+older, MOST_OLDER) : 0;
+  const unheeding = !asked && /^Go-http-client\//.test(agent || "");
+  let got = found;
+  for (let n = asked || (unheeding ? MOST_OLDER : 0); n > 0; n--) {
+    const need = macOSNeed(got.rel);
+    if (!need) break;
+    got = await released(ctx, env, need.last);
+    if (!got) return unheeding ? found : null;
+  }
+  return got;
+}
+
+// released is version's release, condensed as latest's is and kept: from
+// GitHub's API, or, when it says no, from its SHA256SUMS alone.
+async function released(ctx, env, version) {
+  const name = "release/" + version;
+  const hit = await cached(name);
+  if (hit && hit.rel && hit.rel.version === version) return hit;
+  let rel = await fromAPI(env, "releases/tags/v" + version);
+  const degraded = !rel || detoured(rel);
+  if (!rel) rel = await fromSums("v" + version);
+  if (!rel) return null;
+  const got = { rel, degraded };
+  remember(ctx, name, got, degraded ? BRIEF : TTL);
+  return got;
 }
 
 // api asks GitHub's API, with the GITHUB_TOKEN secret where one is set.
@@ -1500,7 +1584,8 @@ async function checksums(tag, env, viaAPI, viaAPISig) {
   const sums = {};
   for (const line of text.split("\n")) {
     const [hash, name] = line.trim().split(/\s+\*?/);
-    if (hash && name) sums[name] = hash;
+    // a line that isn't a hash and a file is a comment (macOSNeed)
+    if (name && !hash.startsWith("#")) sums[name] = hash;
   }
   const out = { sums, direct };
   const sig = await signature(tag, env, direct, viaAPISig);
@@ -1541,8 +1626,6 @@ async function signature(tag, env, direct, viaAPI) {
 // looks: a plugin author's https picture would otherwise see the IP of
 // everyone who opened Discover. Nothing of the asker's request is passed
 // on, only the picture comes back, and Cloudflare keeps it a day.
-export const ICON_MAX = 1 << 20; // the app's MaxIcon
-
 export async function icon(raw) {
   let u;
   try {
@@ -1573,14 +1656,7 @@ export async function icon(raw) {
   if (b.byteLength > ICON_MAX) return new Response("the picture is over 1 MB\n", { status: 413 });
   const type = imageType(new Uint8Array(b));
   if (!type) return new Response("not a picture\n", { status: 415 });
-  return new Response(b, {
-    headers: {
-      "Content-Type": type,
-      "Cache-Control": "public, max-age=86400",
-      "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
-    },
-  });
+  return new Response(b, { headers: pictureHeaders(type, 86400) });
 }
 
 async function readUpTo(res, max) {
@@ -1603,19 +1679,6 @@ async function readUpTo(res, max) {
     if (at >= out.length) break;
   }
   return out.buffer;
-}
-
-// imageType is the picture's type by its bytes, as the app's StoreIcon
-// takes them: PNG, JPEG, GIF, WebP, ICO or SVG; "" for anything else.
-export function imageType(b) {
-  const at = (i, ...xs) => xs.every((x, k) => b[i + k] === x);
-  if (at(0, 0x89, 0x50, 0x4e, 0x47)) return "image/png";
-  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
-  if (at(0, 0x47, 0x49, 0x46, 0x38)) return "image/gif";
-  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "image/webp";
-  if (at(0, 0, 0, 1, 0)) return "image/x-icon";
-  if (new TextDecoder().decode(b.subarray(0, 1024)).toLowerCase().includes("<svg")) return "image/svg+xml";
-  return "";
 }
 
 function json(v, status = 200, headers = {}) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/uncpath"
 )
 
 // gitSaidRe is whether the agent's folder is in a git repository, as the
@@ -34,6 +36,48 @@ func GitSaid(text string) string {
 	return "no"
 }
 
+// branchSaidRe is a git status or a branch an agent's own text carries:
+// Claude Code's "gitStatus: …" with its "Current branch: main".
+var branchSaidRe = lazyre.New(`(?mi)^\s*(?:[-*]\s*)?(?:gitStatus:|(?:Current|Git) branch: *\S)`)
+
+// BranchSaid says whether an agent's text carries its repository's status
+// or branch, which only a folder in one has.
+func BranchSaid(text string) bool { return branchSaidRe.MatchString(text) }
+
+// systemSaidRe is the system an agent works on, as it says it: "Platform:
+// darwin" (Claude Code, OpenCode), "OS Version: Darwin 25.2.0", "OS:" or
+// "Operating System:".
+var systemSaidRe = lazyre.New(`(?mi)^\s*(?:[-*]\s*)?(Platform|OS|OS Version|Operating System): *(\S+)`)
+
+// SystemSaid is the system an agent's text says it works on, as Node names
+// it (darwin, linux, win32, …), "" when it says none known: the last
+// Platform that is one of Node's names, else the last of the other forms.
+func SystemSaid(text string) string {
+	platform, other := "", ""
+	for _, m := range systemSaidRe.FindAllStringSubmatch(text, -1) {
+		v := strings.ToLower(strings.TrimRight(m[2], ".,;"))
+		if strings.EqualFold(m[1], "Platform") {
+			switch v {
+			case "darwin", "linux", "win32", "freebsd", "openbsd", "sunos", "aix", "android":
+				platform = v
+				continue
+			}
+		}
+		switch {
+		case strings.HasPrefix(v, "darwin"), strings.HasPrefix(v, "mac"), strings.HasPrefix(v, "osx"):
+			other = "darwin"
+		case strings.HasPrefix(v, "win"):
+			other = "win32"
+		case strings.HasPrefix(v, "linux"), strings.HasPrefix(v, "ubuntu"), strings.HasPrefix(v, "debian"):
+			other = "linux"
+		}
+	}
+	if platform != "" {
+		return platform
+	}
+	return other
+}
+
 // GitOnDisk says whether dir, a folder on this computer, is in a git
 // repository as git finds one from there: the nearest .git in it or in a
 // folder above it that git takes (GitAt). A .git folder git doesn't take,
@@ -41,9 +85,11 @@ func GitSaid(text string) string {
 // /tmp/.git doesn't make every folder under /tmp a repository (#3675).
 // "" when dir isn't a folder here (an agent on another computer, through
 // a shared magpie) or a .git on the way can't be read (another user's,
-// through a shared magpie): unknown, never "no".
+// through a shared magpie): unknown, never "no". So is a folder on a
+// stranger's computer, which isn't looked at: dir is what a request says,
+// and Windows would send that computer the user's sign-in.
 func GitOnDisk(dir string) string {
-	if !filepath.IsAbs(dir) {
+	if !filepath.IsAbs(dir) || uncpath.Refusal(dir) != "" {
 		return ""
 	}
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
@@ -72,7 +118,7 @@ func GitOnDisk(dir string) string {
 // the repository's config, objects and refs; "no" for any other file,
 // where git stops with "not a git repository"; "" for nothing to go by,
 // no .git or a folder git passes over. An error is a .git it couldn't
-// read.
+// read, or one that leads to a stranger's computer (uncpath.LedAway).
 func GitAt(path string) (git, common string, err error) {
 	fi, err := os.Stat(path)
 	if absent(err) {
@@ -97,6 +143,9 @@ func GitAt(path string) (git, common string, err error) {
 	to, ok := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
 	if !ok || to == "" {
 		return "no", "", nil
+	}
+	if why := uncpath.LedAway(to, path); why != "" {
+		return "", "", fmt.Errorf("%s: magpie %s", path, why)
 	}
 	if !filepath.IsAbs(to) {
 		to = filepath.Join(filepath.Dir(path), to)
@@ -123,6 +172,9 @@ func gitDir(dir string) (string, error) {
 	switch b, err := os.ReadFile(filepath.Join(dir, "commondir")); {
 	case err == nil:
 		common = strings.TrimRight(string(b), "\r\n")
+		if why := uncpath.LedAway(common, dir); why != "" {
+			return "", fmt.Errorf("%s: magpie %s", filepath.Join(dir, "commondir"), why)
+		}
 		if !filepath.IsAbs(common) {
 			common = filepath.Join(dir, common)
 		}

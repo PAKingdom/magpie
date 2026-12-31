@@ -22,6 +22,13 @@ import (
 func heldFolder(t *testing.T, body string) (dir string, free func()) {
 	t.Helper()
 	dir = t.TempDir()
+	return dir, holdPackage(t, dir, body)
+}
+
+// holdPackage puts heldFolder's FIFO at dir's package.json, which isn't
+// there yet, and gives its free.
+func holdPackage(t *testing.T, dir, body string) (free func()) {
+	t.Helper()
 	pj := filepath.Join(dir, "package.json")
 	if err := syscall.Mkfifo(pj, 0o644); err != nil {
 		t.Skipf("no FIFO here: %v", err)
@@ -52,7 +59,7 @@ func heldFolder(t *testing.T, body string) (dir string, free func()) {
 		}
 	}
 	t.Cleanup(free)
-	return dir, free
+	return free
 }
 
 // returns runs f and fails the test when it hasn't returned in a minute:
@@ -69,9 +76,21 @@ func returns(t *testing.T, what string, f func()) {
 }
 
 func setPathWait(t *testing.T, d time.Duration) {
-	old := pathWait
-	pathWait = d
-	t.Cleanup(func() { pathWait = old })
+	t.Cleanup(PathWaitForTest(d))
+}
+
+// A read slower than a second is waited for in a test binary, whose machine
+// may be running other suites; the user's magpie gives up after a second.
+func TestSlowPathPluginReadIsWaitedForInATest(t *testing.T) {
+	dir, free := heldFolder(t, `{"name":"slow"}`)
+	time.AfterFunc(1300*time.Millisecond, free)
+	if b, err := readAt(dir, filepath.Join(dir, "package.json")); err != nil || string(b) != `{"name":"slow"}` {
+		t.Fatalf("a read that took 1.3s: %q, %v", b, err)
+	}
+	t.Setenv(testSandbox, "")
+	if d := waitForPath(); d != time.Second {
+		t.Fatalf("the user's magpie waits %v for a plugin's read, want 1s", d)
+	}
 }
 
 // A path plugin whose package.json can't be opened is answered as unknown
@@ -188,4 +207,28 @@ func TestHeldWhy(t *testing.T) {
 	if other := heldWhy("/srv/p"); strings.Contains(other, "Files & Folders") {
 		t.Fatalf("outside the folders macOS asks about: %q", other)
 	}
+}
+
+// A plugin of the user's own whose folder can't be read as the host starts
+// is left out of it, and its provider's requests are sent nowhere (#11746).
+func TestHeldPluginIsSentNothing(t *testing.T) {
+	dir, asked, send := placedPlugin(t, true)
+	setPathWait(t, 50*time.Millisecond)
+	if err := os.Remove(filepath.Join(dir, "package.json")); err != nil {
+		t.Fatal(err)
+	}
+	free := holdPackage(t, dir, placedPackage)
+	Restart()
+	b, err := send()
+	sentNothing(t, asked)
+	var gone *NotLoadedError
+	if !errors.As(err, &gone) || gone.Why == "" {
+		t.Fatalf("a plugin that can't be read: %q, %v, want a *NotLoadedError with why", b, err)
+	}
+	free()
+	Restart()
+	if b, err := send(); err != nil || b != "from the plugin" {
+		t.Fatalf("the plugin read again: %q, %v", b, err)
+	}
+	sentNothing(t, asked)
 }

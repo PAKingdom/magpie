@@ -6,6 +6,7 @@
 // every agent's row stays in Settings for when no agent holds it. app.js
 // imports this when an agent's sheet holds Long conversations, so it weighs
 // nothing on the core.
+import "./agentwindow.js";
 const compactFill = function (list, a) {
   const kind = kindOf(a);
   const row = el("div", "row pref agent-compact");
@@ -254,10 +255,49 @@ const AGENT_PREFS_FOLDED = { codexImagesRow: (s) => !!s.codexImages };
 // Discord): the ChatGPT accounts, the conversation's provider, or an
 // image model; drawn with drawCodexAsync, which app.js imports this for
 function drawCodexImages(s) {
-  $("#codexImagesRow .who").title = t("Where Codex’s image tool draws; same as the session, on the conversation’s provider when it has an image model, sent as Codex sends it, else on the ChatGPT accounts");
+  const who = $("#codexImagesRow .who");
+  for (const x of who.querySelectorAll(".sub")) x.remove();
+  if (s.codexNoDraw) return drawCodexNoTool(s, who);
+  who.title = t("Where Codex’s image tool draws; same as the session, on the conversation’s provider when it has an image model, sent as Codex sends it, else on the ChatGPT accounts");
   codexPick(s, "codexImages", "Codex image generation", "codex-images", [
     { value: "", label: t("ChatGPT accounts"), icon: "openai", reset: true },
     { value: "session", label: t(SAME_SESSION), icon: "generic" }], s.imageGenModels || []);
+}
+
+// drawCodexNoTool: the row while Codex is signed in to a Free ChatGPT
+// account (xiaoxiaofeihh on X). Codex has no image tool there for the pick
+// above to steer, so the row says so and offers Magpie Image instead; with
+// it on, the row names it and leads to the model it draws with. Turned on
+// by this click alone, once the user picked that model: a picture costs
+// money (the owner, 12-25).
+function drawCodexNoTool(s, who) {
+  who.removeAttribute("title");
+  const val = $("#codexImagesPick"), libOff = featuresOff.has("library");
+  const model = (e) => openSettingsAt(e, "models", "#imageGenRow");
+  const button = (name, click, ...parts) => {
+    const b = condButton(name);
+    b.append(...parts, el("span", "", t(name)));
+    b.onclick = click;
+    val.replaceChildren(b);
+    return b;
+  };
+  if (s.codexNoDraw === "on") return button("Magpie Image", model, icon("magpie"));
+  who.append(el("div", "sub", t("Codex has no image tool of its own on a Free account")));
+  // the way to the Library's own switch, or to the Library turned off
+  if (libOff || s.codexNoDraw === "off") {
+    who.append(...libWay("magpie-image", t("Turn on Magpie Image"), "codex-no-draw"));
+    return val.replaceChildren();
+  }
+  const set = s.imageGen && s.imageGen !== "off" && s.imageGen !== s.imageGenMissing;
+  if (!set) return button("Choose an image model…", model);
+  const b = button("Turn on Magpie Image", () => {
+    b.disabled = true;
+    writingPrefs(api("settings/codex-draw", {})).then((ns) => {
+      prefs = ns;
+      renderSettings();
+      status(t("Codex has Magpie Image in new sessions"), "ok", 4000);
+    }).catch((err) => { b.disabled = false; settingsErr(err); });
+  });
 }
 
 // The user's own settings of the agent's (agent.Field.Own: Claude Code's
@@ -266,12 +306,15 @@ function drawCodexImages(s) {
 // taken back when magpie lets go of the agent. The compaction percent
 // (compactPctRow) comes first in the same fold.
 function ownFieldsFold(list, a) {
-  const own = (a.own || []).filter((f) => !f.setting || f.setting.advanced);
+  // the action check's switch is in the auto mode model's picker (actioncheck.js)
+  const own = (a.own || []).filter((f) => f.key !== "action_check" && (!f.setting || f.setting.advanced));
   const pct = compactPctRow(a);
   // magpie's own rows of the agent's that are seldom changed (Codex's
   // image generation), first in it
   const folded = (agentPrefsOf(a) || []).filter((id) => AGENT_PREFS_FOLDED[id]);
-  if (!own.length && !pct && !folded.length) return;
+  // its own masking (agentmask.js, rgb_cn on X), which every agent has
+  const mask = a.wired && window.agentMaskPref;
+  if (!own.length && !pct && !folded.length && !mask) return;
   // built at once where the list is placed already (Details measures its
   // height right after), else once the sheet has placed it
   const build = () => {
@@ -279,10 +322,11 @@ function ownFieldsFold(list, a) {
     // in the list, which may not be in the page yet
     const rows = folded.map((id) => list.querySelector(`:scope > #${id}`) || document.getElementById(id)).filter(Boolean);
     list.parentNode.querySelector(":scope > .own-fields")?.remove();
-    const set = !!prefs && folded.some((id) => AGENT_PREFS_FOLDED[id](prefs));
+    const set = !!prefs && folded.some((id) => AGENT_PREFS_FOLDED[id](prefs)) || !!mask && agentMaskSet(a);
     const [fold, inner] = advFold({ cls: "own-fields", inner: "list prefs", open: set });
     inner.append(...rows);
     if (pct) inner.append(pct);
+    if (mask) inner.append(agentMaskPref(a));
     for (const f of own) {
       if (f.setting) {
         inner.append(settingRow(a, f));
@@ -295,7 +339,9 @@ function ownFieldsFold(list, a) {
       who.append(el("div", "name", t(label)));
       row.append(who, val);
       const draw = (cur) => {
-        const opts = [{ v: "", name: "Not set", note: "" }, ...f.options.map((o) => ({ v: o.value, name: o.label || o.value, note: o.note || "" }))];
+        // a model (o.ref: Antigravity's flash model) is named as it is
+        const opts = [{ v: "", name: "Not set", note: "" }, ...f.options.map((o) => ({ v: o.value, name: o.label || o.value, note: o.note || "", literalName: !!o.ref }))];
+        const models = f.options.filter((o) => o.ref).length;
         const known = opts.find((o) => o.v === cur);
         const b = el("button", "sess-pick");
         b.type = "button";
@@ -313,7 +359,7 @@ function ownFieldsFold(list, a) {
               if (row.isConnected) draw(v);
               status(t("Takes effect when {agent} next starts", { agent: a.name }), "ok");
             }, (err) => status(t(err.message), "err"));
-          }, label, "sess-menu", "right");
+          }, label, "sess-menu", "right", false, models > 8 ? "Search models" : "");
         };
         val.replaceChildren(b);
       };
@@ -418,12 +464,51 @@ window.compactOwnLines = function (box, s) {
   }
 };
 
-// Its own context windows come in the same sheet, last (agentwindow.js).
+// Its own context windows come in the same sheet, last (agentwindow.js),
+// drawn with the rest: the sheet is measured right after (#6373).
 window.agentCompactFill = function (list, a, ids) {
   if (ids.includes("fullContextRow")) compactFill(list, a);
+  if (ids.includes("codexAsyncRow")) asyncAgain();
   for (const f of a.own || []) if (f.setting && !f.setting.advanced) list.append(settingRow(a, f));
   ownFieldsFold(list, a);
-  if (a.fields.length) import("./agentwindow.js").then(() => agentWindowFill(list, a), () => {});
+  if (a.fields.length) agentWindowFill(list, a);
+};
+
+// asyncAtLine: where the background compaction and the normal one start on
+// the model Codex runs now (agent.CodexAsyncPointsNow, zhDoveLie on X: at
+// 65% of a 1M window the background one waited for 650K while the normal one
+// ran at 272K, 20 times in a session). When the background one
+// is no sooner, the line says so and offers a share that is, written only
+// when pressed. The share is one for every model, so where it would have a
+// smaller window compact much earlier, that is said under the button.
+const asyncAtLine = function (at, setAsync) {
+  const line = el("div", "compact-own codex-async-at"), said = [];
+  const n = { model: at.model, async: ctxShort(at.async), normal: ctxShort(at.normal) };
+  if (at.model) said.push(at.late ? t("{model}: normal compaction comes first, at {normal}; the background one would only start at {async}", n)
+    : t("{model}: background compaction at {async}, normal at {normal}", n));
+  if (at.own) said.push(t("Background compaction: Codex's config.toml sets {key}, which comes first", { key: at.own }));
+  for (const words of said) line.append(el("div", "", words));
+  if (!at.use) return line;
+  const use = el("button", "text", t("Use {n}%", { n: at.use }));
+  use.onclick = () => setAsync({ on: true, percent: at.use });
+  line.lastChild.append(use);
+  if (at.small) line.append(el("div", "codex-async-small", t("After the change, a model with a {window} window starts at {at}", { window: ctxShort(at.small), at: ctxShort(at.smallAt) })));
+  return line;
+};
+// what the line was worked out from, as far as this page changes it without
+// reading the settings again: Codex's model, and the window and the size to
+// compact at set on its provider. An answer under another key is read again
+// as Codex's row is drawn, once
+let asyncFor;
+const asyncKey = () => {
+  const model = state?.agents?.find((x) => x.id === "codex")?.fields?.find((f) => f.key === "model")?.value || "";
+  const p = providers?.providers?.find((x) => model.startsWith(x.id + "/"));
+  return JSON.stringify([model, p?.contexts, p?.compacts]);
+};
+const asyncAgain = () => {
+  if (!prefs?.codexAsyncCompact || prefs !== asyncFor?.s || asyncFor.key === asyncKey()) return;
+  asyncFor.key = asyncKey();
+  loadSettings().catch(() => {});
 };
 
 // drawCodexAsync: Codex's background compaction (#2490), Settings' row
@@ -431,6 +516,7 @@ window.agentCompactFill = function (list, a, ids) {
 // written where magpie routes Codex (codex_async.go). app.js imports this
 // when it draws the row, out of the core script.
 window.drawCodexAsync = function (s) {
+  if (s !== asyncFor?.s) asyncFor = { s, key: asyncKey() };
   drawCodexImages(s);
   const setAsync = (body) => prefWrite(api("settings/codex-async-compact", body));
   const asyncSegs = segs([["off", t("Off")], ["on", t("On")]], s.codexAsyncCompact ? "on" : "off", (v) => setAsync({ on: v === "on" }));
@@ -450,6 +536,10 @@ window.drawCodexAsync = function (s) {
   // a Codex here before 0.163, or of no known version (codexAsyncHeld)
   const held = s.codexAsyncCompact && s.codexAsyncHeld || [], box = el("div");
   box.append(asyncRow);
-  if (held.length) box.append(el("div", "hint codex-async-held", codexHeld(held)));
+  if (s.codexAsyncCompact && s.codexAsyncAt) box.append(asyncAtLine(s.codexAsyncAt, setAsync));
+  if (held.length) box.append(el("div", "compact-own codex-async-held", codexHeld(held)));
+  // the Codex app's own experiment comes before config.toml in its threads
+  // (agent.CodexAsyncApp, LemonFish233 on X); the CLI follows the row
+  if (s.codexAsyncCompact && s.codexAsyncApp) box.append(el("div", "compact-own codex-async-app", t("The Codex app can turn background compaction off again with an online experiment of its own; Codex CLI follows this setting.")));
   $("#codexAsyncSegs").replaceChildren(box);
 };

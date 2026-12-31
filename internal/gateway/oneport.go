@@ -15,8 +15,9 @@ import (
 func (s *Server) Front() http.Handler {
 	// the goroutine dump ahead of lanGuard too, whose allow list reads
 	// settings.json under its lock (dumpFirst)
-	// (socketEntry: a socket's turns go through all of it again)
-	s.frontOnce.Do(func() { s.front = socketEntry(s.dumpFirst(lanGuard(s.Handler()))) })
+	// (socketEntry: a socket's turns go through all of it again); withStack
+	// first of all, while the stack has nothing on it
+	s.frontOnce.Do(func() { s.front = withStack(socketEntry(s.dumpFirst(lanGuard(s.Handler())))) })
 	return s.front
 }
 
@@ -27,7 +28,7 @@ var clientPrefixes = []string{
 	"/v1", "/v1beta",
 	"/models", "/chat/completions", "/responses", "/messages",
 	"/images", "/embeddings", "/rerank", "/decisions", "/audio", "/videos", "/realtime",
-	"/muse-code/models", CodexPath, AlphaSearchPath, "/mcp",
+	"/muse-code/models", CodexPath, AlphaSearchPath, "/mcp", FirecrawlPath,
 	// CLIProxyAPI's management API, which a hub's limits reader asks at
 	// the address its agents are sent to (cliproxy_mgmt.go)
 	"/v0/management",

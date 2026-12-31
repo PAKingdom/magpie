@@ -37,6 +37,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/backup"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
@@ -97,6 +98,10 @@ type Config struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	// S3 and WebDAV alone: the User-Agent every request goes with, for a
+	// server that takes a key only from the app it was made for
+	// (useragent.go); none is Go's own, as ever
+	UserAgent string `json:"userAgent,omitempty"`
 	// Container is a container's address as the Azure portal gives it,
 	// a SAS token after it or not, which Configure and PreviewWith read
 	// into URL, Endpoint and Password (ParseAzureContainer): never saved.
@@ -144,6 +149,11 @@ type Config struct {
 	// Usage is whether this computer shares its usage with the others
 	// syncing to the server, and sees theirs (#542)
 	Usage bool `json:"usage,omitempty"`
+	// SessionTitles is whether the titles of the sessions Usage shares the
+	// calls of go too, masked (titles_share.go): a title can quote what the
+	// user wrote. Off unless the user turns it on, and only with Usage. The
+	// choice is this computer's: the setup text doesn't carry it.
+	SessionTitles bool `json:"sessionTitles,omitempty"`
 	// SignIns is whether the subscription accounts and the plugins'
 	// sign-ins go too, with their credentials, inside the file sealed with
 	// Passphrase: off unless the user turns it on
@@ -172,6 +182,9 @@ type Config struct {
 	// here, a key is never taken out and each file is copied aside first
 	// (library.PutAgentFiles).
 	AgentFiles bool `json:"agentFiles,omitempty"`
+	// Pages is whether the Artifacts pages go too, with every version
+	// (pages.go): off unless the user turns it on.
+	Pages bool `json:"artifacts,omitempty"`
 	// ProviderSettingsHere keeps each provider's settings on this
 	// computer, so only the list and the keys sync (provider.WithoutSettings;
 	// StudyingPython on X: "只希望同步供应商的key和列表，不希望同步供应商设置"):
@@ -200,13 +213,22 @@ type Config struct {
 	// and named in a notice. The computer the others follow keeps syncing
 	// both ways. Set by SetFollowServer alone; Configure keeps it.
 	FollowServer bool `json:"followServer,omitempty"`
+	// UsageDays is how many of this computer's days of usage stay on the
+	// server (Usage): 0 is usage.SharedDays, AllUsageDays every one. Set by
+	// SetUsageDays alone; Configure keeps it. What the others keep there is
+	// theirs to say, and is read whole.
+	UsageDays int `json:"usageDays,omitempty"`
+	// PageMB is how big a version of an Artifacts page may be to go to the
+	// server (Pages), in MB: 0 is 32. Set by SetPageMB alone; Configure
+	// keeps it. A bigger one of another computer's comes in all the same.
+	PageMB int `json:"artifactMB,omitempty"`
 }
 
 // Manual is AutoEvery's never: sync runs only when asked.
 const Manual = -1
 
-// AutoChoices are the minutes SetAuto takes, Manual first.
-var AutoChoices = []int{Manual, 3, 15, 30, 60}
+// AutoChoices are the minutes SetAuto takes, Manual first (#847, #10960).
+var AutoChoices = []int{Manual, 3, 15, 30, 60, 360, 720}
 
 // auto is how often c syncs by itself; 0 when it doesn't.
 func (c Config) auto() time.Duration {
@@ -228,18 +250,19 @@ type Server struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	UserAgent string `json:"userAgent,omitempty"`
 	Branch    string `json:"branch,omitempty"`
 	GitName   string `json:"gitName,omitempty"`
 	GitEmail  string `json:"gitEmail,omitempty"`
 }
 
 func (c Config) where() Server {
-	return Server{URL: c.URL, User: c.User, Password: c.Password, Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, Branch: c.Branch,
+	return Server{URL: c.URL, User: c.User, Password: c.Password, Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, UserAgent: c.UserAgent, Branch: c.Branch,
 		GitName: c.GitName, GitEmail: c.GitEmail}
 }
 
 func (s Server) config() Config {
-	return Config{URL: s.URL, User: s.User, Password: s.Password, Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch,
+	return Config{URL: s.URL, User: s.User, Password: s.Password, Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, UserAgent: s.UserAgent, Branch: s.Branch,
 		GitName: s.GitName, GitEmail: s.GitEmail}
 }
 
@@ -340,9 +363,17 @@ type state struct {
 	Local  map[string]string `json:"local,omitempty"`
 	Remote map[string]string `json:"remote,omitempty"`
 	Usage  *usageState       `json:"usage,omitempty"`
+	// TitlesLeft is why the titles shared before are still on the server,
+	// after they were turned off (takeTitles)
+	TitlesLeft string `json:"titlesLeft,omitempty"`
 	// Agents is this computer's agents as put, and the others' brought in
 	// (agents.go)
 	Agents *agentsState `json:"agents,omitempty"`
+	// Locals is the plugins added from a folder or a file as put, and the
+	// other computers' brought in (locals.go)
+	Locals *localsState `json:"locals,omitempty"`
+	// Pages is this computer's Artifacts pages as put (pages.go)
+	Pages *pagesState `json:"pages,omitempty"`
 	// Undo is the file the last Restore kept this computer's setup in, from
 	// just before it: Undo brings it back
 	Undo string `json:"undo,omitempty"`
@@ -412,6 +443,9 @@ type state struct {
 	// goes from the other (pluginPlan). Nil when not known (never synced
 	// with them, or a blind write went over), when none is taken for removed.
 	Plugins []string `json:"plugins,omitempty"`
+	// PluginsStay is the plugins another computer removed that stayed here,
+	// as they serve a provider kept on this computer (pluginsStaying).
+	PluginsStay []string `json:"pluginsStay,omitempty"`
 	// Off is the parts the last sync left out (Config.syncs): one synced
 	// again since is joined again, each side's own as on a first sync,
 	// rather than taken as unchanged on both sides while they differ.
@@ -553,6 +587,7 @@ func Configure(c Config) error {
 	}
 	c.URL, c.User = strings.TrimSpace(c.URL), strings.TrimSpace(c.User)
 	c.Endpoint, c.Region = strings.TrimSpace(c.Endpoint), strings.TrimSpace(c.Region)
+	c.UserAgent = strings.Trim(c.UserAgent, " ")
 	c.Branch = strings.TrimSpace(c.Branch)
 	c.GitName, c.GitEmail = strings.TrimSpace(c.GitName), strings.TrimSpace(c.GitEmail)
 	if c.GitName == DefaultCommitName && c.GitEmail == DefaultCommitEmail {
@@ -563,6 +598,9 @@ func Configure(c Config) error {
 			c.Endpoint = ""
 		}
 		c.Region, c.PathStyle = "", false
+		if c.Kind() != "WebDAV" {
+			c.UserAgent = ""
+		}
 	}
 	if c.Azure() { // a SAS token or key, no user; a SAS URL is its token
 		c.User, c.Password = "", azureToken(c.Password)
@@ -626,6 +664,8 @@ func Configure(c Config) error {
 			}
 			c.AutoEvery = old.AutoEvery       // SetAuto's, not the form's
 			c.FollowServer = old.FollowServer // SetFollowServer's, not the form's
+			c.UsageDays = old.UsageDays       // SetUsageDays', not the form's
+			c.PageMB = old.PageMB             // SetPageMB's, not the form's
 			if old.Kind() != c.Kind() {
 				o := old.where()
 				c.Other = &o
@@ -662,6 +702,7 @@ func Configure(c Config) error {
 			}
 			return errors.New("the passphrase is the server's password: the server is sent the password, and could open the file with it. Pick a passphrase of its own")
 		}
+		c.SessionTitles = c.sharesTitles() // turned off with usage, not kept for its next time
 		b, err := json.MarshalIndent(c, "", "  ")
 		if err != nil {
 			return err
@@ -783,12 +824,18 @@ func Off() error {
 			os.Remove(path("sync-state.json"))
 			os.Remove(path(cacheName))
 		} else {
-			st.Error, st.Notice, st.Undo, st.Usage, st.Applied, st.Agents = "", nil, "", nil, nil, nil
+			st.Error, st.Notice, st.Undo, st.Usage, st.TitlesLeft, st.Applied, st.Agents = "", nil, "", nil, "", nil, nil
+			st.Pages = st.Pages.off()
 			saveState(st)
 		}
+		forgetTitles()
 		usage.DropAllShared()          // the others' usage came by sync: it goes with it (#542)
 		library.SetElsewhere(nil, nil) // and so did the others' agents (agents.go)
-		defer filememo.Forget()        // read again, where a request holds it
+		// the pages that came stay: they are this computer's as well
+		if _, _, err := artifact.CarryPages(false); err != nil {
+			log.Printf("davsync: %v", err)
+		}
+		defer filememo.Forget() // read again, where a request holds it
 		if err := os.Remove(path("sync.json")); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -814,6 +861,7 @@ type View struct {
 	AccountKey bool   `json:"accountKey,omitempty"`
 	Region     string `json:"region,omitempty"`
 	PathStyle  bool   `json:"pathStyle,omitempty"`
+	UserAgent  string `json:"userAgent,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 	// GitName and GitEmail are who GitHub sync commits as, none for
 	// CommitDefault (Config.GitName)
@@ -831,7 +879,9 @@ type View struct {
 	Settings  bool `json:"settings"`
 	Profiles  bool `json:"profiles"`
 	Usage     bool `json:"usage,omitempty"`
-	SignIns   bool `json:"signIns,omitempty"`
+	// SessionTitles is whether its sessions' titles go with Usage
+	SessionTitles bool `json:"sessionTitles,omitempty"`
+	SignIns       bool `json:"signIns,omitempty"`
 	// SignInsExcept are the subscriptions whose sign-ins stay out
 	// (Config.SignInsExcept)
 	SignInsExcept []string `json:"signInsExcept,omitempty"`
@@ -846,11 +896,17 @@ type View struct {
 	// ProviderSettingsHere is whether the providers' settings stay on
 	// this computer (Config.ProviderSettingsHere)
 	ProviderSettingsHere bool `json:"providerSettingsHere,omitempty"`
+	// Pages is whether the Artifacts pages go (Config.Pages), and PagesSaid
+	// what is said of them
+	Pages     bool   `json:"artifacts,omitempty"`
+	PagesSaid *Pages `json:"artifactsSaid,omitempty"`
 	// UsageError is why usage couldn't be shared the last time it was tried
-	UsageError string    `json:"usageError,omitempty"`
-	Last       time.Time `json:"last,omitzero"`
-	Error      string    `json:"error,omitempty"`
-	Notice     *Notice   `json:"notice,omitempty"`
+	UsageError string `json:"usageError,omitempty"`
+	// Plugins is what is said of the plugins added from a folder or a file
+	Plugins *LocalPlugins `json:"plugins,omitempty"`
+	Last    time.Time     `json:"last,omitzero"`
+	Error   string        `json:"error,omitempty"`
+	Notice  *Notice       `json:"notice,omitempty"`
 	// Other is the other kind's server, kept for moving back to: not
 	// synced to
 	Other   *OtherView           `json:"other,omitempty"`
@@ -861,6 +917,11 @@ type View struct {
 	// FollowServer is whether this computer takes the server's setup and
 	// sends none of its own (Config.FollowServer)
 	FollowServer bool `json:"followServer,omitempty"`
+	// UsageDays is how many of this computer's days of usage stay on the
+	// server, AllUsageDays every one (SetUsageDays)
+	UsageDays int `json:"usageDays"`
+	// PageMB is how big a version of a page may be to go, in MB (SetPageMB)
+	PageMB int `json:"artifactMB"`
 	// Undo is whether the last Restore can be undone
 	Undo bool `json:"undo,omitempty"`
 	// Applied is the last sync that brought parts in here, which
@@ -900,6 +961,7 @@ type OtherView struct {
 	AccountKey  bool   `json:"accountKey,omitempty"`
 	Region      string `json:"region,omitempty"`
 	PathStyle   bool   `json:"pathStyle,omitempty"`
+	UserAgent   string `json:"userAgent,omitempty"`
 	Branch      string `json:"branch,omitempty"`
 	GitName     string `json:"gitName,omitempty"`
 	GitEmail    string `json:"gitEmail,omitempty"`
@@ -923,9 +985,9 @@ func Status() View {
 		Keys: c.Keys, Agents: c.Agents, Library: c.library(), Memory: c.memoryOn(), Error: st.Error, Notice: st.Notice,
 		Skills: yes(c.Skills), MCP: yes(c.MCP),
 		Providers: c.syncs("providers"), Settings: c.syncs("settings"), Profiles: c.syncs("profiles"),
-		Kind: strings.ToLower(c.Kind()), Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, Branch: c.Branch,
+		Kind: strings.ToLower(c.Kind()), Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, UserAgent: c.UserAgent, Branch: c.Branch,
 		GitName: c.GitName, GitEmail: c.GitEmail, CommitDefault: commitDefault,
-		Auto: int(c.auto() / time.Minute), FollowServer: c.FollowServer, Drive: GDriveAvailable(), Account: GDriveAccount(c.URL)}
+		Auto: int(c.auto() / time.Minute), FollowServer: c.FollowServer, UsageDays: c.usageDays(), PageMB: c.pageMB(), Drive: GDriveAvailable(), Account: GDriveAccount(c.URL)}
 	if st.Key == stateKey(c) {
 		v.Last = st.Last
 		v.Undo = st.Undo != "" && isFile(st.Undo)
@@ -937,6 +999,15 @@ func Status() View {
 		}
 		if c.Usage && st.Usage != nil {
 			v.UsageError = st.Usage.Error
+		}
+		if v.UsageError == "" {
+			v.UsageError = st.TitlesLeft
+		}
+		if c.syncs("providers") && st.Locals != nil && !st.Locals.Say.none() {
+			v.Plugins = &st.Locals.Say
+		}
+		if c.Pages && st.Pages != nil && !st.Pages.Say.none() {
+			v.PagesSaid = &st.Pages.Say
 		}
 		if c.library() {
 			// one settled since (Update fetched the skill) isn't said
@@ -960,14 +1031,15 @@ func Status() View {
 		}
 	}
 	v.Usage, v.SignIns, v.SignInsExcept, v.ProviderSettingsHere = c.Usage, c.SignIns, c.SignInsExcept, c.ProviderSettingsHere
-	v.AgentFiles, v.SignInsPark = c.AgentFiles, c.SignIns && c.SignInsPark
+	v.AgentFiles, v.Pages, v.SignInsPark = c.AgentFiles, c.Pages, c.SignIns && c.SignInsPark
+	v.SessionTitles = c.sharesTitles()
 	if c.Agents {
 		v.Own = ownFields(st)
 	}
 	v.Container, v.AccountKey = c.azureView()
 	if o := c.Other; o != nil {
 		v.Other = &OtherView{Kind: strings.ToLower(o.config().Kind()), URL: o.URL, User: o.User, PasswordSet: o.Password != "",
-			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, Branch: o.Branch, GitName: o.GitName, GitEmail: o.GitEmail}
+			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, UserAgent: o.UserAgent, Branch: o.Branch, GitName: o.GitName, GitEmail: o.GitEmail}
 		v.Other.Container, v.Other.AccountKey = o.config().azureView()
 	}
 	for kind, s := range c.Servers {
@@ -975,7 +1047,7 @@ func Status() View {
 			v.Servers = map[string]OtherView{}
 		}
 		ov := OtherView{Kind: kind, URL: s.URL, User: s.User, PasswordSet: s.Password != "",
-			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch, GitName: s.GitName, GitEmail: s.GitEmail}
+			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, UserAgent: s.UserAgent, Branch: s.Branch, GitName: s.GitName, GitEmail: s.GitEmail}
 		ov.Container, ov.AccountKey = s.config().azureView()
 		v.Servers[kind] = ov
 	}
@@ -1186,7 +1258,13 @@ func syncRun(ctx context.Context, force bool, expect, take string) (*provider.Si
 	} else {
 		st.Last = time.Now()
 		shareUsage(ctx, c, &st, force)
+		st.TitlesLeft = ""
+		if err := takeTitles(ctx, c); err != nil {
+			st.TitlesLeft = err.Error()
+		}
 		shareAgents(ctx, c, &st, force)
+		shareLocals(ctx, c, &st, force)
+		sharePages(ctx, c, &st, force)
 	}
 	saveState(st)
 	return took, err
@@ -1297,7 +1375,11 @@ func collect(c Config) (backup.Bundle, error) {
 			return b, fmt.Errorf("the sign-ins couldn't be read: %w", serr)
 		}
 		// the subscriptions left out here never go up
-		b.SignIns, _ = b.SignIns.Except(c.SignInsExcept)
+		out, oerr := c.signInsOut()
+		if oerr != nil {
+			return b, fmt.Errorf("the sign-ins couldn't be read: %w", oerr)
+		}
+		b.SignIns, _ = b.SignIns.Except(out)
 		// and the ones a copy can't carry, kept for this computer alone
 		if perr := withParked(c, &b); perr != nil {
 			return b, fmt.Errorf("the sign-ins couldn't be read: %w", perr)
@@ -1324,7 +1406,7 @@ func hashes(b backup.Bundle) map[string]string {
 			settingsHash = h([]any{s, *b.GatewayKeys, *b.AccountGroups})
 		}
 	}
-	providers := []any{syncedProviders(b.Providers), b.Icons, b.Groups}
+	providers := []any{syncedProviders(b.Providers), b.Icons, syncedGroups(b.Groups)}
 	if b.Searches != nil && len(*b.Searches) > 0 { // as before them, without one
 		providers = append(providers, *b.Searches)
 	}
@@ -1333,6 +1415,9 @@ func hashes(b backup.Bundle) map[string]string {
 	}
 	if len(b.GroupOrder) > 0 { // as before it, when never arranged
 		providers = append(providers, map[string][]string{"groupOrder": b.GroupOrder})
+	}
+	if b.AutoGroups != nil && !b.AutoGroups.Zero() { // as before them, when left as they come
+		providers = append(providers, map[string]provider.AutoGroupChoices{"autoGroups": *b.AutoGroups})
 	}
 	if b.Plugins != nil && len(*b.Plugins) > 0 { // as before them, without one
 		providers = append(providers, map[string][]plugin.Entry{"plugins": *b.Plugins})
@@ -1404,12 +1489,26 @@ func syncedProviders(ps []provider.Provider) []provider.Provider {
 	for i := range ps {
 		ps[i].KeepLogin, ps[i].KeepLoginAs, ps[i].SwitchOnly, ps[i].RestartApp = false, "", false, false
 		ps[i].KeepSelf, ps[i].AutoSwitch, ps[i].AutoSwitchSet = false, false, false
+		ps[i].SwitchNext = ""
+		ps[i].PiAutoSwitch, ps[i].PiPool = false, nil
+		ps[i].CodexContinue = ""
 		ps[i].Isolated = false
 		// when it was edited goes with a change, never makes one: a
 		// bundle from before the stamps hashes as it did
 		ps[i].Edited = time.Time{}
 	}
 	return ps
+}
+
+// syncedGroups is gs as they are compared and uploaded: this computer's
+// own Routing-stage pin (First) and local reroute stamps (RoutedAt,
+// BehindAt), kept by Mirror and never synced, left out.
+func syncedGroups(gs []provider.Group) []provider.Group {
+	gs = slices.Clone(gs)
+	for i := range gs {
+		gs[i].First, gs[i].RoutedAt, gs[i].BehindAt = "", time.Time{}, nil
+	}
+	return gs
 }
 
 // unset says whether b holds nothing of its own in part p: no provider,
@@ -1479,8 +1578,16 @@ func libraryUnset(l *library.Bundle) bool {
 		return true
 	}
 	in := l.Instructions
+	// a set's sub-rules are the user's, empty or not (library/instr_pack.go)
+	for _, m := range l.Subs {
+		if len(m) > 0 {
+			return false
+		}
+	}
 	return blank(l.Texts) && blank(l.Extra) && !in.NoMemory &&
-		!slices.ContainsFunc(in.Sets, func(s library.InstrSet) bool { return s.ID != "" && s.ID != "default" || s.Name != "" || s.File != "" }) &&
+		!slices.ContainsFunc(in.Sets, func(s library.InstrSet) bool {
+			return s.ID != "" && s.ID != "default" || s.Name != "" || s.File != "" || len(s.Subs) > 0
+		}) &&
 		len(l.MCP) == 0 && len(l.Skills) == 0 && lenOf(l.SkillGroups) == 0 &&
 		lenOf(l.Subagents) == 0 && lenOf(l.Commands) == 0 && lenOf(l.Rules) == 0 && lenOf(l.Hooks) == 0 &&
 		lenOf(l.Env) == 0 && lenOf(l.Plugins) == 0 &&
@@ -1551,7 +1658,8 @@ func take(to *backup.Bundle, from backup.Bundle, part string) {
 			}
 			searches = &ss
 		}
-		to.Providers, to.Icons, to.Groups, to.Searches, to.Order, to.GroupOrder = ps, from.Icons, from.Groups, searches, from.Order, from.GroupOrder
+		to.Providers, to.Icons, to.Groups, to.Searches, to.Order, to.GroupOrder = ps, from.Icons, syncedGroups(from.Groups), searches, from.Order, from.GroupOrder
+		to.AutoGroups = from.AutoGroups
 		to.Plugins = from.Plugins
 		if from.Proxies != nil { // the saved proxies the providers name, their passwords as the keys are
 			px := slices.Clone(*from.Proxies)
@@ -1579,6 +1687,7 @@ func take(to *backup.Bundle, from backup.Bundle, part string) {
 			copy.TelegramToken, copy.TelegramChat, copy.TelegramAPI, copy.DiscordWebhook = to.Settings.TelegramToken, to.Settings.TelegramChat, to.Settings.TelegramAPI, to.Settings.DiscordWebhook
 			copy.PushoverToken, copy.PushoverUser = to.Settings.PushoverToken, to.Settings.PushoverUser
 			copy.DingTalkWebhook, copy.DingTalkSecret, copy.ServerChanKey = to.Settings.DingTalkWebhook, to.Settings.DingTalkSecret, to.Settings.ServerChanKey
+			copy.NtfyServer, copy.NtfyTopic, copy.NtfyToken = to.Settings.NtfyServer, to.Settings.NtfyTopic, to.Settings.NtfyToken
 			copy.OTel.Headers = nil
 			if strings.TrimRight(strings.TrimSpace(copy.OTel.Endpoint), "/") == to.Settings.OTel.Endpoint {
 				copy.OTel.Headers = to.Settings.OTel.Headers
@@ -1699,6 +1808,11 @@ func bring(b backup.Bundle, part string, own map[string]bool) error {
 		}
 		if err := provider.MirrorGroupOrder(b.GroupOrder); err != nil {
 			return err
+		}
+		if b.AutoGroups != nil { // nil from a magpie before them: the choices here stay
+			if err := provider.MirrorAutoGroupChoices(*b.AutoGroups); err != nil {
+				return err
+			}
 		}
 		// the plugins the providers come from, added here; never taken
 		// away, and one that can't be added is said, not a failed sync
@@ -2053,7 +2167,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			st.SignIns = local.SignIns.Hashes()
 			st.SignInsKept = local.SignIns.Kept()
 		}
-		st.Plugins = nil
+		st.Plugins, st.PluginsStay = nil, nil
 		if c.syncs("providers") {
 			st.Plugins = pluginNames(local.Plugins)
 		}
@@ -2161,9 +2275,13 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	// plugins removed on one side since the last sync: gone from the other
 	// too, and not brought back by the part that carries them
 	// providers not synced: their plugins neither (they ride that part)
-	var goneHere, goneThere []string
+	var goneHere, goneThere, staying []string
 	if c.syncs("providers") {
 		goneHere, goneThere = pluginPlan(st.Plugins, local.Plugins, remote.Plugins)
+		// but not one that serves a provider kept on this computer
+		if staying, goneThere, err = pluginsStaying(st.PluginsStay, goneThere, local.Plugins, remote.Plugins); err != nil {
+			return err
+		}
 	}
 	if len(goneHere) > 0 && remote.Plugins != nil {
 		kept := without(*remote.Plugins, goneHere)
@@ -2381,7 +2499,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			stuck = append(stuck, name)
 		}
 	}
-	if gone := slices.Concat(goneHere, goneThere); len(gone) > 0 && merged.Plugins != nil {
+	if gone := slices.Concat(goneHere, goneThere, staying); len(gone) > 0 && merged.Plugins != nil {
 		kept := without(*merged.Plugins, gone)
 		merged.Plugins = &kept
 	}
@@ -2412,7 +2530,11 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		var plan provider.SignInPlan
 		// the server's of the subscriptions left out here: not put in
 		// here, and going on up as they were, for the others
-		theirs, held := remote.SignIns.Except(c.SignInsExcept)
+		out, err := c.signInsOut()
+		if err != nil {
+			return err
+		}
+		theirs, held := remote.SignIns.Except(out)
 		theirs = theirs.LetGo(letGo(st.SignInsKept, local.SignIns))
 		merged.SignIns, plan, shared = provider.MergeSignIns(local.SignIns, theirs, st.SignIns)
 		merged.SignIns = merged.SignIns.With(held)
@@ -2506,7 +2628,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		st.SignInsStay = slices.Clone(signInsStay)
 		st.SignInsKept = local.SignIns.Kept()
 	}
-	st.Plugins = nil
+	st.Plugins, st.PluginsStay = nil, staying
 	if merged.Plugins != nil && c.syncs("providers") {
 		// on both sides now; a removal that failed here stays known, so
 		// the next sync tries it again

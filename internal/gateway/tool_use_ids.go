@@ -61,17 +61,22 @@ func clientToolUseIDs(body []byte) *heldIDs {
 		return nil
 	}
 	var seen *heldIDs
-	for mi := skipJSONSpace(msgs, 1); mi < len(msgs) && msgs[mi] != ']'; {
-		ms := mi
-		mi = skipJSONValue(msgs, mi)
-		el := msgs[ms:mi]
-		if len(el) > 0 && el[0] == '{' && (bytes.Contains(el, toolUseType) || mayEscapeASCII(el)) {
-			if content, ok := memberOf(el, "content"); ok && len(content) > 0 && content[0] == '[' && (bytes.Contains(content, toolUseType) || mayEscapeASCII(content)) {
+	// an id's block spells its kind as it is, unless the body escapes some
+	// letter; where the next one spelled so is says which messages, and
+	// which of their blocks, need reading
+	escaped := mayEscapeASCII(body)
+	kinds := cursorIn(msgs, bytesStr(toolUseType))
+	message := func(el []byte) bool {
+		ms := startIn(msgs, el)
+		mi := ms + len(el)
+		if len(el) > 0 && el[0] == '{' && (escaped || kinds.in(ms, mi)) {
+			if content, ok := memberOf(el, "content"); ok && len(content) > 0 && content[0] == '[' {
+				at := startIn(msgs, content)
 				for bi := skipJSONSpace(content, 1); bi < len(content) && content[bi] != ']'; {
 					bs := bi
 					bi = skipJSONValue(content, bi)
 					b := content[bs:bi]
-					if len(b) > 0 && b[0] == '{' && (bytes.Contains(b, toolUseType) || mayEscapeASCII(b)) {
+					if len(b) > 0 && b[0] == '{' && (escaped || kinds.in(at+bs, at+bi)) {
 						var typ, id []byte
 						for ki := skipJSONSpace(b, 1); ki < len(b) && b[ki] != '}'; {
 							ks := ki
@@ -113,12 +118,12 @@ func clientToolUseIDs(body []byte) *heldIDs {
 				}
 			}
 		}
-		mi = skipJSONSpace(msgs, mi)
-		if mi >= len(msgs) || msgs[mi] != ',' {
-			break
-		}
-		mi = skipJSONSpace(msgs, mi+1)
+		return true
 	}
+	if t, held := knownTalkOf(msgs); held {
+		return t.idsOf(&seen, message)
+	}
+	eachElement(msgs, message)
 	return seen
 }
 
@@ -277,6 +282,7 @@ type toolUseIDs struct {
 	seen   map[string]bool // this reply's own, so far
 	sse    bool
 	buf    stageBuf
+	places *relayPlaces
 }
 
 // said is whether the client holds id or this reply has said it.
@@ -318,6 +324,7 @@ func (t *toolUseIDs) event(ev []byte) []byte {
 			t.seen = map[string]bool{}
 		}
 		t.seen[id] = true
+		t.places.saw(len(t.seen))
 		return ev
 	}
 	salted := saltCallID(id, newID())
@@ -338,6 +345,7 @@ func (t *toolUseIDs) event(ev []byte) []byte {
 		t.seen = map[string]bool{}
 	}
 	t.seen[salted] = true
+	t.places.saw(len(t.seen))
 	return withData(ev, nd)
 }
 

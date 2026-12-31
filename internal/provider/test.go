@@ -97,7 +97,7 @@ var testPreset = Preset
 // 11-20: "Invalid API key" on every endpoint for a China key). Its
 // results say the region (Result.Region), for the editor to move there.
 // Nil when the key is refused there too, or the preset has no such pair.
-func (p Provider) testOtherPlace(ctx context.Context, out []Result) []Result {
+func (p *Provider) testOtherPlace(ctx context.Context, out []Result) []Result {
 	if !keyRefused(out) {
 		return nil
 	}
@@ -180,10 +180,19 @@ func keyRefused(rs []Result) bool {
 
 func (p Provider) test(ctx context.Context) []Result {
 	ctx = withUnreached(p.ownRequests(p.Via(ctx), probelog.KindTest))
-	if p.DecideOnly() {
+	if p.DecideOnly() || p.decidesAlone() {
 		return p.testDecide(ctx)
 	}
-	_, listErr := p.Fetch(ctx)
+	lctx := ctx
+	if by, ok := ctx.Deadline(); ok && len(p.KeysOn()) > 1 {
+		// each of its keys is asked for its list, which can take all the
+		// time there is: half of it is the question's (#9997, 50 keys at
+		// one NVIDIA: "no answer in 0s")
+		c, cancel := context.WithTimeout(ctx, time.Until(by)/2)
+		defer cancel()
+		lctx = c
+	}
+	_, listErr := p.Fetch(lctx)
 	if client := testClient(ctx); client != "" {
 		// the one endpoint that agent's requests go to
 		proto := clientProto(client, p.Speaks())
@@ -242,6 +251,9 @@ func (p Provider) test(ctx context.Context) []Result {
 		}
 		cur := model
 		ask := func(a Provider, m string) Result {
+			if proto == CodeAssist && translatedProbe != nil && a.IsPlugin() {
+				return a.testTranslated(p.askedAs(ctx, a), m)
+			}
 			sent := UpstreamName(p, m)
 			url, body := tiny(ctx, a, proto, sent)
 			actx, b := a.tested(p.askedAs(ctx, a), sent, url, body)
@@ -284,8 +296,42 @@ func (p Provider) test(ctx context.Context) []Result {
 		}
 	} else if p.Decides() {
 		out = append(out, p.testDecide(ctx)...)
+	} else if p.OpenAIDecisionModels() != nil {
+		out = append(out, p.testDecisions(ctx))
 	}
 	return out
+}
+
+// testDecisions asks an OpenAI key's Decisions API (POST /v1/decisions)
+// the smallest question, with the first Decisions model ticked in its
+// editor, as a routing rule's classifier asks it (OpenAIDecider): the
+// Endpoints test of its Decisions row (new_niu_ma on X). Only a Test the
+// user pressed asks it; with no model ticked nothing is sent.
+func (p *Provider) testDecisions(ctx context.Context) Result {
+	r := Result{Protocol: "decisions"}
+	for _, id := range p.OpenAIDecisionModels() {
+		if p.OpenAIDecides(id) {
+			r.Model = id
+			break
+		}
+	}
+	if r.Model == "" {
+		r.Error = "no Decisions model is ticked"
+		return r
+	}
+	q, _ := p.OpenAIDecider(r.Model)
+	t0 := time.Now()
+	err := q.AskSystemOne(ctx, r.Model)
+	r.Millis = time.Since(t0).Milliseconds()
+	if err != nil {
+		r.Error = err.Error()
+		if de := (*DecideError)(nil); errors.As(err, &de) {
+			r.Status = de.Status
+		}
+		return r
+	}
+	r.OK, r.Status = true, http.StatusOK
+	return r
 }
 
 // tiny is the smallest request for model on proto's endpoint, streamed as
@@ -300,6 +346,9 @@ func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, b
 		// /embeddings or /rerank (heatonz on Discord: a relay serving
 		// only those detected nothing, asked on /chat/completions; #10274:
 		// a Responses-only custom provider uses its Responses base)
+		if q.DashScopeEmbeds(model) {
+			return q.tinyDashScopeEmbed(model) // as the gateway asks it
+		}
 		if base := q.OpenAIBase(); base != "" {
 			return tinyRetrieval(base, kind, model)
 		}
@@ -308,7 +357,7 @@ func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, b
 		model = q.GeminiURLModel(q.modelOf(ctx), model) // its URL names it, nothing else
 	}
 	url, body = tinyBody(q, proto, model)
-	if q.Account != nil && q.Account.Stream && body != "" {
+	if q.Account != nil && q.Account.Stream && body != "" && proto != Gemini {
 		body = strings.TrimSuffix(body, "}") + `,"stream":true}`
 	}
 	if q.OpenCodeShaped(model) && body != "" {
@@ -346,7 +395,7 @@ func retrievalOf(model string) string {
 // (RetrievalModels) whatever its id says: a list's "type": "embedding" on
 // an id with no "embed" in it was asked to chat (JonahFu on X: Test on an
 // embedding model's own right-click).
-func (p Provider) retrievalOf(model string) string {
+func (p *Provider) retrievalOf(model string) string {
 	if kind := retrievalOf(model); kind != "" {
 		return kind
 	}
@@ -452,7 +501,7 @@ func probeStreaming(q Provider, proto Protocol, body string) string {
 // has no endpoint to go to. A Google sign-in's are asked through the
 // gateway's translator (testsTranslated). Vertex AI's generateContent is
 // asked as it is.
-func (p Provider) ModelTest() string {
+func (p *Provider) ModelTest() string {
 	if p.DecideOnly() {
 		if p.AsksDecideModels() {
 			return ""
@@ -462,7 +511,9 @@ func (p Provider) ModelTest() string {
 	if p.isClaudeAccount() || p.testsTranslated() || p.IsVertex() {
 		return ""
 	}
-	for _, pr := range p.Speaks() {
+	// one protocol at a time: asked of each provider on every Providers
+	// poll, and the first that is one answers
+	for pr := range p.speaking {
 		if pr == Chat || pr == Responses || pr == Anthropic || pr == Gemini && p.Gemini != "" {
 			return ""
 		}
@@ -479,14 +530,14 @@ func (p Provider) ModelTest() string {
 // name the model in headers of their own. Google's Decisions API, which
 // DecideAsk asks as it takes it, can be too, and Perplexity's and
 // NVIDIA's /v1/decisions.
-func (p Provider) AsksDecideModels() bool {
+func (p *Provider) AsksDecideModels() bool {
 	v := p.DecideVia()
 	return p.Decides() && (v == ViaSystemOne || v == ViaVercel || v == ViaCloudflare || v == ViaGoogle || v == ViaPerplexity || v == ViaNVIDIA)
 }
 
 // mantleBase is base for model at the prefix Mantle serves it under
 // (MantleBase), for a Mantle provider; base for any other.
-func (p Provider) mantleBase(base, model string) string {
+func (p *Provider) mantleBase(base, model string) string {
 	if !p.IsBedrockMantle() {
 		return base
 	}
@@ -608,9 +659,13 @@ func connecting(ctx context.Context) (_ context.Context, stop func()) {
 // endpoint; its chat image models still use chat completions. Copilot's
 // image models are the ones its own list says draw, as the gateway picks
 // them.
-func (p Provider) drawsOnImages(model string) bool {
+func (p *Provider) drawsOnImages(model string) bool {
 	if p.Chat == "" {
 		return false
+	}
+	if p.IsCloudflareAI() {
+		takes, _ := p.DrawsOnCloudflare(model)
+		return takes != ""
 	}
 	if p.Account != nil {
 		return p.Account.Agent == "copilot" && slices.ContainsFunc(catalog.LiveDrawersShared(p.ID), func(m catalog.Model) bool { return m.ID == model })
@@ -621,7 +676,7 @@ func (p Provider) drawsOnImages(model string) bool {
 // chatGPTDraws is whether model is one of the GPT Image family a ChatGPT
 // account draws with at its Codex backend's images API (the gateway's
 // drawsCodex and drawsFamily): the backend takes any gpt-image-* name.
-func (p Provider) chatGPTDraws(model string) bool {
+func (p *Provider) chatGPTDraws(model string) bool {
 	return p.Account != nil && p.Account.Agent == "codex" && p.Base(Responses) != "" && strings.HasPrefix(model, "gpt-image-")
 }
 
@@ -629,6 +684,9 @@ func (p Provider) chatGPTDraws(model string) bool {
 // next to nothing, at the lowest quality gpt-image offers, at the size
 // the vendor draws by default (the smallest one takes differs by model).
 func tinyDrawing(q Provider, model string) (url, body string) {
+	if takes, url := q.DrawsOnCloudflare(model); takes != "" {
+		return url, tinyCloudflare(takes)
+	}
 	req := map[string]any{"model": model, "prompt": "a dot", "n": 1}
 	if m := strings.ToLower(model); strings.Contains(m, "gpt-image") || strings.Contains(m, "chatgpt-image") {
 		req["quality"] = "low"
@@ -752,7 +810,7 @@ func (p Provider) TestEveryKey(ctx context.Context, models []string) []KeyTest {
 }
 
 func (p Provider) testOne(ctx context.Context, model string) Result {
-	if pat, off := ModelDisabled(p.ID, model); off {
+	if pat, off := ModelDisabled(&p, model); off {
 		// the user disabled it (#1867): not even a test reaches it
 		return Result{Model: model, Error: fmt.Sprintf("model %s/%s is disabled in magpie (it matches %q in Settings › Models › Disabled models)", p.ID, model, pat)}
 	}
@@ -829,9 +887,29 @@ func (p Provider) testOneOn(ctx context.Context, client, model string, acct Prov
 		b, _ := json.Marshal(map[string]any{"model": model, "prompt": "a dot", "n": 1, "quality": "low"})
 		return probe(ctx, p, Chat, strings.TrimRight(p.Base(Responses), "/")+"/images/generations", b, model, drawWait)
 	}
+	if client == ClientClaudeCode {
+		// a model its vendor serves on no Messages API (DashScope's
+		// kimi/kimi-k3.1-pro, #10597) is what the gateway translates
+		// Claude Code's requests for, onto the API that serves it and
+		// without Claude Code's headers, which go on Messages alone: it is
+		// tested as the gateway asks it, not on Messages, where it is
+		// refused whatever its key
+		if apis := p.APIs(model); apis != nil && !slices.Contains(apis, Anthropic) {
+			client, ctx = "", TestAs(ctx, "")
+		}
+	}
+	if kind, _ := PluginServing(p, model); client == "" && (kind == catalog.ServesEmbedding || kind == catalog.ServesRerank) {
+		// a plugin's embedding or rerank model is asked at its fetch's
+		// /embeddings or /rerank, where the gateway sends it (retrieve),
+		// not to chat (#10417)
+		url, body := tinyRetrieval(p.OpenAIBase(), kind, model)
+		return probe(ctx, p, Chat, url, []byte(body), model, testWait)
+	}
 	if p.testsTranslated() || client == "" && p.pluginTranslated(model) {
 		return p.testTranslated(ctx, model)
 	}
+	// at the Chat URL's own Responses API too, where the gateway asks it
+	p.AskResponsesAtChatBase(model)
 	var protos []Protocol
 	for _, pr := range p.Speaks() {
 		if pr == Chat || pr == Responses || pr == Anthropic || pr == Gemini {
@@ -863,6 +941,8 @@ func (p Provider) testOneOn(ctx context.Context, client, model string, acct Prov
 		}
 	} else if isClaude(model) && slices.Contains(protos, Anthropic) {
 		proto = Anthropic
+	} else if p.OnDeclaredResponses(model) {
+		proto = Responses
 	}
 	// a key made for that endpoint, else one made for any, that sees it
 	q, ok := p.keySeeing(proto, model)
@@ -899,7 +979,7 @@ func (p Provider) testOneOn(ctx context.Context, client, model string, acct Prov
 		// by is not one magpie sends them as
 		url, body := tinyDrawing(q, model)
 		r := probe(qctx, q, proto, url, []byte(body), model, drawWait)
-		if !r.OK && q.Account == nil && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" || r.Status == 400 && catalog.PointsToChat(r.Error)) {
+		if !r.OK && q.Account == nil && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" && !q.IsCloudflareAI() || r.Status == 400 && catalog.PointsToChat(r.Error)) {
 			url, body := tiny(qctx, q, proto, model)
 			qctx, b := q.tested(qctx, model, url, body)
 			if c := probe(qctx, q, proto, url, b, model, testWait); c.OK {
@@ -956,7 +1036,7 @@ const (
 
 // keysBarred says whether a key that's on sees model, by its plan and its
 // vendor's list, and every such key's own list of models leaves it out.
-func (p Provider) keysBarred(model string) bool {
+func (p *Provider) keysBarred(model string) bool {
 	sees := false
 	for _, k := range p.KeysOn() {
 		if !p.Serves(k, model) {
@@ -1104,7 +1184,7 @@ func (q Provider) routedTo(model string) Provider {
 // or key's that Test and TestModels set for p, and its row in the request
 // log is named for q (the row says who answered, as the gateway's rows do)
 // (#10484).
-func (p Provider) askedAs(ctx context.Context, q Provider) context.Context {
+func (p *Provider) askedAs(ctx context.Context, q Provider) context.Context {
 	if q.ProxyChoice() != p.ProxyChoice() {
 		ctx = q.Via(ctx)
 	}
@@ -1144,7 +1224,7 @@ func (p Provider) keyFor(proto Protocol) (Provider, bool) {
 
 // zenPublic is whether p is OpenCode Zen asked with the key OpenCode
 // sends signed out (public), which Zen's free models alone answer.
-func (p Provider) zenPublic() bool {
+func (p *Provider) zenPublic() bool {
 	return p.IsOpenCode() && p.Key == OpenCodeAnonymousKey
 }
 
@@ -1161,6 +1241,8 @@ const zenPublicNone = "no free model of OpenCode Zen is listed for this API: the
 // is served on, or none (z'x on Discord: Test asked public for
 // claude-fable-5 on Messages, gemini-3-flash on Gemini and big-pickle on
 // Responses, and every one failed, though big-pickle answers on chat).
+// One with an API of its own (testsApart) is asked only when nothing else
+// is left.
 func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 	k := q.first()
 	// a model the key's vendor lists it, and the user lets it serve
@@ -1177,9 +1259,10 @@ func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 		pools = append(pools, p.byProbeCost(ms))
 	}
 	pools = append(pools, p.byProbeCost(p.Available()))
+	apart := p.testsApart()
 	for _, want := range []func(string) bool{
 		func(id string) bool {
-			if p.drawsOnImages(id) {
+			if apart(id) {
 				return false
 			}
 			if apis := p.APIs(id); apis != nil {
@@ -1191,6 +1274,7 @@ func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 			}
 			return (proto != Anthropic || isClaude(id)) && !p.NamedOnlyOn(proto)
 		},
+		func(id string) bool { return !public && !apart(id) },
 		func(string) bool { return !public },
 	} {
 		for _, pool := range pools {
@@ -1220,6 +1304,30 @@ func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 		}
 	}
 	return ""
+}
+
+// testsApart is whether a model holds no conversation, having an API of
+// its own, so a test of a chat endpoint asks another: one that draws on an
+// images API, films, speaks, transcribes, embeds, ranks or decides, by the
+// preset's plan, the user's mark (ModelKind) or its name. Qwen's Token
+// Plan has models of all these kinds beside the ones that chat, every one
+// at $0 in the catalog, and no decision API set in magpie (DecidesModel
+// says no there), so Test could ask decision-model or a video model at
+// both of its endpoints, and show DashScope's "url error" for a key and
+// addresses that are right (wumengkang1989 on X).
+func (p Provider) testsApart() func(id string) bool {
+	plan := map[string]bool{}
+	for _, ms := range [][]catalog.Model{p.PlanDrawers(), p.PlanVideos(), p.PlanSpeakers(), p.PlanTranscribers(), p.PlanRetrieval("")} {
+		for _, m := range ms {
+			plan[m.ID] = true
+		}
+	}
+	kinds := p.modelKinds()
+	return func(id string) bool {
+		k := kinds(id)
+		return plan[id] || k != "" || p.servesOfKind(k, id) != "" || p.drawsOnImages(id) ||
+			catalog.FilmsID(id) || catalog.NamesVideo(id) || jevID(id) || isBailianDecision(id)
+	}
 }
 
 // probeTokens are about what a probe (tiny) costs: a short prompt with
@@ -1254,12 +1362,12 @@ func (p Provider) byProbeCost(ms []catalog.Model) []catalog.Model {
 		}
 		rk := rank{tier: 2}
 		switch {
-		case p.CountFree || p.costsNothing(m) || r.ListsFree(s, m):
+		case p.CountFree || p.costsNothing(m) || r.ListsFree(&s, m):
 			rk = rank{tier: 0}
 		default:
-			if up, ok := userPrice(s, p, m.ID); ok {
+			if up, ok := userPrice(&s, &p, m.ID); ok {
 				rk = rank{1, up.Cost(probeIn, probeOut, 0, 0)}
-			} else if pr, ok, _ := r.Prices(s, m.ID); ok {
+			} else if pr, ok, _ := r.Prices(&s, m.ID); ok {
 				rk = rank{1, pr.Cost(probeIn, probeOut, 0, 0)}
 			}
 		}
@@ -1323,7 +1431,7 @@ func AuthHeaders(p Provider, proto Protocol) map[string]string {
 
 // ownRequests is ctx with the requests sent under it written into the
 // request log as magpie's own, of kind (probelog), for p.
-func (p Provider) ownRequests(ctx context.Context, kind string) context.Context {
+func (p *Provider) ownRequests(ctx context.Context, kind string) context.Context {
 	account := ""
 	if p.Account != nil {
 		account = p.Account.User
@@ -1407,7 +1515,7 @@ func probeAt(ctx context.Context, p Provider, proto Protocol, url string, body [
 // /v1. Only a key's own base is asked so: a sign-in, a plugin, Azure,
 // Bedrock and Vertex AI have paths of their own, and a versioned base
 // (…/api/plan/v3) is the vendor's API as written (fixV1).
-func (p Provider) missingV1(proto Protocol, url string) (base, at string, ok bool) {
+func (p *Provider) missingV1(proto Protocol, url string) (base, at string, ok bool) {
 	end := map[Protocol]string{Chat: "/chat/completions", Responses: "/responses"}[proto]
 	if end == "" {
 		return "", "", false
@@ -1424,7 +1532,7 @@ func (p Provider) missingV1(proto Protocol, url string) (base, at string, ok boo
 // it is one a relay's /v1 may be missing from (missingV1): a URL, not an
 // account's or a cloud's, with no version in its path (catalog.Versioned:
 // a vendor's …/v3 or …/v1beta is its API as written); "" otherwise.
-func (p Provider) v1Missable(proto Protocol) string {
+func (p *Provider) v1Missable(proto Protocol) string {
 	if proto != Chat && proto != Responses || p.Account != nil || p.IsAzure() || p.IsBedrock() || p.IsVertex() {
 		return ""
 	}
@@ -1486,6 +1594,9 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if bytes.HasPrefix(body, []byte("--"+formBoundary)) {
+		req.Header.Set("Content-Type", "multipart/form-data; boundary="+formBoundary)
+	}
 	if proto == Anthropic {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
@@ -1558,7 +1669,7 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 						t.status = r.Status
 					}
 					if r.Error != "" {
-						t.err = errors.New(r.Error)
+						t.err = errors.New(p.MaskError(r.Error))
 					}
 				}
 				probelog.Note(ctx, t.url, http.MethodPost, t.start, t.status, t.err)
@@ -1631,10 +1742,10 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		return r
 	}
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	r.Error = APIError(b, res.Status)
-	if hint := p.RefusalHint(res.StatusCode, b); hint != "" {
-		r.Error += " — " + hint
-	}
+	// with what the user can do about it, as the gateway tells an agent
+	// (Provider.Explain): a ChatGPT API account OpenAI won't let share its
+	// plan said only OpenAI's words on every model's test (zyh6036 on X)
+	r.Error = p.Explain(APIError(b, res.Status), res.StatusCode, b)
 	if p.IsPlugin() && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") != "" && strings.Contains(strings.ToLower(r.Error), "queued") {
 		// asked not to wait (FallbackHeader), a plugin says its vendor's
 		// queue at once. A model in a queue is served, and an agent's
@@ -1643,9 +1754,9 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		r.OK, r.Queued, r.Error = true, r.Error, ""
 		return r
 	}
-	r.otherAPI = catalog.WrongEndpoint(res.StatusCode, b)
+	r.otherAPI = catalog.WrongEndpoint(res.StatusCode, b) || p.NotAsDeclared(proto, res.StatusCode, b)
 	r.Unserved = catalog.APIRefused(res.StatusCode, b)
-	r.modelGone = !r.otherAPI && !r.Unserved && modelUnservedHere(res.StatusCode, b)
+	r.modelGone = !r.otherAPI && !r.Unserved && (modelUnservedHere(res.StatusCode, b) || modelNotAtURL(res.StatusCode, b))
 	r.Refused = keyLacksModel(res.StatusCode, b, r.otherAPI, r.Unserved)
 	return r
 }
@@ -1666,9 +1777,19 @@ func modelUnservedHere(status int, body []byte) bool {
 	return ModelUnserved.Match(words) && !signInWords.Match(words)
 }
 
+// modelNotAtURL is DashScope's 400 for a model asked at an API it isn't
+// on, "url error, please check url!": its error page lists it under
+// InvalidParameter as the model's name not fitting the endpoint. On the
+// Messages API it stands inside an "event:error" body. It is the test's
+// alone, to ask another model: the gateway has asked the one the user
+// picked, and tells them the vendor's words.
+func modelNotAtURL(status int, body []byte) bool {
+	return status == http.StatusBadRequest && bytes.Contains(bytes.ToLower(body), []byte("url error, please check url"))
+}
+
 // testModels is how many models a test of one endpoint asks at most, the
 // first and the next ones when each is refused as a model the key isn't
-// served (Result.modelGone).
+// served, or one that isn't on the endpoint's API (Result.modelGone).
 const testModels = 3
 
 // streams reports whether a request body asks for a stream.
@@ -1774,8 +1895,16 @@ func restrictedHinted(b []byte) bool {
 // A firewall's block page is put in plain words (BlockedHint); Google's
 // "verify your account" refusal also says what to do about it, with the
 // link it gave.
+//
+// Those are read from what the vendor said, never the request a relay
+// echoes in its error (Unechoed): the session's own words are no block
+// page, verification or plan's refusal, and an echo of ~590KB read by
+// each of them took seconds a call under -race, long enough for the
+// gateway's keepalives to commit a 200 before the refusal was told
+// (#10873). The message itself is the body's, whole.
 func APIError(b []byte, fallback string) string {
-	if edgeBlocked.Match(b) && !restrictedHinted(b) {
+	said := Unechoed(b)
+	if edgeBlocked.Match(said) && !restrictedHinted(b) {
 		if said, ok := WebPage(b); ok && fallback != "" {
 			return fallback + ": " + said + " — " + BlockedHint
 		}
@@ -1784,13 +1913,13 @@ func APIError(b []byte, fallback string) string {
 		}
 		return fallback + " — " + BlockedHint
 	}
-	if link, ok := Verification(b); ok {
+	if link, ok := Verification(said); ok {
 		return VerifyMessage(apiError(b, fallback), link)
 	}
-	if cmdGoNoAPI.Match(b) {
+	if cmdGoNoAPI.Match(said) {
 		return apiError(b, fallback) + " — " + CommandCodeGoHint
 	}
-	if harnessOnly.Match(b) && !bytes.Contains(b, []byte(HarnessOnlyHint)) {
+	if harnessOnly.Match(said) && !bytes.Contains(b, []byte(HarnessOnlyHint)) {
 		return apiError(b, fallback) + " — " + HarnessOnlyHint
 	}
 	return apiError(b, fallback)
@@ -1910,10 +2039,14 @@ func VerifyMessage(said, link string) string {
 	return said + " — " + verifyAdvice + ": open the Antigravity app (or Gemini CLI) signed in to it and do what it asks, then try again"
 }
 
-// ErrorType is the kind of error a vendor's body names — the error's type
-// (rate_limit_error, usage_limit_reached), else its code — or "" when it
-// names none: what to set beside the status when a request failed.
+// ErrorType is the kind of error a vendor's body names — its canonical
+// type (TypedError), else the error's type (rate_limit_error,
+// usage_limit_reached), else its code — or "" when it names none: what to
+// set beside the status when a request failed.
 func ErrorType(b []byte) string {
+	if name, _ := TypedError(b); name != "" {
+		return name
+	}
 	var v struct {
 		Error json.RawMessage `json:"error"`
 		Type  string          `json:"type"`
@@ -1978,7 +2111,7 @@ func apiError(b []byte, fallback string) string {
 			Param   string `json:"param"`
 		}
 		if json.Unmarshal(v.Error, &e) == nil && e.Message != "" {
-			return withErrorFields(e.Message, e.Type, e.Code, e.Param)
+			return SaidTyped(withErrorFields(e.Message, e.Type, e.Code, e.Param), b)
 		}
 		var s string
 		if json.Unmarshal(v.Error, &s) == nil && s != "" {
@@ -1987,6 +2120,12 @@ func apiError(b []byte, fallback string) string {
 		if m := cmp.Or(v.Message, v.Msg); m != "" {
 			return m
 		}
+	}
+	// Google's OpenAI-compatible endpoint wraps its error in a list
+	// ([{"error":{…}}]), which was shown as the raw JSON
+	var list []json.RawMessage
+	if json.Unmarshal(b, &list) == nil && len(list) == 1 && bytes.HasPrefix(bytes.TrimSpace(list[0]), []byte("{")) {
+		return apiError(list[0], fallback)
 	}
 	// a web page in place of the API's answer is said for what it is, and
 	// an HTTP error with an empty body as refused with no details (a bare

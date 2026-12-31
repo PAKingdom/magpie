@@ -108,14 +108,23 @@ func keyLimited(next http.Handler) http.Handler {
 			// the Anthropic and OpenAI SDKs would otherwise retry a 429 or 503
 			w.Header().Set("X-Should-Retry", "false")
 			writeError(w, protoOfPath(r.URL.Path), status, err.Error())
-			c := callerOf(r)
-			appendUsage(r, usage.Record{Time: now, Agent: c.agent, Via: c.via, Requested: model, Status: status, Rejected: true,
-				Error: err.Error(), ErrType: errType, Endpoint: r.URL.Path, Session: sessionOf(r.Header), NativeSession: nativeSessionOf(r.Header)})
+			keyTurnedAway(r, now, model, status, errType, err.Error())
 			return
 		}
 		defer release()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// keyTurnedAway writes the usage row of a request its key's limit turned
+// away. Not inlined, for its row's 1 KB not to be on the stack of every
+// request that passes.
+//
+//go:noinline
+func keyTurnedAway(r *http.Request, at time.Time, model string, status int, errType, msg string) {
+	c := callerOf(r)
+	appendUsage(r, usage.Record{Time: at, Agent: c.agent, Via: c.via, Requested: model, Status: status, Rejected: true,
+		Error: msg, ErrType: errType, Endpoint: r.URL.Path, Session: sessionOf(r.Header), NativeSession: nativeSessionOf(r.Header)})
 }
 
 // withSpent is r with its caller's spent limits of some models on it
@@ -227,8 +236,10 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 	}
 	// an issued key is held to the limits of the key it was issued under
 	// too, which count every key issued under it: "issuerLimits"
+	var issuerLimits []budget.Status
 	if who.KeyID != "" && who.Issuer != nil && len(who.Issuer.Limits()) > 0 {
-		out["issuerLimits"] = budget.All(access.Key{ID: who.Issuer.KeyID, Name: who.Issuer.KeyName, Limit: who.Issuer.Limit, More: who.Issuer.More}, limitClock())
+		issuerLimits = forHolder(budget.All(access.Key{ID: who.Issuer.KeyID, Name: who.Issuer.KeyName, Limit: who.Issuer.Limit, More: who.Issuer.More}, limitClock()))
+		out["issuerLimits"] = issuerLimits
 	}
 	// "mcp", the MCP servers and tools a key is held to (access.Key.MCP)
 	if who.KeyID != "" && len(who.MCP) > 0 {
@@ -260,13 +271,43 @@ func (s *Server) keyLimit(w http.ResponseWriter, r *http.Request) {
 	if who.KeyID != "" && who.Issuer != nil && who.Issuer.MaxSessions > 0 {
 		out["issuerMaxSessions"] = who.Issuer.MaxSessions
 	}
-	if who.KeyID == "" || len(who.Limits()) == 0 {
+	// "skydive", how many minutes a day its Skydive sessions may go on
+	// (skydive_time.go), and its issuer's; "usedSeconds" is left out when
+	// it can't be read
+	if s := skydiveToday(&who); s != nil {
+		out["skydive"] = s
+	}
+	if s := skydiveToday(who.Issuer); s != nil {
+		out["issuerSkydive"] = s
+	}
+	if !who.Limited() {
 		writeJSON(w, 200, out)
 		return
 	}
-	all := budget.All(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit, More: who.More}, limitClock())
+	var all []budget.Status
+	if len(who.Limits()) > 0 {
+		all = forHolder(budget.All(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit, More: who.More}, limitClock()))
+	}
+	for _, st := range issuerLimits {
+		st.Issuer = true
+		all = append(all, st)
+	}
 	out["limited"], out["limit"], out["limits"] = true, budget.Binding(all), all
 	writeJSON(w, 200, out)
+}
+
+// forHolder is limits as the key's holder, who may be someone else on the
+// network, is told them, at /v1/magpie/me too: an "account" limit says its
+// window and not whose, the account being the owner's subscription, often
+// an email (#8362), and a usage log that can't be read isn't said where.
+func forHolder(limits []budget.Status) []budget.Status {
+	for i := range limits {
+		limits[i].Account, limits[i].UnreadFile = "", nil
+		if limits[i].Unread != "" {
+			limits[i].Unread = usage.LogUnreadable
+		}
+	}
+	return limits
 }
 
 // fullCaller: the caller may use all of this magpie, as its owner does:
@@ -281,6 +322,42 @@ func fullCaller(r *http.Request, who access.Identity) bool {
 	if who.KeyID == "" {
 		return local(r)
 	}
-	return (local(r) || sharedWith(r)) && !heldKey(who) && len(who.MCP) == 0 && !who.ReadOnly && !who.Browser &&
+	return (local(r) || sharedWith(r)) && wholeKey(who)
+}
+
+// wholeKey: who's key is held to nothing (fullCaller), so it is the
+// owner's own to use.
+func wholeKey(who access.Identity) bool {
+	return !heldKey(who) && len(who.MCP) == 0 && !who.ReadOnly && !who.Browser &&
 		who.Issuer == nil && who.Expires.IsZero() && who.MaxConcurrency == 0 && who.MaxSessions == 0
+}
+
+// refuseLent answers 403 to a key that isn't the owner's own to act with,
+// where what is asked can't be taken back or replaces this magpie: one held
+// to a budget, models or accounts (heldKey), and a short-lived one
+// (access.IssueKey), made for one agent or one CI job, whatever else it is
+// held to. So does access: such a key never holds a right to manage magpie
+// (adminOf). what says what the key doesn't do; it says whether it did.
+func refuseLent(w http.ResponseWriter, r *http.Request, what string) bool {
+	who := access.Caller(r.Context())
+	why := "held to a budget, models or accounts"
+	if !heldKey(who) {
+		if who.Issuer == nil && who.Expires.IsZero() {
+			return false
+		}
+		why = "a short-lived one, made for one agent or one job"
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]any{
+		"message": "this gateway key is " + why + ", so it " + what + ": use a key with full access",
+		"type":    "permission_error", "code": provider.KeyHeldCode}})
+	return true
+}
+
+// ownersClient: what this caller's client says of itself may stand for the
+// owner's. It is one with no key, let on as this computer is, or with a key
+// held to nothing. A client on a key made to give someone a part says what
+// its holder likes: the version of Codex it named went out in every request
+// of the owner's ChatGPT accounts until magpie was restarted.
+func ownersClient(who access.Identity) bool {
+	return who.KeyID == "" || wholeKey(who)
 }

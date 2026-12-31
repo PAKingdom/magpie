@@ -114,7 +114,20 @@ func (l *Library) hubServerFor(t *Target) *Server {
 	base := strings.TrimRight(gatewayOf(t), "/")
 	id := hubID(t) // twins share one (twins.go)
 	s := &Server{Name: HubEntry, Transport: "http", URL: base + gateway.HubMCPPath + url.PathEscape(id)}
-	if k := agent.KeyAt(base); k != gateway.Token {
+	if hubBridged(t, base) {
+		// the same router through `magpie mcp hub`, which sends the key
+		// itself (browsermcp's bridge)
+		s = &Server{Name: HubEntry, Transport: "stdio", Command: magpieCommand, Args: []string{"mcp", "hub", id}}
+		selfCommand(s)
+		if base != strings.TrimRight(gateway.URL(), "/") {
+			// an agent given a gateway of its own (agent.Agent.Gateway):
+			// that one, where its address would have gone
+			if s.Env == nil {
+				s.Env = map[string]string{}
+			}
+			s.Env["MAGPIE_GATEWAY"] = base
+		}
+	} else if k := agent.KeyAt(base); k != gateway.Token {
 		s.Headers = map[string]string{"Authorization": "Bearer " + k}
 	}
 	if t.MCP != nil && t.MCP.Format == fmtPIDesktop && loopbackBase(base) {
@@ -154,12 +167,87 @@ func (l *Library) hubServerFor(t *Target) *Server {
 	if t.MCP != nil && t.MCP.Format == fmtPiNative {
 		s.about = gateway.HubLine(hubAbouts(ss))
 		for _, a := range ss {
-			for _, n := range ownDirect(a) {
+			for _, n := range shownDirect(a) {
 				s.direct = append(s.direct, gateway.HubToolName(a.Name, n))
 			}
 		}
 	}
 	return s
+}
+
+// hubBridged says whether t is given the router as a command, `magpie mcp
+// hub <id>` by the path that stays put across updates (selfCommand), in
+// place of its address: Codex on this computer while the proxy settings
+// it reads catch 127.0.0.1 (agent.CodexProxyCatches). Its MCP client
+// sends a server's requests for 127.0.0.1 through HTTP_PROXY or
+// ALL_PROXY unless NO_PROXY names that address, and a proxy that doesn't
+// pass loopback on answers 502 with no body: "unexpected server
+// response: HTTP 502: , when send initialize request" (bxgz233 on X, the
+// ChatGPT app's Codex with all_proxy=socks5://… in the login shell). The
+// command reaches the gateway directly. With no such proxy the entry is
+// the address, and turns back into it once the proxy goes
+// (keepHubBridged).
+func hubBridged(t *Target, base string) bool {
+	return t != nil && t.MCP != nil && t.MCP.Format == fmtCodex && !t.MCP.WSL && t.Agent != nil && t.Agent.WSL == "" &&
+		loopbackBase(base) && codexProxied(t.MCP.Path, base)
+}
+
+// codexProxied is agent.CodexProxyCatches; a var for tests.
+var codexProxied = agent.CodexProxyCatches
+
+// hubShaped says whether e, an entry of Codex's or Claude Code's, is the
+// router's as magpie writes it: its address (gateway.HubMCPPath), or a
+// magpie program serving it (`magpie mcp hub`). Anything else under the
+// router's name is the user's own, and is left as they wrote it.
+func hubShaped(e map[string]any) bool {
+	if u, _ := e["url"].(string); strings.Contains(u, gateway.HubMCPPath) {
+		return true
+	}
+	c, _ := e["command"].(string)
+	var args []string
+	switch a := e["args"].(type) {
+	case []string:
+		args = a
+	case []any:
+		for _, x := range a {
+			v, _ := x.(string)
+			args = append(args, v)
+		}
+	}
+	return c != "" && magpieBinary(c) && len(args) == 3 && args[0] == "mcp" && args[1] == "hub" && args[2] != ""
+}
+
+// hubForms are, by the Codex config file, the target the last sync gave
+// the router to and whether it was given it as the command
+// (hubBridged): keepHubBridged syncs again once that changes.
+var hubForms = struct {
+	sync.Mutex
+	m map[string]hubForm
+}{m: map[string]hubForm{}}
+
+type hubForm struct {
+	t       *Target
+	base    string
+	bridged bool
+}
+
+// keepHubBridged syncs again when a Codex the router was given to now
+// takes the other form of its entry: a proxy set in the login shell, or
+// one taken out, since the last sync (proc.LoginEnv is read again each
+// minute, the system's proxy each 15 seconds).
+func keepHubBridged() {
+	hubForms.Lock()
+	var changed []string
+	for path, f := range hubForms.m {
+		if hubBridged(f.t, f.base) != f.bridged {
+			changed = append(changed, path)
+			delete(hubForms.m, path)
+		}
+	}
+	hubForms.Unlock()
+	if len(changed) > 0 {
+		resync("Codex's proxy changed (" + strings.Join(changed, ", ") + ")")
+	}
 }
 
 // loopbackBase: base is an http(s) address on this computer's loopback.
@@ -466,6 +554,19 @@ func ownRoute(s *Server) string {
 	return ""
 }
 
+// readsVideo is whether tool on s is magpie's own read_video, whether s
+// is the program that passes calls on to the gateway's route or is given
+// as that route's address.
+func readsVideo(s *Server, tool string) bool {
+	route := ownRoute(s)
+	if s.Remote() {
+		if u, err := url.Parse(s.URL); err == nil {
+			route = strings.TrimRight(u.Path, "/")
+		}
+	}
+	return gateway.IsReadVideo(route, tool)
+}
+
 // wantsCaller is whether a call of tool on s is made with the calling
 // agent's roots and name (imageMeta): magpie's image and memory servers,
 // and Magpie Artifacts' publish, which keeps who published a version and
@@ -473,11 +574,13 @@ func ownRoute(s *Server) string {
 // agent's session. The router runs `magpie mcp artifacts` once, in
 // magpie's own folder, so its bridge names neither (czr on Discord: a
 // page Pi published through the router was sent to Claude Code, in the
-// user's home). Its other tools read no folder and keep no agent.
+// user's home). Its read, data and check tools read and write files in
+// the agent's folder (file_path, out_dir), never in magpie's. Its others
+// touch no folder and keep no agent.
 // Magpie Mailbox's post keeps the agent that posted and its folder, as
 // publish does; reading keeps nothing.
 func wantsCaller(s *Server, tool string) bool {
-	return isSelf(s) || isMemory(s) || (serverKey(s) == artifactsKey && tool == artifactPublish) || (isMailbox(s) && tool == "post")
+	return isSelf(s) || isMemory(s) || (serverKey(s) == artifactsKey && slices.Contains(artifactsInFolder, tool)) || (isMailbox(s) && tool == "post")
 }
 
 // visitorServers are ss without those the hub's caller of ctx isn't
@@ -519,12 +622,20 @@ func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
 			}
 			listed[i] = true
 			noteCard(s, says, ts)
+			d := toolDefaultsOf(s)
 			for _, t := range ts {
 				var name string
 				if json.Unmarshal(t["name"], &name) != nil || name == "" || slices.Contains(s.DisabledTools, name) {
 					continue
 				}
-				lists[i] = append(lists[i], gateway.HubTool{Server: s.Name, Tool: name, Spec: t, Roots: wantsCaller(s, name), Wait: s.callWait()})
+				if readsVideo(s, name) && gateway.HubVideoRefusal(ctx) != "" {
+					continue
+				}
+				t = d.Relax(name, t)
+				if slices.Contains(s.ShownTools, name) {
+					t = gateway.HubAlwaysLoad(t)
+				}
+				lists[i] = append(lists[i], gateway.HubTool{Server: s.Name, Tool: name, Spec: t, Roots: wantsCaller(s, name), Client: wantsClient(s), Wait: s.callWait()})
 			}
 		}()
 	}
@@ -567,6 +678,13 @@ func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.
 	if slices.Contains(s.DisabledTools, tool) {
 		return nil, errors.New("the tool is turned off in magpie's Library")
 	}
+	// the router asks the gateway for it as this computer's own, so who
+	// asked is judged here, where every way to the router's tools passes
+	if readsVideo(s, tool) {
+		if why := gateway.HubVideoRefusal(ctx); why != "" {
+			return nil, errors.New(why)
+		}
+	}
 	var meta map[string]any
 	if wantsCaller(s, tool) {
 		meta = imageMeta(gateway.HubCallerOf(ctx))
@@ -585,10 +703,82 @@ func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.
 		}
 		meta[gateway.HubSessionMeta] = c.Session
 	}
+	// Forward _meta["magpie/client"] only (never workspace roots) across
+	// /mcp/magpie/hub bridges and to custom servers with PassClient opted in (#10906).
+	if c := gateway.HubCallerOf(ctx); c.Client != "" && wantsClient(s) {
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		if _, set := meta[gateway.HubClientMeta]; !set {
+			meta[gateway.HubClientMeta] = c.Client
+		}
+	}
+	// a header its server takes an argument in too is made from args after
+	args, _ = toolDefaultsOf(s).Fill(ctx, tool, args)
 	if s.Plugin != "" {
 		return pluginHubCall(ctx, gateway.HubAgentOf(agentID), s, tool, args)
 	}
 	return backendOf(s).call(ctx, tool, args, meta)
+}
+
+// Request forwards an MCP resources/* or prompts/* JSON-RPC request to server
+// through the same Library server pool and access checks as Call.
+func (theHub) Request(ctx context.Context, agentID, server, method string, params json.RawMessage) (json.RawMessage, error) {
+	switch method {
+	case "resources/list", "resources/read", "prompts/list", "prompts/get":
+	default:
+		return nil, fmt.Errorf("unsupported MCP primitive method %q", method)
+	}
+	ss := hubServers(agentID)
+	i := slices.IndexFunc(ss, func(s *Server) bool { return s.Name == server })
+	if i >= 0 && !gateway.HubVisitorOf(ctx).Runs(hubServerOf(ss[i])) {
+		return nil, errors.New("it isn't given to this caller. " + gateway.HubHeldReason(hubServerOf(ss[i])))
+	}
+	if i < 0 {
+		return nil, errors.New("it isn't in magpie's Library")
+	}
+	s := ss[i]
+	if s.Bridge != "" && gateway.FromRouter(ctx) {
+		return nil, errors.New("it is another magpie's router, which isn't run for a magpie's router")
+	}
+	c, err := backendOf(s).connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var pObj any
+	if len(params) > 0 && string(params) != "null" {
+		if uerr := json.Unmarshal(params, &pObj); uerr != nil {
+			return nil, fmt.Errorf("invalid params: %w", uerr)
+		}
+	}
+	m, err := c.ask(ctx, method, pObj)
+	if err != nil {
+		return nil, err
+	}
+	if m.Error != nil {
+		return nil, fmt.Errorf("%s: %s", method, m.Error.Message)
+	}
+	if len(m.Result) == 0 {
+		return json.RawMessage(`{}`), nil
+	}
+	return m.Result, nil
+}
+
+// isHubBridge is whether s points at another magpie's MCP router
+// (/mcp/magpie/hub...).
+func isHubBridge(s *Server) bool {
+	if !s.Remote() {
+		return false
+	}
+	u, err := url.Parse(s.URL)
+	return err == nil && strings.HasPrefix(u.Path, gateway.HubMCPAll)
+}
+
+// wantsClient is whether s receives _meta["magpie/client"] (without
+// workspace roots): another magpie's MCP router bridge, or a custom server
+// that opted in with PassClient (#10906).
+func wantsClient(s *Server) bool {
+	return isHubBridge(s) || s.PassClient
 }
 
 // keepsSession is whether s is told which of the hub's callers a call is
@@ -598,8 +788,7 @@ func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.
 // Magpie Browser. No other server is sent it.
 func keepsSession(s *Server) bool {
 	if s.Remote() {
-		u, err := url.Parse(s.URL)
-		return err == nil && strings.HasPrefix(u.Path, gateway.HubMCPAll)
+		return isHubBridge(s)
 	}
 	return len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "browser"
 }
@@ -672,7 +861,7 @@ var hubPool = struct {
 func hubKey(s *Server) string {
 	// with the opt-outs it is started with: turning them off starts it again
 	c := *noTrack(s.live())
-	c.Agents, c.DisabledTools, c.Accounts, c.Account = nil, nil, nil, ""
+	c.Agents, c.DisabledTools, c.ShownTools, c.ToolDefaults, c.Accounts, c.Account = nil, nil, nil, nil, nil, ""
 	b, _ := json.Marshal(c)
 	// the sign-in in use too: another account is another to start
 	in := s.Transport == "http" && mcpauth.SignedIn(s.Name, s.URL)
@@ -739,6 +928,10 @@ type backend struct {
 	// router: the server is another magpie's router, whose event stream
 	// says when its tools change (watch); watching, it is open now
 	router, watching bool
+	// changes is how often the server said its tools changed, and hearing,
+	// a goroutine is asking for them (hear)
+	changes int
+	hearing bool
 	// listing is closed when the list being asked for now is in (tools):
 	// every other list waits for it, not asking the server again; gaveUp,
 	// it ended with its caller, not with the server's answer
@@ -823,13 +1016,6 @@ func (b *backend) said() serverSays {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.says
-}
-
-// relist forgets the tools the server listed: it said they changed.
-func (b *backend) relist() {
-	b.mu.Lock()
-	b.listed = false
-	b.mu.Unlock()
 }
 
 // use and done count the calls using the server; it is ended hubIdle after
@@ -988,7 +1174,7 @@ func (b *backend) listAll(ctx context.Context) ([]map[string]json.RawMessage, er
 	if err != nil {
 		return nil, err
 	}
-	var all []map[string]json.RawMessage
+	all := toolsHeld{left: toolsLeft{server: b.s.Name}}
 	cursor := ""
 	for page := 0; page < maxToolPages; page++ {
 		var params any
@@ -1005,20 +1191,16 @@ func (b *backend) listAll(ctx context.Context) ([]map[string]json.RawMessage, er
 			}
 			return nil, errors.New("tools/list: " + m.Error.Message)
 		}
-		var r struct {
-			Tools      []map[string]json.RawMessage `json:"tools"`
-			NextCursor string                       `json:"nextCursor"`
-		}
-		if err := json.Unmarshal(m.Result, &r); err != nil {
+		tools, next, err := toolsPageOf(m.Result)
+		if err != nil {
 			return nil, errors.New("tools/list: " + err.Error())
 		}
-		all = append(all, r.Tools...)
-		if r.NextCursor == "" || r.NextCursor == cursor {
+		if !all.add(tools) || next == "" || next == cursor {
 			break
 		}
-		cursor = r.NextCursor
+		cursor = next
 	}
-	return all, nil
+	return all.tools, nil
 }
 
 // call runs one tool, with meta as its _meta when there is one, and is its
@@ -1282,6 +1464,7 @@ type streamConn struct {
 	stopped func()
 	once    sync.Once
 	says    serverSays
+	asked   serverAsks
 	// md: a command of the versions with no initialize, told what magpie
 	// is with each request (mcp_modern.go)
 	md *modern
@@ -1293,7 +1476,7 @@ type streamConn struct {
 // progress or log line goes to the call it is about (mcp_hub_notes.go).
 func (c *streamConn) read(b []byte, changed func()) {
 	var m rpcMsg
-	if json.Unmarshal(b, &m) != nil {
+	if m.read(b) != nil {
 		// a line that isn't JSON-RPC is a server logging to the wrong
 		// stream; agents pass over it too
 		return
@@ -1303,7 +1486,7 @@ func (c *streamConn) read(b []byte, changed func()) {
 	case m.Method != "" && len(id) > 0 && string(id) != "null":
 		// on a stream every reply shares, a question is the one call's
 		// waiting then
-		answerServer(&m, c.w.lone, c.send)
+		c.asked.answer(&m, c.w.lone, c.send)
 	case m.Method == "notifications/tools/list_changed":
 		changed()
 	case m.Method == "notifications/progress":
@@ -1361,6 +1544,9 @@ func (c *streamConn) close() {
 
 // dialStdio starts the command s runs, as the check starts it.
 func dialStdio(s *Server, changed func()) (*streamConn, error) {
+	if run := inProcess(s); run != nil {
+		return dialInProcess(run, changed), nil
+	}
 	// the hub's server lives until the hub ends it, not with a request
 	tree, stdin, stdout, errs, stop, bad := startServer(context.Background(), s, "", "")
 	if bad != nil {
@@ -1399,7 +1585,7 @@ func dialStdio(s *Server, changed func()) (*streamConn, error) {
 	go func() {
 		before(exited)
 		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 64*1024), 16<<20)
+		sc.Buffer(make([]byte, 64*1024), messageMost)
 		for sc.Scan() {
 			c.read(sc.Bytes(), changed)
 		}
@@ -1459,8 +1645,7 @@ func dialSSE(ctx context.Context, s *Server, changed func()) (*streamConn, error
 			return nil, errors.New("its event stream ended")
 		}
 		if e.name == "endpoint" {
-			base, _ := url.Parse(s.URL)
-			if endpoint, err = base.Parse(strings.TrimSpace(e.data)); err != nil {
+			if endpoint, err = sseEndpoint(s.URL, res, e.data); err != nil {
 				res.Body.Close()
 				cancel()
 				return nil, errors.New("endpoint: " + err.Error())

@@ -28,16 +28,18 @@ var keySlotFree = []string{
 	"POST " + provider.RemoteCodexResetPath, "POST " + StatuslinePath, "POST " + KeysPath,
 	"DELETE " + KeysPath + "/{id}", "POST " + OIDCKeysPath, "POST " + provider.RemoteProvePath,
 	"POST " + RestartPath, "POST " + provider.RemoteUpdatePath, "POST " + update.PushPath, "POST /v1/messages/count_tokens",
-	"POST " + claudeMCPPath + "{token}", "/mcp/{name}", "/mcp/run/{name}", SearchMCPPath, VisionMCPPath,
+	"POST " + claudeMCPPath + "{token}", "POST " + visitorRunPath + "{run}/v1/messages", visitorRunPath + "{run}/mcp", "/mcp/{name}", "/mcp/run/{name}", SearchMCPPath, "POST " + FirecrawlSearchPath, FirecrawlPath + "/", VisionMCPPath,
 	ImageMCPPath, BrowserMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPFiles + "{name}",
 	// an artifact page's API: only a browser on this computer, at a loopback
 	// Host, reaches it, never with a gateway key (artifactAPIOpen)
-	"POST " + ArtifactPagePath + "{ref}/_api/db", "POST " + ArtifactPagePath + "{ref}/_api/publish", "POST " + ArtifactPagePath + "{ref}/_api/meta", "POST " + ArtifactPagePath + "{ref}/_api/upload", "POST " + ArtifactPagePath + "{ref}/_api/assets", "POST " + ArtifactPagePath + "{ref}/_api/sample", "POST " + ArtifactPagePath + "{ref}/_api/files", "POST " + ArtifactPagePath + "{ref}/_api/mcp", "POST " + ArtifactPagePath + "{ref}/_api/dictation", "POST " + ArtifactPagePath + "{ref}/_api/tts", "POST " + ArtifactPagePath + "{ref}/_api/comments", "GET " + artifactBlobPath + "{id}", ToolsMCPPath, ToolsMCPOne + "{plugin}",
+	"POST " + ArtifactPagePath + "{ref}/_api/db", "POST " + ArtifactPagePath + "{ref}/_api/publish", "POST " + ArtifactPagePath + "{ref}/_api/meta", "POST " + ArtifactPagePath + "{ref}/_api/search", "POST " + ArtifactPagePath + "{ref}/_api/upload", "POST " + ArtifactPagePath + "{ref}/_api/assets", "POST " + ArtifactPagePath + "{ref}/_api/sample", "POST " + ArtifactPagePath + "{ref}/_api/files", "POST " + ArtifactPagePath + "{ref}/_api/reads", "POST " + ArtifactPagePath + "{ref}/_api/session", "POST " + ArtifactPagePath + "{ref}/_api/endpoints", "POST " + ArtifactPagePath + "{ref}/_api/server", "POST " + ArtifactPagePath + "{ref}/_api/call", "POST " + ArtifactPagePath + "{ref}/_api/desktop", "POST " + ArtifactPagePath + "{ref}/_api/mcp", "POST " + ArtifactPagePath + "{ref}/_api/dictation", "POST " + ArtifactPagePath + "{ref}/_api/tts", "POST " + ArtifactPagePath + "{ref}/_api/comments", "POST " + ArtifactPagePath + "{ref}/_api/comment-image", "GET " + ArtifactPagePath + "{ref}/_api/comment-image/{img}", "POST " + ArtifactPagePath + "{ref}/_api/shell", "POST " + ArtifactPagePath + "{ref}/_api/telemetry", "GET " + ArtifactLibsPath + "{name}", "GET " + artifactBlobPath + "{id}", ToolsMCPPath, ToolsMCPOne + "{plugin}",
 	HubMCPPath + "{agent}", HubMCPAll, "/", "POST " + joinData, AdminPath,
 	// CLIProxyAPI's management API: answered from the quotas, sent on nowhere
 	mgmtAPICallPattern, mgmtPattern,
 	// an agent's files for another computer: made here, no model asked
 	"POST " + AgentConfigPath,
+	// another computer's agents told by its magpie: kept here, no model asked
+	"POST " + provider.RemoteAgentReportPath,
 	// Try now from a magpie window beside this one: a program on this
 	// computer alone, never with a gateway key (unrestAsked)
 	"POST " + UnrestPath,
@@ -48,6 +50,9 @@ var keySlotFree = []string{
 	// rest go as a lifted one does (toldAsked)
 	"GET " + ToldPath,
 	"POST " + ToldPath,
+	// a permission question of Claude Code's on this computer alone, asked
+	// beside the turn it is of (claudeCheckAsked)
+	"POST " + ClaudeCheckPath,
 	// the chat page's files are kept in magpie, never sent to a model
 	"POST " + ChatPagePath + "/anthropic/v1/files", "DELETE " + ChatPagePath + "/anthropic/v1/files/{id}",
 }
@@ -55,7 +60,7 @@ var keySlotFree = []string{
 // keySlotGets are the GETs that spend as a chat does, so a key's
 // MaxConcurrency holds them: a realtime session's upgrade, its slot held
 // while the session lasts.
-var keySlotGets = []string{"GET /v1/realtime", "GET /realtime"}
+var keySlotGets = []string{"GET /v1/realtime", "GET /realtime", "GET /v1/live"}
 
 // Every route is judged for a key's MaxConcurrency: held (keySlotRoutes)
 // or not (keySlotFree, or a GET's other than keySlotGets), never both, and

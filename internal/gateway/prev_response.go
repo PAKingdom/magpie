@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +48,9 @@ const (
 	// turn's items, shared, not copied, and bytes several turns share are
 	// counted once, for as long as any of them is kept (prevChunk)
 	prevCap = 256 << 20
+	// prevCapMin is the smallest cap prevCapForLimit sets under a tight
+	// Go memory limit.
+	prevCapMin = 1 << 20
 	// prevReplyMax is the most of one reply read for its output
 	prevReplyMax = 64 << 20
 )
@@ -69,6 +74,20 @@ type prevTurn struct {
 	// the provider and key whose reply the output is, as relayed
 	// (prevRoute), kept or not; empty for a translated reply
 	made string
+	// the id was given to two conversations (put): it names neither
+	twice bool
+}
+
+// prevTurnCost is about what a kept turn takes beside its items: itself,
+// its place in the map and the list.
+const prevTurnCost = 512
+
+// head is what t takes beside its items' bytes. Each turn has a list of its
+// own of the whole conversation's items, so for one of many small items the
+// lists take far more than the items do.
+func (t *prevTurn) head() int {
+	return prevTurnCost + len(t.items)*itemCost + len(t.chunks)*itemCost +
+		len(t.key.scope) + len(t.key.id) + len(t.upstreamID) + len(t.route) + len(t.made)
 }
 
 // prevChunk is one buffer kept turns' items lie in, counted in the
@@ -79,16 +98,58 @@ type prevStore struct {
 	mu    sync.Mutex
 	m     map[prevKey]*list.Element
 	order list.List // front the newest
-	size  int
+	size  int       // the items' bytes
+	heads int       // what the turns take beside them (head)
 	cap   int
 	ttl   time.Duration
 	now   func() time.Time
 }
 
-var prevResponses = newPrevStore(prevCap, prevTTL)
+var prevResponses = newPrevStore(prevCapForLimit(debug.SetMemoryLimit(-1)), prevTTL)
 
 func newPrevStore(cap int, ttl time.Duration) *prevStore {
 	return &prevStore{m: map[prevKey]*list.Element{}, cap: cap, ttl: ttl, now: time.Now}
+}
+
+// prevCapForLimit bounds prevResponses to at most a quarter of the effective
+// Go memory limit (clamped to [prevCapMin, prevCap]) so the cache plus Go
+// object/slice overhead cannot permanently exceed softMemoryLimit() (e.g.
+// 256 MiB in a 1 GiB container -> 64 MiB cache) and pin GC at 100% CPU (#10952).
+func prevCapForLimit(limit int64) int {
+	if limit <= 0 || limit == math.MaxInt64 {
+		return prevCap
+	}
+	c := int(min(limit/4, int64(prevCap)))
+	if c < prevCapMin {
+		return prevCapMin
+	}
+	return c
+}
+
+// setCap updates the byte budget of s and evicts oldest entries down to cap.
+func (s *prevStore) setCap(cap int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cap = cap
+	for s.over() && s.order.Back() != nil {
+		s.drop(s.order.Back())
+	}
+}
+
+// most bounds what the turns take in all, heads included: cap, or
+// prevCapMin, the least it is set to, where that is more. s.mu is held.
+func (s *prevStore) most() int { return max(s.cap, prevCapMin) }
+
+// over is whether the oldest turn has to go. s.mu is held.
+func (s *prevStore) over() bool { return s.size > s.cap || s.size+s.heads > s.most() }
+
+// SyncPrevResponseCap updates prevResponses' byte budget to match the active
+// Go memory limit (debug.SetMemoryLimit(-1)) and returns the cap applied.
+// Called by softMemoryLimit() after establishing the daemon's soft limit.
+func SyncPrevResponseCap() int {
+	cap := prevCapForLimit(debug.SetMemoryLimit(-1))
+	prevResponses.setCap(cap)
+	return cap
 }
 
 func (s *prevStore) get(k prevKey) (*prevTurn, bool) {
@@ -103,18 +164,47 @@ func (s *prevStore) get(k prevKey) (*prevTurn, bool) {
 		s.drop(e)
 		return nil, false
 	}
+	if t.twice {
+		return nil, false
+	}
 	s.order.MoveToFront(e)
 	return t, true
 }
 
-func (s *prevStore) put(t *prevTurn) {
-	if t.own > s.cap/2 {
-		return // one turn would push out nearly everything
+// continues is whether t is the conversation old is, taken on: old's
+// items are the first of t's. A turn kept again under its id (the same
+// reply read twice), or the next turn of its conversation under the
+// same id (an upstream whose ids repeat), is; another conversation's
+// turn under the id is not.
+func (t *prevTurn) continues(old *prevTurn) bool {
+	if old.twice || len(old.items) > len(t.items) {
+		return false
 	}
+	for i, it := range old.items {
+		if !bytes.Equal(it, t.items[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *prevStore) put(t *prevTurn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.m[t.key]; ok {
+		old := e.Value.(*prevTurn)
 		s.drop(e)
+		if s.now().Sub(old.at) <= s.ttl && !t.continues(old) {
+			// the id an upstream gave another conversation's turn too
+			// (one whose ids repeat, as a relay's chatcmpl-7): kept as
+			// naming neither, so a client that names it is told it
+			// isn't held rather than given the other's conversation
+			// (hnss on X)
+			t = &prevTurn{key: t.key, twice: true}
+		}
+	}
+	if !t.twice && (t.own > s.cap/2 || t.own+t.head() > s.most()/2) {
+		return // one turn would push out nearly everything
 	}
 	t.at = s.now()
 	s.m[t.key] = s.order.PushFront(t)
@@ -126,7 +216,8 @@ func (s *prevStore) put(t *prevTurn) {
 			s.size += c.size
 		}
 	}
-	for s.size > s.cap {
+	s.heads += t.head()
+	for s.over() {
 		s.drop(s.order.Back())
 	}
 	// and what has outlived its time, from the oldest
@@ -139,6 +230,7 @@ func (s *prevStore) drop(e *list.Element) {
 	t := e.Value.(*prevTurn)
 	s.order.Remove(e)
 	delete(s.m, t.key)
+	s.heads -= t.head()
 	for _, c := range t.chunks {
 		if c.refs--; c.refs == 0 {
 			s.size -= c.size
@@ -374,6 +466,10 @@ type prevAsk struct {
 	// for any relayed try
 	mu           sync.Mutex
 	answered, by string
+	// the conversation given back isn't one magpie serves: the answer's
+	// status, and why (tooMuch)
+	status  int
+	refusal string
 }
 
 type prevAskKey struct{}
@@ -388,6 +484,53 @@ func prevAskOf(ctx context.Context) *prevAsk {
 func prevHeld(r *http.Request) bool {
 	a := prevAskOf(r.Context())
 	return a != nil && a.known
+}
+
+// prevTooMuch is the refusal of a request whose named response's
+// conversation, with what it adds, is more than magpie serves: its status,
+// zero for any other request, and why.
+func prevTooMuch(r *http.Request) (int, string) {
+	if a := prevAskOf(r.Context()); a != nil {
+		return a.status, a.refusal
+	}
+	return 0, ""
+}
+
+// tooMuch judges body with prior put back ahead of its input as the same
+// conversation sent whole is judged before anything reads it
+// (readRequestBody): its bytes, most at the largest, its values, and the
+// room it takes until ctx is done, which it takes. A few bytes name a
+// conversation of any size, and a chain of small requests one that no
+// request may hold.
+func (a *prevAsk) tooMuch(ctx context.Context, prior []json.RawMessage, body []byte, most int64) bool {
+	size, values := int64(len(body)), 0
+	for _, it := range prior {
+		size += int64(len(it)) + 1
+	}
+	if size > most {
+		a.status, a.refusal = http.StatusRequestEntityTooLarge, overLimit(most).Error()
+		return true
+	}
+	// counted as valuesIn does: quickly, and past the strings only when
+	// that is enough to matter
+	for _, count := range []func([]byte) int{valuesIn, valuesCounted} {
+		values = valuesIn(body)
+		for _, it := range prior {
+			values += count(it) + 1
+		}
+		if values <= valuesMost && int64(values)*valueCost <= size {
+			break
+		}
+	}
+	if err := overValues(values, valuesMost); err != nil {
+		a.status, a.refusal = http.StatusRequestEntityTooLarge, err.Error()
+		return true
+	}
+	if err := bodyRoom.take(ctx, max(size, int64(values)*valueCost)); err != nil {
+		a.status, a.refusal = http.StatusServiceUnavailable, err.Error()
+		return true
+	}
+	return false
 }
 
 // prevClientWhole is whether the client replayed the conversation whole
@@ -427,7 +570,7 @@ func noteAnswered(r *http.Request, route, by string) {
 // previousResponse gives a Responses request that names a response magpie
 // holds the conversation whole, and keeps the reply for the next turn.
 // Its done is deferred by the caller.
-func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) (http.ResponseWriter, *http.Request, []byte, func()) {
+func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte, most int64) (http.ResponseWriter, *http.Request, []byte, func()) {
 	nothing := func() {}
 	if from != provider.Responses {
 		return w, r, body, nothing
@@ -456,6 +599,9 @@ func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Prot
 		return w, r, body, nothing
 	}
 	if ask.known {
+		if ask.tooMuch(r.Context(), prior, body, most) {
+			return w, r.WithContext(context.WithValue(r.Context(), prevAskKey{}, ask)), body, nothing
+		}
 		input = append(prior[:len(prior):len(prior)], fresh...)
 		if b, err := json.Marshal(input); err == nil {
 			q["input"] = b
@@ -497,19 +643,19 @@ func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Prot
 		// the answer note is wanted for a request naming none too
 		r = r.WithContext(context.WithValue(r.Context(), prevAskKey{}, ask))
 	}
-	sink := &conversationWriter{captureResponseWriter: &captureResponseWriter{
-		ResponseWriter: w, full: &spool{limit: prevReplyMax, pattern: "magpie-prevresp-*"},
-	}}
+	sink := &conversationWriter{captureResponseWriter: &captureResponseWriter{ResponseWriter: w}}
+	sink.events = newReplyEvents(&spool{limit: prevReplyMax, pattern: "magpie-prevresp-*"}, func() string { return sink.Header().Get("Content-Type") })
 	return sink, r, body, func() {
-		defer sink.full.discard()
-		if sink.status != 0 && sink.status != http.StatusOK || sink.full.cut() {
+		defer sink.events.sp.discard()
+		sink.events.end()
+		if sink.status != 0 && sink.status != http.StatusOK || sink.events.cut() {
 			return
 		}
-		reply, err := sink.full.read()
-		if err != nil || len(reply) == 0 {
+		reply, size, err := sink.events.sp.open()
+		if err != nil || size == 0 {
 			return
 		}
-		id, output, ok := prevReply(sink.Header().Get("Content-Type"), reply)
+		id, output, ok := prevReplyIn(sink.Header().Get("Content-Type"), reply, size)
 		if !ok {
 			return
 		}
@@ -563,39 +709,91 @@ func clientWholeHistory(fresh []json.RawMessage) bool {
 		return false
 	}
 	for _, raw := range fresh[:len(fresh)-1] {
-		var it map[string]json.RawMessage
-		if json.Unmarshal(raw, &it) != nil {
-			continue
-		}
-		if _, has := it["id"]; !has {
-			continue
-		}
-		var typ string
-		json.Unmarshal(it["type"], &typ)
-		if typ == "reasoning" || idOptional[typ] {
+		if typ, id := itemIDType(raw); id && (typ == "reasoning" || idOptional[typ]) {
 			return true
 		}
 	}
 	return false
 }
 
+// itemIDType is whether an input item, valid JSON (an element of a
+// request's decoded input, or one magpie made), names an id at its top,
+// and its type: what json.Unmarshal into a map read, a key as it
+// unquotes and the last of a key given twice, a type that isn't a string
+// "". Read off its keys in place: the map copied every item, and every
+// Codex turn (store off) went through its whole history so, ~10 ms and
+// the body's size again on a 2 MB request.
+func itemIDType(raw []byte) (typ string, id bool) {
+	raw = trimJSON(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return "", false
+	}
+	var tv []byte
+	eachMember(raw, func(key, val []byte) bool {
+		switch name, _ := keyName(key); string(name) {
+		case "id":
+			id = true
+		case "type":
+			tv = val
+		}
+		return true
+	})
+	if id && len(tv) > 0 && tv[0] == '"' {
+		typ, _ = unquoteJSON(tv)
+	}
+	return typ, id
+}
+
+// readFailure reads r, keeping the first error but EOF it gave.
+type readFailure struct {
+	r   io.Reader
+	err error
+}
+
+func (f *readFailure) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err != nil && err != io.EOF && f.err == nil {
+		f.err = err
+	}
+	return n, err
+}
+
 // prevReply is a Responses reply's id and output items, a stream's or a
 // whole body's; ok false for one that didn't complete.
 func prevReply(ctype string, reply []byte) (id string, output []json.RawMessage, ok bool) {
+	return prevReplyIn(ctype, bytes.NewReader(reply), int64(len(reply)))
+}
+
+// prevReplyIn is prevReply of the size bytes r holds, a kept reply's
+// spool. A stream is read an event at a time, each where it lies: it was
+// read back whole into one buffer of its size, ~830 KB for a long reply,
+// and every event of it copied out again as a string to be dropped.
+func prevReplyIn(ctype string, r io.Reader, size int64) (id string, output []json.RawMessage, ok bool) {
+	var head [6]byte
+	n, err := io.ReadFull(r, head[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", nil, false
+	}
+	lead := head[:n]
 	var resp json.RawMessage
-	if strings.Contains(ctype, "event-stream") || bytes.HasPrefix(reply, []byte("event:")) || bytes.HasPrefix(reply, []byte("data:")) {
+	if strings.Contains(ctype, "event-stream") || bytes.HasPrefix(lead, readEventField) || bytes.HasPrefix(lead, readDataField) {
 		items := map[int]json.RawMessage{}
-		readSSE(bytes.NewReader(reply), func(event, data string) error {
+		// a reply that can't be read to its end is no reply; one the scanner
+		// stops in (a line past its limit) keeps what came before, as
+		// read whole it did
+		src := &readFailure{r: r}
+		readSSEViews(io.MultiReader(bytes.NewReader(lead), src), func(event string, data []byte) error {
 			if !prevEventKept(event, data) {
 				return nil
 			}
+			// what is kept is copied out of data (RawMessage's own)
 			var e struct {
 				Type        string          `json:"type"`
 				Response    json.RawMessage `json:"response"`
 				Item        json.RawMessage `json:"item"`
 				OutputIndex int             `json:"output_index"`
 			}
-			if json.Unmarshal([]byte(data), &e) != nil {
+			if json.Unmarshal(data, &e) != nil {
 				return nil
 			}
 			if e.Type == "" {
@@ -610,37 +808,49 @@ func prevReply(ctype string, reply []byte) (id string, output []json.RawMessage,
 				resp = e.Response
 			}
 			return nil
-		})
-		if len(resp) == 0 {
+		}, nil)
+		if src.err != nil || len(resp) == 0 {
 			return "", nil, false
 		}
 		resp = withStreamedOutput(resp, items)
 	} else {
-		resp = reply
+		resp = make([]byte, max(size, int64(n)))
+		k := copy(resp, lead)
+		m, err := io.ReadFull(r, resp[k:])
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			return "", nil, false
+		}
+		resp = resp[:k+m]
 	}
-	var r struct {
+	var out struct {
 		ID     string            `json:"id"`
 		Object string            `json:"object"`
 		Status string            `json:"status"`
 		Output []json.RawMessage `json:"output"`
 	}
-	if json.Unmarshal(resp, &r) != nil || r.ID == "" || r.Status == "failed" || r.Status == "cancelled" {
+	if json.Unmarshal(resp, &out) != nil || out.ID == "" || out.Status == "failed" || out.Status == "cancelled" {
 		return "", nil, false
 	}
-	return r.ID, r.Output, true
+	return out.ID, out.Output, true
 }
+
+var prevKeptTypes = [...][]byte{[]byte("response.output_item.done"), []byte("response.completed"), []byte("response.incomplete"), []byte(`\u`)}
 
 // prevEventKept is whether an event of a streamed reply may be one
 // prevReply keeps: an item done or the reply's end, by its name or its
 // type. Every delta was decoded to be dropped, thousands in a long reply.
 // A type written with \u escapes is decoded to be sure.
-func prevEventKept(event, data string) bool {
+func prevEventKept(event string, data []byte) bool {
 	switch event {
 	case "response.output_item.done", "response.completed", "response.incomplete":
 		return true
 	}
-	return strings.Contains(data, "response.output_item.done") || strings.Contains(data, "response.completed") ||
-		strings.Contains(data, "response.incomplete") || strings.Contains(data, `\u`)
+	for _, t := range prevKeptTypes {
+		if bytes.Contains(data, t) {
+			return true
+		}
+	}
+	return false
 }
 
 // prevDelta is body, a Responses request magpie gave its conversation
@@ -663,10 +873,14 @@ func prevDelta(r *http.Request, p provider.Provider, body []byte) ([]byte, bool)
 		return body, false
 	}
 	items, ok := inputList(q["input"])
-	if !ok || len(items) != a.total || a.fresh > len(items) {
+	if !ok {
 		return body, false
 	}
-	in, err := json.Marshal(items[len(items)-a.fresh:])
+	cut, ok := prevCut(a, items, placedReasoning(r.Context()))
+	if !ok {
+		return body, false
+	}
+	in, err := json.Marshal(items[cut:])
 	if err != nil {
 		return body, false
 	}
@@ -681,6 +895,44 @@ func prevDelta(r *http.Request, p provider.Provider, body []byte) ([]byte, bool)
 		return body, false
 	}
 	return nb, true
+}
+
+// prevCut is where the client's new input starts in items, the
+// conversation magpie gave a.total items as the tries left it: false when
+// they changed it in number. A step withReasoningText gave its
+// placeholder reasoning (placedNoReasoning) has one item more, which
+// neither the client nor the upstream wrote: when placed, those are not
+// counted, and one leading a new item goes with it (#10684: a reply of a
+// call alone otherwise sent every turn after it whole).
+func prevCut(a *prevAsk, items []json.RawMessage, placed bool) (int, bool) {
+	if a.fresh > a.total {
+		return 0, false
+	}
+	if len(items) == a.total {
+		return a.total - a.fresh, true
+	}
+	if !placed || len(items) < a.total {
+		return 0, false
+	}
+	extra := 0
+	for _, it := range items {
+		if placedNoReasoning(it) {
+			extra++
+		}
+	}
+	if len(items)-extra != a.total {
+		return 0, false
+	}
+	cut := len(items)
+	for left := a.fresh; left > 0; cut-- {
+		if !placedNoReasoning(items[cut-1]) {
+			left--
+		}
+	}
+	for cut > 0 && placedNoReasoning(items[cut-1]) {
+		cut--
+	}
+	return cut, true
 }
 
 // prevRefused is an upstream's answer that it doesn't hold the previous
@@ -733,8 +985,13 @@ func prevElsewhere(r *http.Request, p provider.Provider, body []byte, force bool
 		return body
 	}
 	items, ok := inputList(q["input"])
-	if !ok || !a.clientWhole && len(items) != a.total {
+	if !ok {
 		return body
+	}
+	if !a.clientWhole {
+		if n, ok = prevCut(a, items, placedReasoning(r.Context())); !ok {
+			return body
+		}
 	}
 	if a.clientWhole {
 		// the whole conversation is the client's own replay: every item

@@ -65,6 +65,7 @@ type shelfEntry struct {
 	BackLine   string          `json:"backLine,omitempty"`
 	BackMsg    string          `json:"backMsg,omitempty"`
 	Told       string          `json:"told,omitempty"`
+	Under      string          `json:"under,omitempty"`
 	Started    time.Time       `json:"started,omitzero"`
 	Tools      []string        `json:"tools,omitempty"`
 	At         time.Time       `json:"at"`
@@ -88,6 +89,9 @@ type shelfEntryLine struct {
 	UUID string `json:"uuid"`
 	Seq  int    `json:"seq"`
 	Told string `json:"told,omitempty"`
+	// Reply is callLine's; a file an older magpie wrote has none, and no
+	// reply sent without its calls is found by such a line
+	Reply string `json:"reply,omitempty"`
 }
 
 type shelfEntryCache struct {
@@ -127,18 +131,18 @@ func (b *subscriptionBridge) keepShelf() {
 		s.mu.Lock()
 		gone := s.gone
 		s.mu.Unlock()
-		if gone || !s.saved() || !time.Now().Before(s.expires()) {
+		if gone || !s.saved() || !s.answered() || !time.Now().Before(s.expires()) {
 			continue
 		}
 		e := shelfEntry{Session: s.session, Sessions: s.sessions, Owner: s.owner, Conv: s.conv, Key: s.key,
 			Behind: s.behind, BehindTurn: s.behindTurn, BehindLine: s.behindLine, BehindMsg: s.behindMsg,
-			BackKey: s.backKey, BackLine: s.backLine, BackMsg: s.backMsg, Told: s.told, Started: s.started,
+			BackKey: s.backKey, BackLine: s.backLine, BackMsg: s.backMsg, Told: s.told, Under: s.under, Started: s.started,
 			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean, OneOff: s.oneOff,
 			Cache: shelfEntryCache{s.cachePrefix.count, s.cachePrefix.floor, s.cachePrefix.ttl}}
 		lines, seq := s.savedLines()
 		for id, l := range newestLines(lines, linesMost) {
 			if l.uuid != "" { // a call whose line wasn't read has no place to cut at
-				e.Lines = append(e.Lines, shelfEntryLine{Call: id, UUID: l.uuid, Seq: l.seq, Told: l.told})
+				e.Lines = append(e.Lines, shelfEntryLine{Call: id, UUID: l.uuid, Seq: l.seq, Told: l.told, Reply: l.reply})
 			}
 		}
 		if len(e.Lines) > 0 {
@@ -171,6 +175,22 @@ func (b *subscriptionBridge) keepShelf() {
 		return
 	}
 	log.Printf("claude: %d saved session(s) kept for the next start", len(entries))
+}
+
+// answered is whether s's session has its reply. A one-off's is shelved
+// before Claude Code has written the reply's line (written), and ends with
+// the gateway: resumed by the next one, it would be a session with the first
+// ask and no answer (#10125), where its next turn told anew has both.
+func (s *savedSession) answered() bool {
+	if s.written == nil {
+		return true
+	}
+	select {
+	case <-s.written:
+		return s.whole
+	default:
+		return false
+	}
 }
 
 // loadShelf puts the saved sessions an earlier gateway left on the shelf,
@@ -238,7 +258,7 @@ func (e shelfEntry) saved() *savedSession {
 	}
 	s := &savedSession{session: e.Session, sessions: e.Sessions, owner: e.Owner, conv: e.Conv, key: e.Key,
 		behind: e.Behind, behindTurn: e.BehindTurn, behindLine: e.BehindLine, behindMsg: e.BehindMsg,
-		backKey: e.BackKey, backLine: e.BackLine, backMsg: e.BackMsg, told: e.Told, started: e.Started,
+		backKey: e.BackKey, backLine: e.BackLine, backMsg: e.BackMsg, told: e.Told, under: e.Under, started: e.Started,
 		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, oneOff: e.OneOff, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
 	// a line with no uuid has no place to cut at, and a count below its
 	// lines' is a misreading: neither is taken
@@ -249,7 +269,7 @@ func (e shelfEntry) saved() *savedSession {
 		if s.lines == nil {
 			s.lines = map[string]callLine{}
 		}
-		s.lines[l.Call] = callLine{uuid: l.UUID, seq: l.Seq, told: l.Told}
+		s.lines[l.Call] = callLine{uuid: l.UUID, seq: l.Seq, told: l.Told, reply: l.Reply}
 	}
 	if s.lines != nil {
 		s.lineSeq = e.LineSeq

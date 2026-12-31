@@ -129,6 +129,10 @@ type WorkBuddyCheckin struct {
 	// many before it the same day did the same.
 	Offline bool `json:"offline,omitempty"`
 	Tries   int  `json:"tries,omitempty"`
+	// Fails is how many of the daily check-in's own asks in a row the
+	// vendor answered without the credits (failsAfter): what the check-in
+	// alert goes by.
+	Fails int `json:"fails,omitempty"`
 	// By is the vendor whose check-in it is: "" WorkBuddy's, "trae"
 	// Trae CN's; never kept.
 	By string `json:"by,omitempty"`
@@ -672,7 +676,7 @@ func wbPluginAccounts(pp plugin.Provider) []wbAccount {
 // settings say to: two minutes after it starts, every wbCheckinEvery after
 // that, and as the Beijing day turns, until ctx ends.
 func KeepWorkBuddyCheckedIn(ctx context.Context) {
-	keepCheckedIn(ctx, "workbuddy", newWBCheckiner(), func() bool { return settings.Shared().WorkBuddyCheckin })
+	keepCheckedIn(ctx, "workbuddy", newWBCheckiner(), func() bool { return settings.Ref().WorkBuddyCheckin })
 }
 
 // keepCheckedIn runs c while on says to. The clock is looked at every

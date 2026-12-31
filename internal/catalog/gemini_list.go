@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yetone/magpie/internal/redirect"
 )
 
 // FetchGemini lists the models at a Gemini API's base (…/v1beta), as
@@ -47,12 +50,34 @@ func FetchGeminiAs(ctx context.Context, base, key string, headers map[string]str
 	at := base + "/models"
 	var out []Model
 	token := ""
+	// the page size asked: Google's most, 1000, lowered for a relay that
+	// takes fewer (smallerPage), 0 for none asked
+	size := 1000
 	for range 20 {
-		u := at + "?pageSize=1000"
-		if token != "" {
-			u += "&pageToken=" + url.QueryEscape(token)
+		var page []Model
+		var next string
+		var status int
+		var err error
+		var u string
+		for {
+			q := url.Values{}
+			if size > 0 {
+				q.Set("pageSize", strconv.Itoa(size))
+			}
+			if token != "" {
+				q.Set("pageToken", token)
+			}
+			u = at
+			if len(q) > 0 {
+				u += "?" + q.Encode()
+			}
+			page, next, status, err = geminiPage(ctx, u, key, headers, auth.Bearer)
+			smaller, ok := smallerPage(err, size)
+			if !ok {
+				break
+			}
+			size = smaller
 		}
-		page, next, status, err := geminiPage(ctx, u, key, headers, auth.Bearer)
 		if err != nil && status == http.StatusUnauthorized && auth.Retry && !auth.Bearer && key != "" && !userAuthorization(headers) {
 			// a relay that takes the key as a Bearer token alone
 			var again error
@@ -116,17 +141,14 @@ func geminiPage(ctx context.Context, u, key string, headers map[string]string, b
 	for k, v := range headers {
 		PutUserHeader(req.Header, k, v)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := redirect.Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return nil, "", 0, err
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if res.StatusCode != http.StatusOK {
-		if msg := errorMessage(b); msg != "" {
-			return nil, "", res.StatusCode, fmt.Errorf("%s: %s (%s)", u, res.Status, msg)
-		}
-		return nil, "", res.StatusCode, fmt.Errorf("%s: %s", u, res.Status)
+		return nil, "", res.StatusCode, listRefused(ctx, u, res, b)
 	}
 	var v struct {
 		Models []geminiModel `json:"models"`

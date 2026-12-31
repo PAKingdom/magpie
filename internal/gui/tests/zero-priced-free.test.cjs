@@ -15,8 +15,8 @@ const { chromium, webkit } = require("playwright");
 const assets = path.resolve(__dirname, "../assets");
 const words = {
   en: { edit: "Edit", free: "free", zero: "free: listed at $0 on this provider", plan: "free: it doesn't use the plan's credits" },
-  zh: { edit: "编辑", free: "免费", zero: "免费：此服务商标价为 $0", plan: "免费：不消耗套餐积分" },
-  "zh-TW": { edit: "編輯", free: "免費", zero: "免費：此服務商標價為 $0", plan: "免費：不消耗套餐積分" },
+  zh: { edit: "编辑", free: "免费", zero: "免费：此供应商标价为 $0", plan: "免费：不消耗套餐积分" },
+  "zh-TW": { edit: "編輯", free: "免費", zero: "免費：此供應商標價為 $0", plan: "免費：不消耗套餐積分" },
   ja: { edit: "編集", free: "無料", zero: "無料：このプロバイダーでの価格は $0 です", plan: "無料：プランのクレジットを消費しません" },
   de: { edit: "Bearbeiten", free: "kostenlos", zero: "kostenlos: bei diesem Anbieter mit $0 gelistet", plan: "kostenlos: verbraucht keine Credits des Tarifs" },
 };
@@ -71,13 +71,21 @@ function serve(lang) {
   };
 }
 
-// a picker row's free tag: its text, its hover, and whether it sits in the row
-const tagOf = (row) => row.evaluate((li) => {
+// a picker row's free tag: its text, its hover, and whether it sits in the
+// row. The list is drawn again just after it opens: a row found and then
+// drawn anew measures 0, so the one in the page is asked for again
+const tagOf = async (row) => {
+  let tag;
+  do tag = await row.evaluate(measure); while (tag === "gone");
+  return tag;
+};
+const measure = (li) => {
+  if (!li.isConnected) return "gone";
   const f = li.querySelector(".badge.free");
   if (!f) return null;
   const r = li.getBoundingClientRect(), b = f.getBoundingClientRect();
   return { text: f.textContent, title: f.title, inside: b.width > 4 && b.left >= r.left && b.right <= r.right + 0.5 };
-});
+};
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const width of [1100, 420]) {
@@ -96,7 +104,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // the agent's model picker
         await page.goto("http://magpie.test/");
-        await page.locator('#nav [data-view="agents"]').click();
+        await page.locator('#nav button[data-view="agents"]').click();
+        await page.locator(".agent-more").click(); // Codex isn't on magpie here: its row is in the fold
         await page.locator('#agents [data-key="model"]').first().click();
         const row = (label) => page.locator("#list li:not(.group):not(.custom)", { hasText: label }).first();
         await row("Nemotron Lite").waitFor();

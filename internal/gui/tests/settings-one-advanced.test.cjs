@@ -112,13 +112,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const models = await page.evaluate(() => [...document.querySelectorAll("#modelsMoreList > .row")].map((r) => r.id));
           assert.deepEqual(models, want, "Models' Advanced in the page's order");
           assert(await page.evaluate(() => document.querySelector("#disabledModelsList").compareDocumentPosition(document.querySelector("#modelsMore")) & Node.DOCUMENT_POSITION_FOLLOWING), "Disabled models above Advanced");
-          // Allowances: the usage rows, then Telegram's server, which gateway
-          // mode leaves out with the Alerts
+          // Allowances: the usage rows, then Telegram's server and ntfy's,
+          // which gateway mode leaves out with the Alerts
           const usage = await page.evaluate(() => [...document.querySelectorAll("#usageMore .row")].filter((r) => !r.hidden).map((r) => r.id));
-          assert.equal(usage.at(-1) === "telegramApiRow", !gateway, `Telegram's server last in the app only: ${usage}`);
-          // Privacy: the local model's, PP-OCR's, the images', the gateway's
+          assert.deepEqual(usage.filter((id) => /^(telegram|ntfy)/.test(id)), gateway ? [] : ["telegramApiRow", "ntfyServerRow"], `the alerts' servers in the app only: ${usage}`);
+          if (!gateway) assert.equal(usage.at(-1), "ntfyServerRow", `the alerts' servers last: ${usage}`);
+          // Privacy & Security: the local model's, PP-OCR's, the images', how
+          // a new routing group starts (bxgz233 on X), the gateway's, then
+          // the skill check's switch (gandli on X)
+          await page.locator("#privacyMoreList > #skillCheckRow").waitFor({ state: "attached" });
           const parts = await page.evaluate(() => [...document.querySelectorAll("#privacyMoreList > .row")].map((r) => r.dataset.part));
-          assert.deepEqual([...new Set(parts)], ["pm", "ocr", "img", "keep"], parts.join(" "));
+          assert.deepEqual([...new Set(parts)], ["pm", "ocr", "img", "groups", "keep", "check"], parts.join(" "));
           assert(!(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)), "nothing wider than the window");
           if (process.env.ARTIFACT_DIR) {
             await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });

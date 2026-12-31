@@ -11,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/proc"
 )
 
 // The transcript has a message only once it ends, so on its own the
@@ -111,7 +114,7 @@ type tapStream struct {
 // nil, with no tap, where that can't be done. path maps a path of the
 // helper's to Claude Code's (shim.path).
 func newTap(path func(string) string) (*tap, []string) {
-	dir, err := os.MkdirTemp("", tapPrefix+strconv.Itoa(os.Getpid())+"-")
+	dir, err := appdir.MkdirTemp("", tapPrefix+strconv.Itoa(os.Getpid())+"-")
 	if err != nil {
 		return nil, nil
 	}
@@ -128,7 +131,7 @@ func newTap(path func(string) string) (*tap, []string) {
 	t.rd = bufio.NewReaderSize(t.f, 1<<20)
 	// BUN_OPTIONS is split at whitespace, with no quoting: a path with a
 	// space in it takes its short name, or there is no tap
-	preload := path(shortPath(js))
+	preload := path(proc.ShortPath(js))
 	if runtime.GOOS == "windows" && !strings.HasPrefix(preload, "/") {
 		preload = filepath.ToSlash(preload)
 	}

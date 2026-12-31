@@ -14,10 +14,12 @@ import (
 
 	"github.com/yetone/magpie/internal/capre"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
+	"github.com/yetone/magpie/internal/usageapi"
 )
 
 // traceJSON is the gateway's routing trace since the page last asked.
@@ -354,8 +356,10 @@ func publicRefs() func(string) string {
 // pick, the group and the groups in it (未寒 on Discord: the live view
 // still said group/auto-<model>). The gateway keeps group/auto-<slug> in
 // the trace and its history (provider.CanonicalRef); r's own pointers are
-// the trace's, so what changes is copied first.
+// the trace's, so what changes is copied first. Its levels are by their
+// names too (gateway.Route.NamedLevels).
 func publicRoute(r gateway.Route, pub func(string) string) gateway.Route {
+	r = r.NamedLevels()
 	r.Model = pub(r.Model)
 	if r.For != nil {
 		f := *r.For
@@ -427,6 +431,9 @@ func mainView(q url.Values) string {
 		if tab := q.Get("tab"); tab == "requests" || tab == "usage" {
 			view += "&tab=" + tab
 		}
+		if q.Get("tab") == "usage" && q.Get("recap") == "1" {
+			view += "&recap=1"
+		}
 		if card := q.Get("card"); q.Get("tab") == "usage" && card != "" {
 			view += "&card=" + url.QueryEscape(card)
 		}
@@ -460,8 +467,9 @@ func mainURL(view, query string) string { return "/?view=" + view + query }
 // restart to update) as ShowMain takes it: a name, never parameters.
 func argView(s string) string { return url.QueryEscape(s) }
 
-// quotaView opens the Usage overview at a provider/account card, or at
-// the period of one of magpie's own totals (trayTotal). Invalid provider
+// quotaView opens the Usage overview at a provider/account card, at
+// the period of one of magpie's own totals (trayTotal), or a spend cap's
+// provider in its editor (traySpend). Invalid provider
 // names fall back to the overview without a target.
 func quotaView(id string) string {
 	view := "usage&tab=usage"
@@ -469,6 +477,13 @@ func quotaView(id string) string {
 		// magpie's own total: the Requests tab at its period, which sums
 		// what the total does (trayTotalSum)
 		return "usage&tab=requests&period=" + string(p)
+	}
+	if c, ok := strings.CutPrefix(id, traySpend); ok {
+		// a spend cap or a budget: the provider's editor, where it is set
+		if pid, _, _ := strings.Cut(c, "|"); mainName.MatchString(pid) {
+			return "providers&edit=" + url.QueryEscape(pid)
+		}
+		return view
 	}
 	provider, _, hasAccount := strings.Cut(id, "|")
 	if mainName.MatchString(provider) {
@@ -478,6 +493,42 @@ func quotaView(id string) string {
 		}
 	}
 	return view
+}
+
+// Alma's subagents send the thread's id followed by :subagent: and a
+// UUID. The thread, not the request id, is what Alma lists (#11166).
+var almaSubagent = lazyre.New(`^(alma:[^:\s]+):subagent:(?i:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$`)
+
+// routingTitles looks up the parents in the same pass, but only Routing
+// borrows their titles. A child's own title or recorded prompt wins.
+func routingTitles(keys []string) map[string]string {
+	lookup := slices.Clip(keys)
+	parents := map[string]string{}
+	for _, k := range keys {
+		if m := almaSubagent.FindStringSubmatch(k); m != nil {
+			parents[k] = m[1]
+			lookup = append(lookup, m[1])
+		}
+	}
+	local := sessions.Titles(lookup)
+	if len(parents) == 0 {
+		return withGatewayTitles(local, keys)
+	}
+	// Only the requested keys go back. A prompt recorded for the parent
+	// isn't a title from Alma, even when the page asks for both.
+	out := map[string]string{}
+	for _, k := range keys {
+		if name := local[k]; name != "" {
+			out[k] = name
+		}
+	}
+	withGatewayTitles(out, keys)
+	for k, p := range parents {
+		if name := local[p]; name != "" && out[k] == "" {
+			out[k] = name
+		}
+	}
+	return out
 }
 
 // withGatewayTitles fills in, for each agent:id key the agent's own files
@@ -557,7 +608,7 @@ func traceRoutes(mux *http.ServeMux) {
 			return
 		}
 		if len(in.Sessions) > 0 && len(in.IDs) == 0 {
-			writeJSON(rw, map[string]any{"titles": withGatewayTitles(sessions.Titles(in.Sessions), in.Sessions)})
+			writeJSON(rw, map[string]any{"titles": routingTitles(in.Sessions)})
 			return
 		}
 		if !in.Groups {
@@ -621,6 +672,55 @@ func traceRoutes(mux *http.ServeMux) {
 			return
 		}
 		http.Error(rw, "route history is no longer available", http.StatusNotFound)
+	})
+	// the routing behind a try a Remote magpie answered, asked of that
+	// magpie by the route id its reply named, with the key the try went
+	// with (provider.AskRemoteRoute; enocxzlw on X): an error says why it
+	// can't be read, never an empty route
+	mux.HandleFunc("GET /api/gateway/remote-route", func(rw http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		id, err := strconv.ParseInt(q.Get("route"), 10, 64)
+		if err != nil || id <= 0 {
+			http.Error(rw, "invalid route id", http.StatusBadRequest)
+			return
+		}
+		p, err := provider.Find(q.Get("provider"))
+		if err != nil || p == nil || !p.IsRemoteMagpie() {
+			http.Error(rw, "no such remote magpie", http.StatusNotFound)
+			return
+		}
+		var at time.Time
+		if ms, err := strconv.ParseInt(q.Get("at"), 10, 64); err == nil && ms > 0 {
+			at = time.UnixMilli(ms)
+		}
+		route, err := provider.AskRemoteRoute(r.Context(), *p, q.Get("key"), id, at)
+		if err != nil {
+			writeJSON(rw, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(rw, map[string]any{"route": route})
+	})
+	// a Remote magpie's routing group, for the stage to hang under its
+	// leaf (provider.RemotePlan, kept a while; enocxzlw on X): an error
+	// says it is unknown, and the leaf is drawn as it was
+	mux.HandleFunc("GET /api/gateway/remote-plan", func(rw http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		model := strings.TrimSpace(q.Get("model"))
+		if model == "" || len(model) > 512 {
+			http.Error(rw, "invalid model", http.StatusBadRequest)
+			return
+		}
+		p, err := provider.Find(q.Get("provider"))
+		if err != nil || p == nil || !p.IsRemoteMagpie() {
+			http.Error(rw, "no such remote magpie", http.StatusNotFound)
+			return
+		}
+		plan, err := provider.RemotePlan(r.Context(), *p, q.Get("key"), model, q.Get("fresh") == "1")
+		if err != nil {
+			writeJSON(rw, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(rw, map[string]any{"plan": usageapi.StagePlan(plan)})
 	})
 	mux.HandleFunc("GET /api/gateway/trace", func(rw http.ResponseWriter, r *http.Request) {
 		gw := served.Load()
@@ -692,6 +792,8 @@ func traceRoutes(mux *http.ServeMux) {
 			// the day the Usage page reads, not of the last few requests
 			// the trace still keeps (#3351)
 			out["tallies"] = gateway.DayTallies()
+			// and which of those providers and accounts there still are
+			out["serves"] = servesNow()
 		}
 		writeJSON(rw, out)
 	})
@@ -742,3 +844,38 @@ var ownerUnrest = gateway.OwnerUnrest
 // ownerReconnect asks the magpie serving the gateway to connect anew to
 // an MCP server it holds. Swapped in tests.
 var ownerReconnect = gateway.OwnerReconnect
+
+// servedProvider is a provider as it is configured now: the name it is
+// shown by, the ids it had before it was renamed, and the ids of its
+// accounts or keys (Weighed.AccountID).
+type servedProvider struct {
+	Name     string   `json:"name"`
+	Was      []string `json:"was,omitempty"`
+	Accounts []string `json:"accounts,omitempty"`
+}
+
+// servesNow is every provider there is now, by its id, switched off ones
+// included. The day's tallies and the requests the gateway keeps name
+// whatever was weighed then: a provider deleted or renamed since, or an
+// account removed from one, stayed in the Routing page's Accounts and keys
+// all day beside those there are (#5895, cxzlw on Discord). Nil while the
+// list can't be read whole: none is then known to be gone.
+func servesNow() map[string]servedProvider {
+	defer provider.Hold()()
+	if provider.ListUnread() {
+		return nil
+	}
+	out := map[string]servedProvider{}
+	for _, p := range provider.All() {
+		s := servedProvider{Name: p.Shown(), Was: p.Was}
+		for _, a := range p.AccountIDs() {
+			s.Accounts = append(s.Accounts, a.ID)
+		}
+		// a sign-in that says no user is in no such list, yet weighed by it
+		if id := p.AccountID(); id != "" && !slices.Contains(s.Accounts, id) {
+			s.Accounts = append(s.Accounts, id)
+		}
+		out[p.ID] = s
+	}
+	return out
+}

@@ -44,6 +44,12 @@ var (
 func carefulDoubt(a *provider.Account, al provider.Allowance, known bool, model string, caps provider.WindowCaps, now time.Time) string {
 	at, failed, ok := usageRead(a.UsageAgent(), a.User)
 	age := now.Sub(at)
+	if known && a.UsageAgent() == "claude" && provider.ClaudeReadsAsked() {
+		// Claude's allowance read only when the user asks: its last
+		// reading is what routing goes by, however old. Held for its age,
+		// the account would answer nothing till the next refresh.
+		return ""
+	}
 	switch {
 	case !ok:
 		return "its usage hasn't been read yet"
@@ -87,7 +93,7 @@ func readCareful(ctx context.Context, ps []provider.Provider, models []string) {
 				continue
 			}
 			caps := provider.HoldCaps(p, a.Agent, a.User)
-			if !caps.Holds() {
+			if !caps.HoldsAt() {
 				continue
 			}
 			al, known := allowances(a.UsageAgent())[a.User]
@@ -110,7 +116,10 @@ func readCareful(ctx context.Context, ps []provider.Provider, models []string) {
 	defer cancel()
 	var wg sync.WaitGroup
 	for agent, us := range users {
-		wg.Go(func() { readUsageNow(ctx, agent, us...) })
+		wg.Go(func() {
+			defer contained("the reading of an account's usage")
+			readUsageNow(ctx, agent, us...)
+		})
 	}
 	wg.Wait()
 }

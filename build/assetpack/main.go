@@ -7,10 +7,25 @@
 // (internal/zipzstd): 3.0MB for the 12MB of scripts, styles and svgs, where
 // deflate made 3.7MB. The packed reader registers its decoder
 // (internal/gui/assets_packed.go).
+//
+// The page's scripts but its words go in without their comments and their
+// indentation (internal/jsslim), more than a quarter of them, which WebKit
+// would keep for as long as a window is open. A script that wouldn't read as
+// the same one stops the build.
+//
+// They are written in ASCII too (internal/jsascii):
+// WebKit then keeps each as the bytes it downloaded, where one … in a script
+// made it keep the whole at two bytes a character for as long as a window is
+// open. The page's own stylesheets go in without their comments and
+// indentation, in ASCII (internal/cssslim).
+//
+// An entry's comment is the SHA-256 of its bytes, which the page names its
+// files by: magpie needn't unpack them all to say it.
 package main
 
 import (
 	"archive/zip"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"io/fs"
@@ -20,11 +35,14 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yetone/magpie/internal/cssslim"
+	"github.com/yetone/magpie/internal/jsascii"
+	"github.com/yetone/magpie/internal/jsslim"
 	"github.com/yetone/magpie/internal/zipzstd"
 )
 
 // already compressed: deflating them only costs time
-var stored = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".webm": true, ".mp4": true, ".woff": true, ".woff2": true, ".ico": true}
+var stored = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".webm": true, ".mp3": true, ".mp4": true, ".woff": true, ".woff2": true, ".ico": true}
 
 func main() {
 	if len(os.Args) != 3 {
@@ -80,14 +98,27 @@ func pack(dir, out string) error {
 			f.Close()
 			return err
 		}
+		if jsascii.Of(n) {
+			if b, err = jsslim.Slim(n, b); err != nil {
+				f.Close()
+				return err
+			}
+			b = jsascii.Escape(b)
+		}
+		if cssslim.Of(n) {
+			b = cssslim.Slim(b)
+		}
+		sum := sha256.Sum256(b)
+		h := zip.FileHeader{Name: "assets/" + n, Comment: string(sum[:])}
 		var w io.Writer
 		if stored[strings.ToLower(path.Ext(n))] {
-			w, err = zw.CreateHeader(&zip.FileHeader{Name: "assets/" + n, Method: zip.Store})
+			h.Method = zip.Store
+			w, err = zw.CreateHeader(&h)
 			if err == nil {
 				_, err = w.Write(b)
 			}
 		} else {
-			err = zipzstd.Write(zw, enc, "assets/"+n, b)
+			err = zipzstd.Write(zw, enc, h, b)
 		}
 		if err != nil {
 			f.Close()

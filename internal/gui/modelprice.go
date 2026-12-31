@@ -42,10 +42,13 @@ func anyModelPrice(model string) modelPriceJSON {
 			out.Price = &p
 		}
 	}
-	if p, ok := provider.MakerPrice(model); ok {
-		out.Maker = &p
+	// not a price the model they said it is goes before (SaidBeforeDated)
+	if _, said := provider.SaidBeforeDated(&s, "", model); !said {
+		if p, ok := provider.MakerPrice(model); ok {
+			out.Maker = &p
+		}
 	}
-	if like := provider.PriceLikeIn(s, model); like != "" {
+	if like := provider.PriceLikeIn(&s, model); like != "" {
 		out.Like = &likeJSON{Model: like}
 		if p, ok := provider.MakerPrice(like); ok {
 			out.Like.Price = &p

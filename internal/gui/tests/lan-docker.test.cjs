@@ -20,7 +20,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { watchSettingsReads, settingsDrawn, openPart } = require("./reader.cjs");
+const { watchSettingsReads, settingsDrawn, openPart, scrollStill } = require("./reader.cjs");
 const { fixture } = require("./fixtures/caller-keys.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
@@ -130,7 +130,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             const box = await anthropic.boundingBox();
             if (box && box.y > 80 && box.y + box.height < 340 && (await scroll()) > 0) break;
             await page.mouse.wheel(0, 120);
-            await page.waitForTimeout(30);
+            await scrollStill(page.locator("#view-settings")); // a wheel's glide goes on for some 150ms
           }
           const before = await scroll();
           assert(before > 0, "the settings must be scrolled to the switch");
@@ -250,6 +250,53 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.match(await side(page), /172\.17\.0\.2:3999/);
         assert.equal(await keyPage(page), OWN + "/me");
         assert.deepEqual(errors, []);
+      }
+    });
+  }
+}
+
+// The line under the gateway keys gives the key page's address to other
+// people. In a container opened as localhost magpie knows only addresses
+// they can't open (the container's own, the Docker bridge's), and the line
+// had one of them with a button to copy it (http://172.17.0.1:3999/me). It
+// now says whose address the page is at, as the join link's row does
+// (lanFar), and has the address once one is known.
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de", "ko"]) {
+    test(`${engine} ${lang}: in a container opened as localhost, the key page's line has no address only this host opens`, async (t) => {
+      const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+      t.after(() => browser.close());
+      const said = "Other devices open it at the host’s own address, which MAGPIE_PUBLIC_URL puts here";
+      const AT = "http://192.168.31.218:3430", PUB = "https://ai.corp.example";
+      for (const [at, containerHost, publicURL, link] of [
+        ["http://localhost:3430", HOSTBR, "", ""],
+        ["http://localhost:3430", undefined, "", ""],
+        ["http://localhost:3430", HOSTBR, PUB, PUB],
+        [AT, HOSTBR, "", AT],
+      ]) {
+        const page = await (await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" })).newPage();
+        page.setDefaultTimeout(20000);
+        page.setDefaultNavigationTimeout(60000);
+        const errors = [];
+        page.on("pageerror", (e) => errors.push(e.message));
+        await page.route("**/*", fixture(lang, "light", [], { lan: true, web: true, container: true, containerHost, publicURL, lanURLs: publicURL ? [publicURL] : [OWN], bootGateway: true }));
+        await page.goto(at + "/?view=gateway");
+        const line = page.locator("#gatewayKeys .gw-key-page");
+        await line.waitFor();
+        const why = `${at} ${containerHost || "no bridge"} ${publicURL}`;
+        const words = await page.evaluate((s) => t(s), said);
+        if (lang !== "en") assert.notEqual(words, said);
+        assert.equal(await line.locator("code").textContent(), link + "/me", why);
+        assert.equal(await line.locator("button.copy").count(), link ? 1 : 0, why);
+        assert.equal((await line.textContent()).includes(words), !link, why);
+        assert.doesNotMatch(await line.textContent(), /172\.17/, why);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), why);
+        if (process.env.ARTIFACT_DIR && !link && containerHost) {
+          await line.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: `${process.env.ARTIFACT_DIR}/key-line-${engine}-${lang}.png` });
+        }
+        assert.deepEqual(errors, [], why);
+        await page.close();
       }
     });
   }

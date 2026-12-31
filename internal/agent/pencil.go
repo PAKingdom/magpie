@@ -43,7 +43,7 @@ func pencil(home string) *Agent {
 	// maxTokens and session-affinity rules are another change)
 	block := theirsKept(path, key, func() any {
 		v := pencilProviderJSON(gateway.URL())
-		piAPIsKept(path, v)
+		piAPIsKept(place{}, path, v)
 		return v
 	}, "models")
 	return &Agent{
@@ -66,7 +66,7 @@ func pencil(home string) *Agent {
 		// its picker lists the models picked for it (#1508)
 		ListsModels: true,
 		Fields: []Field{{
-			Key: "provider", Label: "provider",
+			Key: "provider", Label: "provider", Wire: true,
 			Get: func() string {
 				if wired() {
 					return magpieID

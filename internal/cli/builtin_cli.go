@@ -3,13 +3,14 @@ package cli
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"slices"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/yetone/magpie/internal/gui"
 	"github.com/yetone/magpie/internal/pluginrt"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // builtinCmd: `magpie plugin builtin [on|off <id>]` — magpie's built-in
@@ -28,10 +29,13 @@ func builtinCmd(rest []string) error {
 			if c.Enabled {
 				mark, how = green.Render("●"), "on"
 			}
-			if c.Source == pluginrt.FromInUse {
+			switch {
+			case c.Source == pluginrt.FromInUse:
 				how = "on, in use"
+			case c.Optional && !c.Enabled:
+				how = "not installed"
 			}
-			fmt.Printf("%s %-10s %-12s %s\n", mark, m.ID, how, muted.Render(m.Name))
+			fmt.Printf("%s %-10s %-13s %s\n", mark, m.ID, how, muted.Render(m.Name))
 		}
 		fmt.Println(muted.Render("in " + tildePath(pluginrt.Path())))
 		return nil
@@ -48,14 +52,44 @@ func builtinCmd(rest []string) error {
 	if i < 0 {
 		return fmt.Errorf("no built-in plugin %q", id)
 	}
-	if !on && cs[i].InUse > 0 {
+	if !on && cs[i].InUse > 0 && !cs[i].Optional {
 		return fmt.Errorf("%s is in use and stays on", id)
 	}
 	if err := pluginrt.Set(id, on); err != nil {
 		return err
 	}
 	fmt.Println(green.Render("✓"), id, "is", rest[0])
+	if on {
+		return gui.ShowBuiltinPages(id) // as the window's switch does
+	}
 	return nil
+}
+
+// presetCmd: `magpie plugin preset <name>`. What comes on with it brings
+// its pages back, as a switch turned on does.
+func presetCmd(name string) error {
+	was, err := pluginrt.Refresh()
+	if err != nil {
+		return err
+	}
+	if err := pluginrt.SetPreset(name); err != nil {
+		return err
+	}
+	now, err := pluginrt.Refresh()
+	if err != nil {
+		return err
+	}
+	var on []string
+	for _, c := range now {
+		if c.Enabled && slices.ContainsFunc(was, func(w pluginrt.Composed) bool { return w.ID == c.ID && !w.Enabled }) {
+			on = append(on, c.ID)
+		}
+	}
+	if err := gui.ShowBuiltinPages(on...); err != nil {
+		return err
+	}
+	fmt.Println(green.Render("✓"), "built-in plugins start from", name)
+	return builtinCmd(nil)
 }
 
 // dumpPlugins: `magpie plugin dump` — what plugins.yml comes to after its

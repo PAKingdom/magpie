@@ -55,6 +55,10 @@ type fakeDAV struct {
 	// the file they went to (a temporary file's PUT is none)
 	move, noMove bool
 	moves        int
+	// refuse: a PUT of a name with this ending is answered refuseCode, as
+	// Nextcloud answers .part with 400 (#8863)
+	refuse     string
+	refuseCode int
 }
 
 func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -107,13 +111,17 @@ func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
+		if f.refuse != "" && strings.HasSuffix(r.URL.Path, f.refuse) {
+			w.WriteHeader(f.refuseCode)
+			return
+		}
 		if m := r.Header.Get("If-Match"); m != "" && m != f.etags[r.URL.Path] {
 			w.WriteHeader(http.StatusPreconditionFailed)
 			return
 		}
 		b, _ := io.ReadAll(r.Body)
 		f.n++
-		if !strings.HasSuffix(r.URL.Path, ".part") {
+		if !strings.HasSuffix(r.URL.Path, tempExt) {
 			f.puts++
 		}
 		f.files[r.URL.Path], f.etags[r.URL.Path] = b, fmt.Sprintf(`"%d"`, f.n)
@@ -268,7 +276,7 @@ func TestSync(t *testing.T) {
 	a, b := newComputer(t), newComputer(t)
 	a.use(t)
 	provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k1"})
-	settings.Save(settings.Settings{Theme: "dark", Proxy: "http://127.0.0.1:7890", Window: []int{900, 700}, TrayUsages: []string{"claude|a@b.c"}, TrayUsageEvery: 5, TrayNoLogos: true, TrayAnthropicMark: true, TrayNoBird: true, TrayNoNumber: true, TrayPace: true, TrayNoCost: true, TrayWindows: map[string][]string{"claude": {"5h"}}})
+	settings.Save(settings.Settings{Theme: "dark", Proxy: "http://127.0.0.1:7890", Window: []int{900, 700}, TrayUsages: []string{"claude|a@b.c"}, TrayUsageEvery: 5, TrayNoLogos: true, TrayAnthropicMark: true, TrayNoBird: true, TrayNoNumber: true, TrayNoActivity: true, TrayPace: true, TrayNoCost: true, TrayWindows: map[string][]string{"claude": {"5h"}}})
 	profile.Save("work", profile.Profile{Fields: map[string]string{"claude.model": "x"}})
 	same := cfg
 	same.Passphrase = cfg.Password
@@ -313,7 +321,7 @@ func TestSync(t *testing.T) {
 	}
 	// nor does a's menu bar: what shows beside the icon is b's own (yoooo
 	// on Discord)
-	if s := settings.Load(); len(s.TrayUsages) != 0 || s.TrayUsage != "" || s.TrayUsageEvery == 5 || s.TrayNoLogos || s.TrayAnthropicMark || s.TrayNoBird || s.TrayNoNumber || s.TrayPace || s.TrayNoCost || s.TrayWindows != nil {
+	if s := settings.Load(); len(s.TrayUsages) != 0 || s.TrayUsage != "" || s.TrayUsageEvery == 5 || s.TrayNoLogos || s.TrayAnthropicMark || s.TrayNoBird || s.TrayNoNumber || s.TrayNoActivity || s.TrayPace || s.TrayNoCost || s.TrayWindows != nil {
 		t.Fatalf("b's menu bar: %+v", s)
 	}
 	if ps, _ := profile.Load(); len(ps) != 1 {

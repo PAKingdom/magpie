@@ -183,7 +183,7 @@ func OnNetwork() bool {
 // this computer in (TestRemoteKeyedOnlyThroughKeyedFrom); this bare one
 // is for what isn't about one request (the page port's own answers, the
 // tool text naming magpie web's address).
-func remoteKeyed() bool { return settings.Shared().LAN || OnNetwork() }
+func remoteKeyed() bool { return settings.Ref().LAN || OnNetwork() }
 
 // keyedFrom: r, from another machine, is answered with an enabled gateway
 // key — while the gateway is shared or listens on the network
@@ -202,7 +202,7 @@ func keyedFrom(r *http.Request) bool { return remoteKeyed() || tunnelKeyed(r) }
 // network, and what it passes on carries X-Forwarded-For whoever sent
 // it, so a peer on the LAN would come in as a tunnel.
 func tunnelKeyed(r *http.Request) bool {
-	if !settings.Shared().Tunnels || viaPagePort(r) || !proxied(r) {
+	if !settings.Ref().Tunnels || viaPagePort(r) || !proxied(r) {
 		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -212,7 +212,7 @@ func tunnelKeyed(r *http.Request) bool {
 
 // tunnelsOn: settings take a tunnel on this computer in (tunnelKeyed),
 // for what asks it of no one request.
-func tunnelsOn() bool { return settings.Shared().Tunnels }
+func tunnelsOn() bool { return settings.Ref().Tunnels }
 
 // PublicHost is PublicURL's host, "" when it isn't set.
 func PublicHost() string {
@@ -435,7 +435,68 @@ func LANURLs() []string {
 // Settings offered http://198.18.0.1 instead of 192.168.110.x (coeo91 on
 // Discord). It goes by the address, not the interface's name: Tailscale's
 // is a utun too, and its address is reached.
-func LANHosts() []string { return lanHostsOf(hostIPs()) }
+//
+// A network this computer makes for its own containers or VMs is left out
+// too (hostOnlyBridge): only they reach it there, never another machine.
+// A Linux host running compose projects has a bridge for each, and the
+// Gateway page listed 172.17.0.1 to 172.31.0.1 and 192.168.16.1 to
+// 192.168.144.1 under Local network after its two real addresses (rgb_cn
+// on X). When those are all it has, they are listed all the same: an
+// address there is better than none.
+func LANHosts() []string { return lanHostsAt(hostAddrs()) }
+
+// lanHostsAt is LANHosts of the interfaces' addresses as.
+func lanHostsAt(as []ifaceAddr) []string {
+	var all, lan []net.IP
+	for _, a := range as {
+		all = append(all, a.IP)
+		if !hostOnlyBridge(a.Name) {
+			lan = append(lan, a.IP)
+		}
+	}
+	if hs := lanHostsOf(lan); len(hs) > 0 {
+		return hs
+	}
+	return lanHostsOf(all)
+}
+
+// hostOnlyBridge: the interface name is one a container or VM runtime
+// gives the network it makes on this computer for its guests, which reach
+// the computer there while nothing else on the LAN does: Docker's default
+// bridge (docker0), a user-defined network's (br- and 12 hex digits of
+// its id; a compose project makes one each) and Swarm's docker_gwbridge,
+// Podman's (cni-podman0, podman0), libvirt's NAT network (virbr0), LXC's,
+// LXD's and Incus's (lxcbr0, lxdbr0, incusbr0), VirtualBox's and VMware's
+// host-only and NAT networks (vboxnet0, vmnet8, and their Windows
+// adapters), a Kubernetes node's pod network (cni0, flannel.1,
+// kube-bridge) and Hyper-V's Default Switch, which is always internal.
+//
+// A bridge the user made for the LAN keeps its address and stays: br0,
+// OpenWrt's br-lan, Proxmox's vmbr0, macOS's bridge0 (Thunderbolt) and
+// bridge100 (Internet Sharing, which other devices do reach), and Hyper-V's
+// other vEthernet adapters, an external switch holding the LAN's address.
+// So are WSL's (vEthernet (WSL…)): a distro reaches Windows there, and
+// Claude Desktop's WSL sessions may be pointed at it (desktopLANURLs).
+func hostOnlyBridge(name string) bool {
+	switch name {
+	case "docker0", "docker_gwbridge", "cni0", "kube-bridge", "vEthernet (Default Switch)":
+		return true
+	}
+	if id, ok := strings.CutPrefix(name, "br-"); ok {
+		return len(id) == 12 && strings.Trim(id, "0123456789abcdef") == ""
+	}
+	for _, p := range []string{"cni-podman", "podman", "virbr", "lxcbr", "lxdbr", "incusbr", "vboxnet", "vmnet", "flannel."} {
+		if n, ok := strings.CutPrefix(name, p); ok && n != "" && strings.Trim(n, "0123456789") == "" {
+			return true
+		}
+	}
+	for _, p := range []string{"VirtualBox Host-Only Network", "VMware Network Adapter VMnet"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
 
 // lanHostsOf is LANHosts of the addresses ips.
 func lanHostsOf(ips []net.IP) []string {
@@ -524,6 +585,24 @@ func PublicURLs(urls []string) []string {
 // loopback's left out; a variable for the tests.
 var hostIPs = func() []net.IP {
 	var out []net.IP
+	for _, a := range hostAddrs() {
+		out = append(out, a.IP)
+	}
+	return out
+}
+
+// ifaceAddr is an address on one of this computer's interfaces, and the
+// interface's name.
+type ifaceAddr struct {
+	Name string
+	IP   net.IP
+}
+
+// hostAddrs are the addresses on this computer's interfaces that are up,
+// loopback's left out, each with its interface's name; a variable for the
+// tests.
+var hostAddrs = func() []ifaceAddr {
+	var out []ifaceAddr
 	ifs, _ := net.Interfaces()
 	for _, i := range ifs {
 		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
@@ -532,7 +611,7 @@ var hostIPs = func() []net.IP {
 		addrs, _ := i.Addrs()
 		for _, a := range addrs {
 			if n, ok := a.(*net.IPNet); ok {
-				out = append(out, n.IP)
+				out = append(out, ifaceAddr{i.Name, n.IP})
 			}
 		}
 	}
@@ -702,7 +781,9 @@ func (s *Server) listenOnceFreed(addr string) (net.Listener, error) {
 }
 
 // lanGuard: a request from an address the allow list (allow.go) leaves out
-// is refused first, whatever key it carries. A request from another machine — any peer that isn't
+// is refused first, whatever key it carries. A page the user listed can
+// read each refusal, and its preflight is answered before any of them
+// (corsAnswered, #2692). A request from another machine — any peer that isn't
 // loopback, and a proxy's or tunnel's on loopback — needs an enabled gateway
 // key, and is answered at all only while the gateway is shared or listens on
 // the network (OnNetwork). Loopback clients may still use any token,
@@ -710,13 +791,21 @@ func (s *Server) listenOnceFreed(addr string) (net.Listener, error) {
 // (KeyHere, localkey.go).
 func lanGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// a page the user listed reads every refusal below, and its
+		// preflight, which reaches nothing, is answered here (cors.go)
+		if corsAnswered(w, r) {
+			return
+		}
 		// with mTLS on, another machine's request needs magpie's client
 		// certificate before anything else is looked at, a callback's
 		// token and a gateway key included (mtls.go)
+		// (a voice call's id out of the address first, as every refusal
+		// here logs the path)
+		r = takeVoiceCall(r)
 		if refuseWithoutClientCert(w, r) {
 			return
 		}
-		if ownCallback(r) {
+		if ownCallback(r) || visitorRunOf(r) != nil {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -772,16 +861,23 @@ func lanGuard(next http.Handler) http.Handler {
 			http.Error(w, "magpie isn't shared on the local network", http.StatusForbidden)
 			return
 		}
+		// an app's own key, pasted into it by the user, is the token that
+		// names the app, from this computer alone (appkey.go)
+		appKey := false
+		if !remote {
+			r, appKey = appKeyed(r)
+		}
 		// what carries a proof of its own in place of a key (keyless)
 		if remote && keyless(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		// this computer's callers, while a key is asked of them too
-		// (localkey.go): the local key, an enabled gateway key, or a route
-		// that needs none here; a WSL distro's came with the WSL key
+		// (localkey.go): the local key, an app's own (appkey.go), an enabled
+		// gateway key, or a route that needs none here; a WSL distro's came
+		// with the WSL key
 		if !remote && !wslKeyed && KeyHere() {
-			if r2, ok := localKeyed(r); ok {
+			if r2, ok := localKeyed(r); ok || appKey {
 				next.ServeHTTP(w, r2)
 				return
 			}
@@ -795,7 +891,7 @@ func lanGuard(next http.Handler) http.Handler {
 			}
 			if access.Caller(r.Context()).KeyID == "" {
 				log.Printf("refused %s %s from %s: no key, and one is asked on this computer", r.Method, r.URL.Path, PeerText(r))
-				writeError(w, provider.Chat, http.StatusUnauthorized, keyHereRefusal)
+				writeError(w, provider.Chat, http.StatusUnauthorized, keyHereRefused(r))
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -1046,6 +1142,9 @@ func appendUsageWith(r *http.Request, rec usage.Record, x usage.Extra) {
 	// the model the ChatGPT backend's header said ran the call
 	// (served_check.go)
 	servedFromHeader(r.Context(), &rec)
+	if x.ViaID == "" && rec.Via != "" {
+		x.ViaID = callerOf(r).viaID
+	}
 	// a relay check reads its calls' rows (relay_check.go)
 	tapUsage(r, rec)
 	// the session's round average on the Sessions page (session_speed.go)

@@ -105,14 +105,22 @@ const LiveFilterEvery = "6h"
 // it only when told.
 const KeptListEvery = "6h"
 
+// AwayListEvery is how often, as RefreshEvery writes it, the gateway
+// fetches the list of a provider of the user's own that serves nothing
+// while its picks are off the list (waitsForPicks), when its user set no
+// RefreshEvery: a relay that lists glm-6.3 again is given back within the
+// half hour, not at the next KeptListEvery (33333 on Discord).
+const AwayListEvery = "30m"
+
 // RefreshSchedule is the schedule the provider's list is fetched on, as
 // written: its user's, or else a Remote magpie's default
-// (RemoteMagpieEvery), a live filter's (LiveFilterEvery), an OpenCode
+// (RemoteMagpieEvery), one whose picks are all off its list's
+// (AwayListEvery), a live filter's (LiveFilterEvery), an OpenCode
 // Go or Zen provider's (OpenCodeListEvery), one whose list holds the
 // window its user set (HeldListEvery, list_holds_window.go) or any other
 // whose list was fetched (KeptListEvery). "off" as its user set it, and
 // "" with no list fetched yet to keep, are fetched only when asked.
-func (p Provider) RefreshSchedule() string {
+func (p *Provider) RefreshSchedule() string {
 	if !p.ownList() {
 		return ""
 	}
@@ -120,6 +128,8 @@ func (p Provider) RefreshSchedule() string {
 		switch {
 		case p.IsRemoteMagpie():
 			return RemoteMagpieEvery
+		case p.waitsForPicks():
+			return AwayListEvery
 		case p.followsByRule():
 			return LiveFilterEvery
 		case p.openCodeCatalog() != "":
@@ -138,7 +148,7 @@ func (p Provider) RefreshSchedule() string {
 // on a schedule (RefreshInterval). A pick it sets aside there is still
 // held by an editor opened before, whose Save or Fetch models must not
 // pick it again (goneKeptAside).
-func (p Provider) ListFollowed() bool {
+func (p *Provider) ListFollowed() bool {
 	return p.IsRemoteMagpie() || p.IsPlugin() || p.RefreshInterval() > 0
 }
 
@@ -146,7 +156,7 @@ func (p Provider) ListFollowed() bool {
 // set aside wait for it to list them again: there is a list to keep
 // fresh. One never fetched (its models typed by hand, its list off, a
 // preset that lists nothing) is asked only when told.
-func (p Provider) hasList() bool {
+func (p *Provider) hasList() bool {
 	if len(p.Delisted) > 0 && p.lists() {
 		return true
 	}
@@ -156,7 +166,7 @@ func (p Provider) hasList() bool {
 
 // followsByRule says the models p serves are the vendor's list narrowed
 // by a rule, Free only or Best in family, with none picked.
-func (p Provider) followsByRule() bool {
+func (p *Provider) followsByRule() bool {
 	return !p.picking() && !p.NoModels && (p.FreeOnly || p.BestInFamily)
 }
 
@@ -164,7 +174,7 @@ func (p Provider) followsByRule() bool {
 // itself: 0 for only when asked, and for one RefreshEvery can't be read.
 // A Remote magpie with none set is fetched every RemoteMagpieEvery, one
 // under Free only or Best in family every LiveFilterEvery.
-func (p Provider) RefreshInterval() time.Duration {
+func (p *Provider) RefreshInterval() time.Duration {
 	if !p.ownList() {
 		return 0
 	}
@@ -177,7 +187,7 @@ func (p Provider) RefreshInterval() time.Duration {
 
 // ownList reports whether the provider's list is the user's own provider's
 // to keep: not an account's, a plugin's or a decision-only provider's.
-func (p Provider) ownList() bool {
+func (p *Provider) ownList() bool {
 	return p.Account == nil && !p.IsPlugin() && !p.DecideOnly()
 }
 
@@ -295,6 +305,8 @@ func takeMatching(id string, isNew func(string) bool, stamps stampMode) ([]strin
 	if len(taken) == 0 {
 		return nil, nil
 	}
+	learnMu.Lock()
+	defer learnMu.Unlock()
 	f, err := read()
 	if err != nil {
 		return nil, err
@@ -305,7 +317,7 @@ func takeMatching(id string, isNew func(string) bool, stamps stampMode) ([]strin
 	}
 	q := &f.Providers[i]
 	// new ones first, as the vendor's list and withNewlyListed have them
-	q.Models = append(slices.Clone(taken), served...)
+	q.Models = p.newFirst(slices.Clone(taken), served)
 	q.NoModels, q.BestInFamily, q.FreeOnly = false, false, false
 	// picked from the list as it is now: one it lists later and no rule
 	// matches stays out, unless the picks hold every model
@@ -340,6 +352,9 @@ var listsFailed = struct {
 	sync.Mutex
 	m map[string]int
 }{m: map[string]int{}}
+
+// failsNoRetry is as many as have a list wait its whole schedule.
+const failsNoRetry = 1 << 10
 
 // retryAfter is how long a provider whose scheduled fetches failed fails
 // times in a row waits for the next, on a schedule of every.
@@ -382,6 +397,7 @@ func KeepListsFresh(ctx context.Context) {
 		case <-wait:
 		}
 		refreshDueLists(ctx, time.Now())
+		refreshDueBedrock(ctx, time.Now())
 		wait = beat.Next(listsEvery)
 	}
 }
@@ -402,16 +418,17 @@ func refreshDueLists(ctx context.Context, now time.Time) []string {
 		every := p.RefreshInterval()
 		// a list saved before lists kept the models made for other APIs
 		// (embeddings, rerank, speech, transcriptions), or one saved by
-		// an older reading of its vendor's list (catalog.LiveOutdated),
-		// is fetched again once, schedule or none, so their routes and
-		// groups have them without the user's Refresh (#5339); tried once
-		// a run, so one that fails waits for its schedule, the next start
-		// or a Refresh
+		// an older reading of its vendor's list (catalog.LiveOutdated)
+		// or before the APIs a relay names for a GPT were kept
+		// (typesUnread), is fetched again once, schedule or none, so
+		// their routes and groups have them without the user's Refresh
+		// (#5339); tried once a run, so one that fails waits for its
+		// schedule, the next start or a Refresh
 		listsTried.Lock()
 		_, triedOnce := listsTried.m[p.ID]
 		listsTried.Unlock()
 		at, fetched := p.Fetched()
-		once := !triedOnce && fetched && catalog.LiveOutdated(p.ID)
+		once := !triedOnce && fetched && (catalog.LiveOutdated(p.ID) || p.typesUnread())
 		// one that lists nothing (Preset.NoList) has no list to keep fresh
 		if every == 0 && !once || p.Off || !p.lists() {
 			continue
@@ -442,6 +459,7 @@ func refreshDueLists(ctx context.Context, now time.Time) []string {
 		asked = append(asked, p.ID)
 		p := p.clone()
 		fctx, cancel := context.WithTimeout(ctx, time.Minute)
+		fctx, keys := CountKeysRead(fctx)
 		ms, dropped, taken, err := p.RefetchTaking(fctx)
 		cancel()
 		// a list that answered no model at all is waited on as one that
@@ -451,6 +469,11 @@ func refreshDueLists(ctx context.Context, now time.Time) []string {
 			listsFailed.Lock()
 			if err != nil || !listed {
 				listsFailed.m[p.ID]++
+				if keys.Keys > 1 {
+					// each try is a request a key: on its schedule, as when
+					// a round no key answered was saved as a list (#9997)
+					listsFailed.m[p.ID] = failsNoRetry
+				}
 			} else {
 				delete(listsFailed.m, p.ID)
 			}
@@ -475,7 +498,11 @@ func refreshDueLists(ctx context.Context, now time.Time) []string {
 			}
 			log.Printf("%s: its scheduled list fetch failed: %s (%s)", p.ID, err, again)
 		case err == nil:
-			log.Printf("%s: fetched its list on schedule, %d models%s%s", p.ID, len(ms), listNote(" taken by rule: ", taken), listNote(" no longer listed: ", dropped))
+			unread := ""
+			if keys.Unread > 0 {
+				unread = fmt.Sprintf(", %d of %d keys not read: %v", keys.Unread, keys.Keys, keys.Err)
+			}
+			log.Printf("%s: fetched its list on schedule, %d models%s%s%s", p.ID, len(ms), listNote(" taken by rule: ", taken), listNote(" no longer listed: ", dropped), unread)
 		}
 	}
 	return asked

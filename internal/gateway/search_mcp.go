@@ -52,7 +52,10 @@ var OwnMCPServers = []struct{ Name, Path string }{
 // a client asking for one of them is answered in it, any other in the first.
 var searchMCPVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
-const searchMCPTool = "web_search"
+const (
+	searchMCPTool   = "web_search"
+	searchMCPServer = "magpie-web-search"
+)
 
 // searchMCPSchema is web_search's input: the query, and how many results,
 // held to 1 through searchHitsMost; when not given, n, the count the user
@@ -100,7 +103,7 @@ type mcpMessage struct {
 }
 
 func (s *Server) searchMCP(w http.ResponseWriter, r *http.Request) {
-	serveMCP(w, r, "magpie's web search", "magpie-web-search", 1<<20, s.searchMCPCall)
+	serveMCP(w, r, "magpie's web search", searchMCPServer, 1<<20, s.searchMCPCall)
 }
 
 // mcpServes is whether one of magpie's own MCP servers may answer r at
@@ -128,9 +131,52 @@ func mcpServes(w http.ResponseWriter, r *http.Request, what, server string) bool
 // web page turned away. Each tools/call is a row of the request log
 // (callMCPTool).
 func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit int64, call func(*http.Request, mcpMessage) (any, map[string]any)) {
-	if !mcpServes(w, r, what, server) {
-		return
+	if mcpServes(w, r, what, server) {
+		answerMCP(w, r, server, limit, call)
 	}
+}
+
+// mcpBatchMost is how many messages one JSON-RPC batch holds, and
+// mcpBatchHeld the most its answers are together before the calls left are
+// answered as not run: an answer is held until the last is made, and a call
+// of a few bytes may be answered with tens of MB of images.
+const (
+	mcpBatchMost = 100
+	mcpBatchHeld = 64 << 20
+)
+
+var errMCPBatchLong = fmt.Errorf("a batch of over %d messages: send them as several", mcpBatchMost)
+
+// mcpBatch is the messages of the batch body, read one at a time and no
+// further than mcpBatchMost.
+func mcpBatch(body []byte) ([]mcpMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(body))
+	if _, err := d.Token(); err != nil { // [
+		return nil, err
+	}
+	var msgs []mcpMessage
+	for d.More() {
+		if len(msgs) == mcpBatchMost {
+			return nil, errMCPBatchLong
+		}
+		var m mcpMessage
+		if err := d.Decode(&m); err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, m)
+	}
+	if _, err := d.Token(); err != nil { // ]
+		return nil, err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, errors.New("more after the batch")
+	}
+	return msgs, nil
+}
+
+// answerMCP is serveMCP for a request already known to be one the server
+// may answer.
+func answerMCP(w http.ResponseWriter, r *http.Request, server string, limit int64, call func(*http.Request, mcpMessage) (any, map[string]any)) {
 	if r.Method != http.MethodPost {
 		// no stream of the server's own (GET) and no session to end (DELETE)
 		w.Header().Set("Allow", "POST")
@@ -146,11 +192,15 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 	var msgs []mcpMessage
 	var err error
 	if batch {
-		err = json.Unmarshal(body, &msgs)
+		msgs, err = mcpBatch(body)
 	} else {
 		var m mcpMessage
 		err = json.Unmarshal(body, &m)
 		msgs = []mcpMessage{m}
+	}
+	if err == errMCPBatchLong {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": err.Error()}})
+		return
 	}
 	if err != nil || len(msgs) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error: the body isn't a JSON-RPC message"}})
@@ -168,8 +218,9 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 	}
 	x := &mcpExchange{w: w, canStream: !batch && strings.Contains(r.Header.Get("Accept"), "text/event-stream")}
 	r = r.WithContext(context.WithValue(r.Context(), mcpExchangeKey{}, x))
-	var out []any
-	for _, m := range msgs {
+	var one any          // the answer of a message sent alone
+	var out bytes.Buffer // a batch's, as they are sent
+	for i, m := range msgs {
 		// a notification (no id) or a response to the server is answered
 		// with nothing; a response is handed to the request it answers
 		if m.Method == "" && len(m.ID) > 0 {
@@ -181,6 +232,10 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 		var result any
 		var rpcErr map[string]any
 		switch {
+		case i > 0 && r.Context().Err() != nil:
+			rpcErr = map[string]any{"code": -32000, "message": "not run: the request ended before this call's turn"}
+		case out.Len() > mcpBatchHeld:
+			rpcErr = map[string]any{"code": -32000, "message": fmt.Sprintf("not run: this batch's answers are over %d MB already: send the call on its own", mcpBatchHeld>>20)}
 		case m.Method == "tools/call":
 			if rpcErr = mcpKeyCall(r, server, m); rpcErr == nil {
 				result, rpcErr = callMCPTool(r, server, m, call)
@@ -198,21 +253,37 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 		} else {
 			reply["result"] = result
 		}
-		out = append(out, reply)
+		one = untoldIn(r.Context()).rpcSaid(reply)
+		if !batch {
+			continue
+		}
+		if out.Len() == 0 {
+			out.WriteByte('[')
+		} else {
+			out.WriteByte(',')
+		}
+		e := json.NewEncoder(&out)
+		e.SetEscapeHTML(false)
+		if err := e.Encode(one); err != nil {
+			e.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "the answer couldn't be written: " + err.Error()}})
+		}
 	}
 	if x.streamed {
-		x.send(out[0])
+		x.send(one)
 		return
 	}
-	if len(out) == 0 {
+	if one == nil {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	if batch {
-		writeJSON(w, http.StatusOK, out)
+		out.WriteString("]\n")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write(out.Bytes())
 		return
 	}
-	writeJSON(w, http.StatusOK, out[0])
+	writeReply(w, one)
 }
 
 // searchMCPCall answers one request: its result, or its JSON-RPC error.
@@ -222,7 +293,7 @@ func (s *Server) searchMCPCall(r *http.Request, m mcpMessage) (any, map[string]a
 		return map[string]any{
 			"protocolVersion": mcpVersion(m),
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "magpie-web-search", "title": "Magpie Web Search", "version": Version},
+			"serverInfo":      map[string]any{"name": searchMCPServer, "title": "Magpie Web Search", "version": Version},
 			"instructions":    "web_search searches the web with the search magpie gives its models: a provider that can search, or the search APIs set up in magpie (Settings → Models → Web search). web_fetch reads a page it found, by its URL.",
 		}, nil
 	case "ping":
@@ -233,7 +304,7 @@ func (s *Server) searchMCPCall(r *http.Request, m mcpMessage) (any, map[string]a
 			"name":        searchMCPTool,
 			"title":       "Web search",
 			"description": t.Description,
-			"inputSchema": json.RawMessage(searchMCPSchema(settings.Shared().SearchPages())),
+			"inputSchema": json.RawMessage(searchMCPSchema(settings.Ref().SearchPages())),
 			"annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true},
 		}, fetchTool()}}, nil
 	case "tools/call":
@@ -301,26 +372,44 @@ func (s *Server) searchMCPRun(r *http.Request, query string, count *int, scope *
 		return "", err
 	}
 	defer release()
-	ctx := context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, MCP: true})
+	said, _, err := s.searchAsked(r.Context(), r, query, count, scope)
+	if err != nil {
+		return "", err
+	}
+	// what was masked on the way out (maskedQuery, or the searcher's
+	// request) is the agent's own: it gets it back
+	return restored(said, false), nil
+}
+
+// searchAsked searches for a query r's agent asks magpie itself, for no
+// model of magpie's: by the web_search tool above, or in Firecrawl's shape
+// (firecrawlSearch). It returns what was found as the searcher said it,
+// values masked on the way out still masked, and the pages; its error says
+// why nothing was, and where to set a search up when none is.
+func (s *Server) searchAsked(ctx context.Context, r *http.Request, query string, count *int, scope *searchScope) (string, []Hit, error) {
+	ctx = context.WithValue(ctx, searchForKey{}, &CallFor{Agent: callerOf(r).agent, MCP: true})
 	ctx = withAdviseFor(ctx, r.Header)
 	if count != nil {
 		ctx = withSearchCount(ctx, *count)
 	}
 	ctx = withScope(ctx, scope)
-	said, _, err := s.webSearch(ctx, query)
+	said, hits, err := s.webSearch(ctx, query)
 	if err != nil {
 		if r.Context().Err() == nil {
-			log.Printf("web search MCP: %v", err)
+			log.Printf("web search asked at %s: %v", r.URL.Path, err)
 		}
-		msg := "magpie couldn't search the web: " + err.Error()
-		if errors.Is(err, errNoSearcher) {
-			msg += ": add a search API in magpie's Settings → Models → Web search (or magpie search add <api> <key>), or a provider that can search"
-		}
-		return "", searchMCPError(msg)
+		return "", nil, searchAskedError(err)
 	}
-	// what was masked on the way out (maskedQuery, or the searcher's
-	// request) is the agent's own: it gets it back
-	return restored(said, false), nil
+	return said, hits, nil
+}
+
+// searchAskedError is why a search asked of magpie itself failed, with
+// where to set one up when there is none.
+func searchAskedError(err error) error {
+	if errors.Is(err, errNoSearcher) {
+		return fmt.Errorf("magpie couldn't search the web: %w: add a search API in magpie's Settings → Models → Web search (or magpie search add <api> <key>), or a provider that can search", err)
+	}
+	return fmt.Errorf("magpie couldn't search the web: %w", err)
 }
 
 // readMCPBody reads a request body of at most limit bytes, answering 413
@@ -346,6 +435,10 @@ func readMCPBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, b
 	}
 	if int64(len(body)) > limit {
 		return tooLarge()
+	}
+	if err := tooManyValues(body, valuesMost); err != nil {
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return nil, false
 	}
 	return body, true
 }

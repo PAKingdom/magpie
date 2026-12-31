@@ -1,15 +1,19 @@
 package gui
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // The Routing view's save with another id than the group had (from)
@@ -158,6 +162,41 @@ func TestGroupsShowSeveralKeyPools(t *testing.T) {
 	}
 }
 
+// A pool says which of its accounts go by a name the user gave: "Hide
+// accounts" leaves that one to read and hides an account's own (#2462).
+func TestGroupsSayWhichAccountsAreNamed(t *testing.T) {
+	skyAccounts(t)
+	// both on: requests spread over them
+	path := filepath.Join(filepath.Dir(provider.Path()), "logins.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.ReplaceAll(b, []byte(`"on":false`), []byte(`"on":true`)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider.ForgetAccounts()
+	pool := func() poolJSON {
+		t.Helper()
+		for _, p := range groupsState().Pools {
+			if p.Provider == "codex" {
+				return p
+			}
+		}
+		t.Fatal("no pool of the two accounts")
+		return poolJSON{}
+	}
+	if p := pool(); !slices.Equal(p.Who, []string{"Work", "b@example.com"}) || !slices.Equal(p.Own, []bool{true, false}) {
+		t.Errorf("accounts %q, named by the user %v", p.Who, p.Own)
+	}
+	if err := errors.Join(provider.SetAccountName("codex", "a@example.com", ""), provider.SetAccountName("codex", "b@example.com", "Spare")); err != nil {
+		t.Fatal(err)
+	}
+	if p := pool(); !slices.Equal(p.Who, []string{"a@example.com", "Spare"}) || !slices.Equal(p.Own, []bool{false, true}) {
+		t.Errorf("renamed: accounts %q, named by the user %v", p.Who, p.Own)
+	}
+}
+
 // groups/skip keeps providers out of the groups magpie finds
 // (chenxiang0010 on Discord): the state names them, and lists every
 // provider that can be, one kept out that is gone too.
@@ -303,5 +342,66 @@ func TestGroupsPick(t *testing.T) {
 	}
 	if g, _, _ := provider.FindGroup("group/hand"); g.Pick != "b/gpt-6-astra" {
 		t.Fatalf("%+v", g)
+	}
+}
+
+func TestGroupsDynamicStateAndLanes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if err := provider.Save(provider.Provider{
+		ID: "pa", Name: "PA", Key: "ka", Chat: "http://127.0.0.1:1/v1",
+		Models: []string{"claude-opus-4-6", "claude-sonnet-4-6", "gpt-5-mini"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fp := func(v float64) *float64 { return &v }
+	mp := func(in, out float64) settings.ModelPrice {
+		return settings.ModelPrice{Input: fp(in), Output: fp(out), CacheRead: fp(0), CacheWrite: fp(0)}
+	}
+	if err := settings.Save(settings.Settings{
+		ModelPrices: map[string]settings.ModelPrice{
+			"pa/claude-opus-4-6":   mp(5, 25),
+			"pa/claude-sonnet-4-6": mp(3, 15),
+			"pa/gpt-5-mini":        mp(0.15, 0.6),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	groupRoutes(mux)
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/groups/save", strings.NewReader(`{
+		"id":"dyn-pool","name":"Dynamic Pool","match":["*"],"routing":"dynamic",
+		"classifier":"pa/gpt-5-mini",
+		"dynamic":{"goal":"saver","floor":"workhorse","noEscalate":false,"noOffload":true}
+	}`)))
+	if w.Code != 200 {
+		t.Fatalf("save dynamic group: %d %s", w.Code, w.Body)
+	}
+	var st groupsJSON
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.SuggestedClassifier == "" {
+		t.Fatal("expected non-empty suggestedClassifier")
+	}
+	var found *groupJSON
+	for i := range st.Groups {
+		if st.Groups[i].ID == "dyn-pool" {
+			found = &st.Groups[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("dyn-pool missing from groups response")
+	}
+	if found.Routing != provider.Dynamic || found.Dynamic == nil || found.Dynamic.Goal != provider.DynamicGoalSaver || found.Dynamic.Floor != provider.DynamicTierWorkhorse || !found.Dynamic.NoOffload {
+		t.Fatalf("unexpected saved dynamic group: %+v", found)
+	}
+	if found.DynamicLanes == nil || found.DynamicLanes.Total != 3 || found.DynamicLanes.Frontier == nil || found.DynamicLanes.Fast == nil {
+		t.Fatalf("unexpected dynamicLanes: %+v", found.DynamicLanes)
 	}
 }

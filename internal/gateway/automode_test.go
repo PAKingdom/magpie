@@ -845,7 +845,7 @@ func TestClaudeBridgeSafeguardConcurrentHandoff(t *testing.T) {
 	}
 	blocked("a")
 	waiter := run.pending["a"]
-	segment, err := run.continueWith(results, "", nil, nil)
+	segment, err := run.continueWith(t.Context(), results, "", nil, nil)
 	if err != nil || (<-waiter).Content[0]["text"] != "A" {
 		t.Fatalf("first handoff: %v", err)
 	}
@@ -1071,5 +1071,89 @@ func TestAutoModeClassifierFollowsTheSwitchedModel(t *testing.T) {
 	send(`{"model":"fake/m1","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]}`)
 	if got := modelOf(f.got); got != "m1" {
 		t.Fatalf("a conversation's turn went to %q, want m1 as asked", got)
+	}
+}
+
+// Each request of this computer's Claude Code tells ClaudeCalled, which
+// brings its tiers along to a model picked in /model; another agent's, and
+// a Claude Code's on another computer, have no settings.json here to follow.
+func TestClaudeCalledForThisComputersClaudeCode(t *testing.T) {
+	setHome(t, t.TempDir())
+	f := &fake{t: t, reply: `{"id":"r1","object":"response","model":"m1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`}
+	setup(t, provider.Responses, f)
+	n := 0
+	ClaudeCalled = func() { n++ }
+	t.Cleanup(func() { ClaudeCalled = nil })
+	for _, c := range []struct {
+		name, agent, ua, from string
+		want                  int
+	}{
+		{"claude code here", "claude", "claude-cli/2.1.310 (external, cli)", "127.0.0.1:5000", 1},
+		{"claude code on another computer", "claude", "claude-cli/2.1.310 (external, cli)", "192.0.2.1:5000", 0},
+		{"another agent here", "opencode", "opencode/1.0", "127.0.0.1:5000", 0},
+	} {
+		n = 0
+		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"fake/m1","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+		req.RemoteAddr = c.from
+		req.Header.Set("User-Agent", c.ua)
+		req.Header.Set("x-api-key", Token+"-"+c.agent)
+		New().Handler().ServeHTTP(httptest.NewRecorder(), req)
+		if n != c.want {
+			t.Errorf("%s: told %d times, want %d", c.name, n, c.want)
+		}
+	}
+}
+
+// From 2027-02-16 18:00 UTC Anthropic can answer Claude Code's own check
+// with a 400 whose code tells it the check is over; Claude Code knows it by
+// that code alone. The 400 and the code go back, asked once: not asked
+// again without a field, not taken to a group's other model or a fallback,
+// whose answer would hide it, and the account isn't rested.
+func TestAutoModeCheckRetiredReachesClaudeCode(t *testing.T) {
+	const retired = `{"type":"error","error":{"type":"invalid_request_error","message":"Auto mode needs the server-side check here.","details":{"error_code":"auto_mode_gateway_check_retired"}},"request_id":"req_011Fake"}`
+	for _, model := range []string{"ant/claude-sonnet-5", "group/g"} {
+		t.Run(strings.ReplaceAll(model, "/", "-"), func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			ant := &fake{t: t, code: 400, ctype: "application/json", reply: retired}
+			spare := &fake{t: t, reply: sse(
+				`data: {"id":"c1","model":"m1","choices":[{"delta":{"role":"assistant","content":"<block>no"}}]}`,
+				`data: {"id":"c1","choices":[{"delta":{},"finish_reason":"stop"}]}`,
+				`data: [DONE]`)}
+			antUp, spareUp := httptest.NewServer(ant), httptest.NewServer(spare)
+			t.Cleanup(antUp.Close)
+			t.Cleanup(spareUp.Close)
+			for _, p := range []provider.Provider{
+				{ID: "ant", Name: "Ant", Key: "k", Anthropic: antUp.URL, Models: []string{"claude-sonnet-5"}, Fallback: []string{"spare"}},
+				{ID: "spare", Name: "Spare", Key: "k", Chat: spareUp.URL, Models: []string{"claude-sonnet-5", "m1"}},
+			} {
+				if err := provider.Save(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"ant/claude-sonnet-5", "spare/m1"}}); err != nil {
+				t.Fatal(err)
+			}
+			s := New()
+			for i := 1; i <= 2; i++ {
+				rec := askReview(t, s, "/v1/messages?beta=true", autoModeAsk(model))
+				// what Claude Code goes by: the 400 and the code in its
+				// details. The message says which provider answered, as any
+				// error's does, with Anthropic's own words after it.
+				got, want := gjson.Parse(rec.Body.String()), gjson.Parse(retired)
+				if rec.Code != 400 || got.Get("error.details").Raw != want.Get("error.details").Raw ||
+					got.Get("type").Str != "error" || got.Get("error.type").Str != want.Get("error.type").Str ||
+					got.Get("request_id").Str != want.Get("request_id").Str ||
+					!strings.Contains(got.Get("error.message").Str, want.Get("error.message").Str) {
+					t.Fatalf("ask %d: %d %s", i, rec.Code, rec.Body)
+				}
+				if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+					t.Errorf("ask %d: Content-Type %q", i, ct)
+				}
+				if ant.calls != i || spare.calls != 0 {
+					t.Fatalf("ask %d: Anthropic asked %d times, the spare %d", i, ant.calls, spare.calls)
+				}
+			}
+		})
 	}
 }

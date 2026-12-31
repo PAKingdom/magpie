@@ -16,7 +16,7 @@ const { chromium, webkit } = require("playwright");
 const { reach } = require("./reader.cjs");
 
 // a menu item scrolled into the menu first: the menu scrolls inside itself
-// once Settings' "I use magpie to" row (usefor.js) puts the picker lower,
+// once Settings' "Features to show" row (usefor.js) puts the picker lower,
 // and Playwright's own scroll moves the view under it, which closes it
 async function pick(page, item) {
   await item.evaluate((e) => {
@@ -59,7 +59,7 @@ async function open(browser, { lang = "en", web = false, phone = false } = {}) {
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
   page.errors = [];
-  page.on("pageerror", (e) => { if (/due to access control checks/.test(e.message)) return; page.errors.push(e.message); }); // a goto in WebKit can cut off a fetch (#1350)
+  page.on("pageerror", (e) => page.errors.push(e.message));
   await page.route("**/*", server(lang, web));
   return page;
 }

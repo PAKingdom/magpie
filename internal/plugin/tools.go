@@ -88,18 +88,91 @@ func took(d time.Duration) string {
 	return d.String()
 }
 
+// SkillsRead is the permission a plugin asks for in its package.json's
+// magpie.permissions to have its tools read the Library skills the
+// calling agent is given: ctx.skills and ctx.readSkill(name) in the host.
+const SkillsRead = "skills:read"
+
+// ToolSkill is a Library skill the agent a tool runs for is given, as a
+// tool of a plugin that asks for SkillsRead is told of it.
+type ToolSkill struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Source is where it came from: a GitHub URL, a git address or a
+	// folder; "" for one made in the Library
+	Source string `json:"source"`
+	// Manual is its disable-model-invocation
+	Manual bool `json:"manual,omitempty"`
+	// File is its SKILL.md, which the host reads for ctx.readSkill and
+	// never hands the plugin
+	File string `json:"file"`
+}
+
+// ToolSkills are the Library skills agent ("" for an app magpie can't
+// tell) is given, set by the library (library/tool_skills.go), which
+// can't be imported here. An error is the skills unknown, never none.
+var ToolSkills func(agent string) ([]ToolSkill, error)
+
+type noSkillsKey struct{}
+
+// WithoutSkills is ctx with the tool calls made on it (RunTool) told none
+// of the Library's skills, whatever their plugin asked for: why, as the
+// tool's ctx.skillsError says it. The gateway's, for a caller it gives no
+// skill itself.
+func WithoutSkills(ctx context.Context, why string) context.Context {
+	return context.WithValue(ctx, noSkillsKey{}, why)
+}
+
+// SkillsWithheld is why a tool call on ctx is told no skill
+// (WithoutSkills), "" when it may be.
+func SkillsWithheld(ctx context.Context) string {
+	why, _ := ctx.Value(noSkillsKey{}).(string)
+	return why
+}
+
+// readsSkills says the loaded plugin spec asked for SkillsRead: only its
+// tools' calls read the Library, so no other tool's call pays for it.
+func readsSkills(ctx context.Context, spec string) bool {
+	loaded, err := Plugins(ctx)
+	if err != nil {
+		return false
+	}
+	for _, l := range loaded {
+		if l.Spec == spec {
+			return l.ReadsSkills
+		}
+	}
+	return false
+}
+
 // RunTool runs the plugin spec's tool name with args (a JSON object) in
 // the host: what it answered. agent is the agent that called it, as the
-// tool's context names it. ctx ending ends the tool.
+// tool's context names it. ctx ending ends the tool. A plugin that asks
+// for SkillsRead is given the skills agent is given (ToolSkills) with it,
+// or why they couldn't be read or aren't given to this caller
+// (WithoutSkills).
 func RunTool(ctx context.Context, spec, name string, args json.RawMessage, agent string) (ToolAnswer, error) {
 	if len(args) == 0 || string(args) == "null" {
 		args = json.RawMessage("{}")
 	}
-	var out ToolAnswer
-	err := callWithTimeout(ctx, "tool", map[string]any{
+	payload := map[string]any{
 		"spec": spec, "name": name, "args": args, "agent": agent,
 		"ms": ToolTimeout.Milliseconds(),
-	}, &out, ToolTimeout+5*time.Second)
+	}
+	if f := ToolSkills; f != nil && readsSkills(ctx, spec) {
+		if why := SkillsWithheld(ctx); why != "" {
+			payload["skillsError"] = why
+		} else if skills, err := f(agent); err != nil {
+			payload["skillsError"] = err.Error()
+		} else {
+			if skills == nil {
+				skills = []ToolSkill{}
+			}
+			payload["skills"] = skills
+		}
+	}
+	var out ToolAnswer
+	err := callWithTimeout(ctx, "tool", payload, &out, ToolTimeout+5*time.Second)
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 		return ToolAnswer{}, fmt.Errorf("%s took longer than %s", name, took(ToolTimeout))
 	}
@@ -119,6 +192,7 @@ func ToolsPath() string { return toolsPath() }
 var toolsMu sync.Mutex
 
 // noteTools notes which plugins the host loaded give tools, written whole.
+// One that didn't load keeps what was noted of it (keepNoted).
 func noteTools(loaded []Loaded) {
 	m := map[string][]string{}
 	for _, l := range loaded {
@@ -131,10 +205,11 @@ func noteTools(loaded []Loaded) {
 		}
 		m[l.Spec] = names
 	}
-	b, _ := json.MarshalIndent(m, "", "  ")
 	toolsMu.Lock()
 	defer toolsMu.Unlock()
 	old, err := steady.ReadFile(toolsPath())
+	keepNoted(m, old, loaded)
+	b, _ := json.MarshalIndent(m, "", "  ")
 	if err == nil && strings.TrimSpace(string(old)) == strings.TrimSpace(string(b)) {
 		return
 	}

@@ -68,19 +68,27 @@ const (
 	// MaxFiles is the most files a version holds besides its page
 	MaxFiles = 255
 	// maxTitle and maxDescription are in characters
-	maxTitle       = 200
-	maxDescription = 1000
-	maxLabel       = 60
+	maxTitle          = 200
+	maxDescription    = 1000
+	maxLabel          = 60
+	maxIcon           = 32
+	maxFolder         = 64
+	maxSessionContext = 8192
 )
 
 // Artifact is one artifact as meta.json keeps it.
 type Artifact struct {
-	ID          string    `json:"id"`
-	Title       string    `json:"title"`
-	Description string    `json:"description,omitempty"`
-	Created     time.Time `json:"created"`
-	Updated     time.Time `json:"updated"`
-	Versions    []Version `json:"versions"`
+	ID             string    `json:"id"`
+	Title          string    `json:"title"`
+	Description    string    `json:"description,omitempty"`
+	Icon           string    `json:"icon,omitempty"`
+	Folder         string    `json:"folder,omitempty"`
+	SessionContext string    `json:"sessionContext,omitempty"`
+	Pinned         bool      `json:"pinned,omitempty"`
+	Archived       bool      `json:"archived,omitempty"`
+	Created        time.Time `json:"created"`
+	Updated        time.Time `json:"updated"`
+	Versions       []Version `json:"versions"`
 }
 
 // Version is one publish of an artifact.
@@ -98,10 +106,23 @@ type Version struct {
 	Size  int64    `json:"size"`
 	// Capabilities are what the page may do beyond static HTML (caps.go)
 	Capabilities Capabilities `json:"capabilities,omitempty"`
+	// Contract is the runtime contract version declared for this version
+	// (empty defaults to RuntimeContract).
+	Contract string `json:"contract,omitempty"`
 	// FilesDir is the folder the page reads with files (FilesDir in
 	// caps.go), set at publish; a publish with no folder of its own (a
 	// page publishing itself) keeps the one before
 	FilesDir string `json:"filesDir,omitempty"`
+	// Asked: a visitor's comment asked for it, so a shared link stays at
+	// the version before until the user updates it (UpdateLink)
+	Asked bool `json:"asked,omitempty"`
+	// Title is what the artifact was called at this version, kept when one
+	// that waits for the user (Asked) came after it: its own title is the
+	// newest version's
+	Title string `json:"title,omitempty"`
+	// Left are the capabilities, or settings of one, that the version was
+	// published with on another computer and doesn't have here (carry.go)
+	Left []string `json:"left,omitempty"`
 }
 
 // Latest is the newest version.
@@ -110,6 +131,14 @@ func (a *Artifact) Latest() *Version {
 		return nil
 	}
 	return &a.Versions[len(a.Versions)-1]
+}
+
+// keepTitle has v, a's newest version, keep what a is called now, as one
+// that waits for the user is to come after it.
+func (v *Version) keepTitle(a *Artifact) {
+	if v.Title == "" {
+		v.Title = a.Title
+	}
 }
 
 // Version is version n, nil when there is none; 0 is the newest.
@@ -154,6 +183,45 @@ type Publish struct {
 	// Capabilities: nil keeps the version before's, an empty map
 	// clears them, any other is the whole set (ParseCapabilities)
 	Capabilities Capabilities
+	// Contract: runtime contract version (empty carries forward or defaults
+	// to RuntimeContract)
+	Contract string
+	// Asked is the version's own
+	Asked bool
+	// Optional artifact-level metadata updates (nil keeps existing value)
+	Icon           *string
+	SessionContext *string
+	Pin            *bool
+}
+
+// MetaPatch updates artifact-level metadata without creating a new version.
+type MetaPatch struct {
+	Title          *string
+	Description    *string
+	Icon           *string
+	Folder         *string
+	SessionContext *string
+	Pinned         *bool
+	Archived       *bool
+}
+
+// ArtifactStats is the storage footprint of one artifact across its versions,
+// db store, and uploaded assets.
+type ArtifactStats struct {
+	VersionsBytes int64 `json:"versionsBytes"`
+	DBDocs        int64 `json:"dbDocs"`
+	DBBytes       int64 `json:"dbBytes"`
+	AssetFiles    int   `json:"assetFiles"`
+	AssetBytes    int64 `json:"assetBytes"`
+	TotalBytes    int64 `json:"totalBytes"`
+}
+
+// FileEdit is one targeted search-and-replace edit against a file of an artifact.
+type FileEdit struct {
+	Path       string `json:"path,omitempty"`
+	OldStr     string `json:"old_str"`
+	NewStr     string `json:"new_str"`
+	ReplaceAll bool   `json:"replace_all,omitempty"`
 }
 
 var (
@@ -166,7 +234,14 @@ var (
 	// Is one of them, with its own words
 	ErrTooLarge = errors.New("too large to publish")
 	ErrInvalid  = errors.New("not publishable")
+	// ErrAgentsFile is a page's own publish refused for a file only an
+	// agent publishes (pageMayWrite)
+	ErrAgentsFile = errors.New("only an agent publishes this file")
 )
+
+// leftFor is how old a version's folder is that meta.json doesn't have,
+// when whoever wrote it won't any more.
+const leftFor = time.Minute
 
 var mu sync.Mutex
 
@@ -296,10 +371,18 @@ func Delete(id string) error {
 	if err := unshare(context.Background(), id, false); err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("its shared link couldn't be taken down, so it is kept: %w", err)
 	}
+	UnshareLAN(id) // what can't be removed goes with the folder
 	defer lock()()
-	if _, err := readMeta(id); err != nil {
+	a, err := readMeta(id)
+	if err != nil {
 		return err
 	}
+	noteDelete(a)
+	return removePage(id)
+}
+
+// removePage takes the artifact's folder away; the store is locked.
+func removePage(id string) error {
 	// meta.json goes first: a delete cut short leaves no artifact listed
 	if err := os.Remove(filepath.Join(folder(id), metaName)); err != nil {
 		return err
@@ -497,11 +580,21 @@ func PublishPage(p Publish) (*Artifact, error) {
 		n = prev.N + 1
 	}
 	caps := p.Capabilities
+	var left []string
 	if caps == nil && prev != nil {
-		caps = prev.Capabilities
+		caps, left = prev.Capabilities, prev.Left
 	}
 	if len(caps) == 0 {
 		caps = nil
+	}
+	if p.Agent == PageAgent {
+		if err := pageMayWrite(caps, files, from, removed); err != nil {
+			return nil, err
+		}
+	}
+	contract := strings.TrimSpace(p.Contract)
+	if contract == "" && prev != nil {
+		contract = prev.Contract
 	}
 	cwd := p.Cwd
 	if cwd == "" && prev != nil {
@@ -597,8 +690,8 @@ func PublishPage(p Publish) (*Artifact, error) {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(dst, b, 0o600); err != nil {
-			return nil, err
+		if err := writeNew(dst, b); err != nil {
+			return nil, sameName(f, err)
 		}
 		size += int64(len(b))
 	}
@@ -609,7 +702,7 @@ func PublishPage(p Publish) (*Artifact, error) {
 		}
 		got, err := copyIn(src, dst)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", f, err)
+			return nil, sameName(f, err)
 		}
 		// the file may have grown since it was looked at
 		if err := fileFits(f, got); err != nil {
@@ -620,6 +713,13 @@ func PublishPage(p Publish) (*Artifact, error) {
 	if size > MaxVersion {
 		return nil, versionTooLarge(size)
 	}
+	// a magpie that ended here, before meta.json had the version, left its
+	// folder: no version, and in the way of every one after. A new one may be
+	// another magpie's, which the lock wasn't waited for (filelock.Wait).
+	if fi, err := os.Stat(versionDir(a.ID, n)); err == nil && time.Since(fi.ModTime()) > leftFor {
+		os.RemoveAll(versionDir(a.ID, n))
+	}
+	os.Chtimes(tmp, time.Now(), time.Now()) // a big one takes its time
 	if err := os.Rename(tmp, versionDir(a.ID, n)); err != nil {
 		return nil, err
 	}
@@ -635,18 +735,322 @@ func PublishPage(p Publish) (*Artifact, error) {
 	if title == "" {
 		title = "Untitled"
 	}
+	if p.Asked && prev != nil {
+		prev.keepTitle(a)
+	}
 	a.Title = title
 	if desc != "" || prev == nil {
 		a.Description = desc
 	}
+	if p.Icon != nil {
+		a.Icon = oneLine(*p.Icon, maxIcon)
+	}
+	if p.SessionContext != nil {
+		a.SessionContext = cleanSessionContext(*p.SessionContext)
+	}
+	if p.Pin != nil {
+		a.Pinned = *p.Pin
+	}
 	a.Updated = now
-	a.Versions = append(a.Versions, Version{N: n, At: now, Label: label, Agent: oneLine(p.Agent, 64), Cwd: p.Cwd, Files: all, Size: size, Capabilities: caps, FilesDir: filesDir})
+	a.Versions = append(a.Versions, Version{N: n, At: now, Label: label, Agent: oneLine(p.Agent, 64), Cwd: p.Cwd, Files: all, Size: size, Capabilities: caps, Contract: contract, FilesDir: filesDir, Asked: p.Asked, Left: left})
 	if err := writeMeta(a); err != nil {
 		os.RemoveAll(versionDir(a.ID, n))
 		return nil, err
 	}
 	notifyVersion(a.ID, n)
 	return a, nil
+}
+
+// pageMayWrite refuses, in a page's own publish, the page's server code. An
+// endpoint's is given the artifact's secrets (ctx.env), so a page that could
+// write it would read them, and so would whatever got into the page: what an
+// endpoint may run is refused whether or not endpoints is declared yet, or a
+// page could leave one for the day an agent declares it. The server's
+// reducers decide what everyone with the page is shown.
+func pageMayWrite(caps Capabilities, files map[string][]byte, from map[string]string, removed map[string]bool) error {
+	names := slices.Concat(mapKeys(files), slices.Collect(maps.Keys(from)), slices.Collect(maps.Keys(removed)))
+	slices.Sort(names)
+	for _, f := range names {
+		if mayRun(caps, f) {
+			return fmt.Errorf("%w: %s is the artifact's server code, which only an agent changes", ErrAgentsFile, f)
+		}
+	}
+	return nil
+}
+
+// writeNew writes b to dst, which isn't there yet. Where names differ only
+// by case are one file, as on macOS and Windows, dst may be a file kept from
+// the version before under its other name: a link to that version's own file,
+// which writing over it would change.
+func writeNew(dst string, b []byte) error { return writeFrom(dst, bytes.NewReader(b)) }
+
+func writeFrom(dst string, r io.Reader) error {
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, r)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// sameName is err, of writing the version's file f, in words when another of
+// its files already has that name here.
+func sameName(f string, err error) error {
+	if errors.Is(err, fs.ErrExist) {
+		return refuse(ErrInvalid, fmt.Errorf("%s: the version has another file this computer's disk takes for the same name", f))
+	}
+	return fmt.Errorf("%s: %w", f, err)
+}
+
+func cleanSessionContext(s string) string {
+	s = strings.TrimSpace(strings.ToValidUTF8(s, ""))
+	for len(s) > maxSessionContext {
+		_, sz := utf8.DecodeLastRuneInString(s)
+		s = s[:len(s)-sz]
+	}
+	return s
+}
+
+// SetMeta updates artifact-level metadata (title, description, icon,
+// sessionContext, pinned) without publishing a new version.
+func SetMeta(id string, patch MetaPatch) (*Artifact, error) {
+	defer lock()()
+	a, err := readMeta(id)
+	if err != nil {
+		return nil, err
+	}
+	if patch.Title != nil {
+		t := oneLine(*patch.Title, maxTitle)
+		if t == "" {
+			return nil, refuse(ErrInvalid, errors.New("title cannot be empty"))
+		}
+		a.Title = t
+	}
+	if patch.Description != nil {
+		a.Description = oneLine(*patch.Description, maxDescription)
+	}
+	if patch.Icon != nil {
+		a.Icon = oneLine(*patch.Icon, maxIcon)
+	}
+	if patch.Folder != nil {
+		a.Folder = oneLine(*patch.Folder, maxFolder)
+	}
+	if patch.SessionContext != nil {
+		a.SessionContext = cleanSessionContext(*patch.SessionContext)
+	}
+	if patch.Pinned != nil {
+		a.Pinned = *patch.Pinned
+	}
+	if patch.Archived != nil {
+		a.Archived = *patch.Archived
+	}
+	if err := writeMeta(a); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// StorageStats returns the storage footprint of artifact id across its versions,
+// db documents, and uploaded assets.
+func StorageStats(id string) (ArtifactStats, error) {
+	a, err := readMeta(id)
+	if err != nil {
+		return ArtifactStats{}, err
+	}
+	var st ArtifactStats
+	for _, v := range a.Versions {
+		st.VersionsBytes += v.Size
+	}
+	if docs, bytes, err := dbTotals(id); err == nil {
+		st.DBDocs, st.DBBytes = docs, bytes
+	}
+	st.DBBytes += serverBytes(id)
+	if list, err := readAssets(id); err == nil {
+		u := usage(list)
+		st.AssetFiles, st.AssetBytes = u.Files, u.Bytes
+	}
+	st.TotalBytes = st.VersionsBytes + st.DBBytes + st.AssetBytes
+	return st, nil
+}
+
+// Duplicate clones artifact id's latest version (page, supporting files,
+// capabilities, metadata, and uploaded assets) into a new artifact.
+func Duplicate(id string) (*Artifact, error) {
+	src, err := readMeta(id)
+	if err != nil {
+		return nil, err
+	}
+	v := src.Latest()
+	if v == nil {
+		return nil, ErrNotFound
+	}
+	page, err := os.ReadFile(filepath.Join(versionDir(src.ID, v.N), Page))
+	if err != nil {
+		return nil, err
+	}
+	from := map[string]string{}
+	for _, f := range v.Files {
+		from[f] = filepath.Join(versionDir(src.ID, v.N), filepath.FromSlash(f))
+	}
+	copyTitle := oneLine(src.Title+" (Copy)", maxTitle)
+	var iconPtr, ctxPtr *string
+	if src.Icon != "" {
+		s := src.Icon
+		iconPtr = &s
+	}
+	if src.SessionContext != "" {
+		s := src.SessionContext
+		ctxPtr = &s
+	}
+	dup, err := PublishPage(Publish{
+		Title:          copyTitle,
+		Description:    src.Description,
+		Agent:          v.Agent,
+		Cwd:            v.FilesDir,
+		Page:           page,
+		From:           from,
+		Capabilities:   maps.Clone(v.Capabilities),
+		Contract:       v.Contract,
+		Icon:           iconPtr,
+		SessionContext: ctxPtr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// If the page had a <title> tag, PublishPage used it verbatim; ensure the
+	// cloned artifact's metadata title distinguishes it as a copy and keeps its folder.
+	patch := MetaPatch{Title: &copyTitle}
+	if src.Folder != "" {
+		f := src.Folder
+		patch.Folder = &f
+	}
+	if updated, err := SetMeta(dup.ID, patch); err == nil {
+		dup = updated
+	}
+	if assets, err := readAssets(src.ID); err == nil {
+		for _, as := range assets {
+			_, _ = CopyAsset(src.ID, as.ID, dup.ID)
+		}
+	}
+	return dup, nil
+}
+
+// MaxEdits is the most edits ApplyEdits takes at once.
+const MaxEdits = 100
+
+// editsHold is the most the files one ApplyEdits changes hold together:
+// each is held whole, and what may be given inline is no more.
+const editsHold = 64 << 20
+
+// ApplyEdits applies search-and-replace edits against version n (0: newest)
+// of artifact id, returning the resulting page and/or supporting files to pass
+// into PublishPage, along with the base version number that was read.
+//
+// How large a file gets is told before it is made: replace_all puts new_str
+// in every place old_str stands, so an edit of a few bytes repeated doubles
+// a file each time, and one long new_str goes in as often as a letter does.
+func ApplyEdits(id string, version int, edits []FileEdit) (page []byte, files map[string][]byte, base int, err error) {
+	if len(edits) == 0 {
+		return nil, nil, 0, refuse(ErrInvalid, errors.New("edits must not be empty"))
+	}
+	if len(edits) > MaxEdits {
+		return nil, nil, 0, refuse(ErrInvalid, fmt.Errorf("at most %d edits per call", MaxEdits))
+	}
+	a, err := readMeta(id)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	v := a.Version(version)
+	if v == nil {
+		return nil, nil, 0, ErrNotFound
+	}
+	base = v.N
+	loaded := map[string]string{}
+	var held int64 // the bytes of loaded
+	load := func(target string) (string, error) {
+		if s, ok := loaded[target]; ok {
+			return s, nil
+		}
+		reqPath := target
+		if reqPath == Page {
+			reqPath = ""
+		}
+		where, _, err := File(id, base, reqPath)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", target, err)
+		}
+		fi, err := os.Stat(where)
+		if err != nil {
+			return "", err
+		}
+		if fi.Size() > MaxPage {
+			return "", refuse(ErrTooLarge, fmt.Errorf("%s is over %s; edit smaller text files", target, mib(MaxPage)))
+		}
+		if held += fi.Size(); held > editsHold {
+			return "", refuse(ErrTooLarge, fmt.Errorf("the files to edit hold over %s together; edit fewer in one call", mib(editsHold)))
+		}
+		b, err := os.ReadFile(where)
+		if err != nil {
+			return "", err
+		}
+		if !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+			return "", refuse(ErrInvalid, fmt.Errorf("%s is binary data and cannot be patched with edits", target))
+		}
+		loaded[target] = string(b)
+		return loaded[target], nil
+	}
+	for i, ed := range edits {
+		if ed.OldStr == "" {
+			return nil, nil, 0, refuse(ErrInvalid, fmt.Errorf("edit %d: old_str cannot be empty", i))
+		}
+		target := strings.TrimSpace(ed.Path)
+		if target == "" || target == Page {
+			target = Page
+		} else {
+			clean, cerr := CleanPath(target)
+			if cerr != nil {
+				return nil, nil, 0, refuse(ErrInvalid, fmt.Errorf("edit %d: %w", i, cerr))
+			}
+			target = clean
+		}
+		cur, err := load(target)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		count := strings.Count(cur, ed.OldStr)
+		if count == 0 {
+			return nil, nil, 0, refuse(ErrInvalid, fmt.Errorf("edit %d (%s): old_str not found", i, target))
+		}
+		if count > 1 && !ed.ReplaceAll {
+			return nil, nil, 0, refuse(ErrInvalid, fmt.Errorf("edit %d (%s): old_str matched %d times; include more context or set replace_all: true", i, target, count))
+		}
+		more := int64(count) * int64(len(ed.NewStr)-len(ed.OldStr))
+		if int64(len(cur))+more > MaxPage {
+			return nil, nil, 0, refuse(ErrTooLarge, fmt.Errorf("edit %d (%s): the file would be over %s", i, target, mib(MaxPage)))
+		}
+		if held += more; held > editsHold {
+			return nil, nil, 0, refuse(ErrTooLarge, fmt.Errorf("edit %d (%s): the edited files would hold over %s together; edit fewer in one call", i, target, mib(editsHold)))
+		}
+		if ed.ReplaceAll {
+			loaded[target] = strings.ReplaceAll(cur, ed.OldStr, ed.NewStr)
+		} else {
+			loaded[target] = strings.Replace(cur, ed.OldStr, ed.NewStr, 1)
+		}
+	}
+	for target, body := range loaded {
+		if target == Page {
+			page = []byte(body)
+		} else {
+			if files == nil {
+				files = map[string][]byte{}
+			}
+			files[target] = []byte(body)
+		}
+	}
+	return page, files, base, nil
 }
 
 // fileFits refuses file name of size bytes when it is over its limit:

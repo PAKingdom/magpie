@@ -35,7 +35,7 @@ import (
 // Their files are served under
 // pluginPagePrefix and a token only this run of magpie hands out, with a
 // policy that lets the page load nothing but its own files and reach
-// nothing over the network; it has no way to magpie's /api (apiFramed),
+// nothing over the network; it has no way to magpie's /api (apiFramed, appPageOnly),
 // and what it may read of magpie's it asks the window for, which asks
 // /api/plugin-pages/read for the reads its package declared.
 
@@ -152,7 +152,10 @@ func windowParts() (pages []pluginPage, panels []pluginPanel) {
 		}
 		return gives[spec]
 	}
-	for _, e := range plugin.Load().Plugins {
+	l := plugin.Load()
+	// a service another plugin's shares a port with runs on one of its own
+	moved := plugin.MovedServices(l)
+	for _, e := range l.Plugins {
 		if e.Off {
 			continue
 		}
@@ -180,7 +183,7 @@ func windowParts() (pages []pluginPage, panels []pluginPanel) {
 			tok := pageToken(e.Spec)
 			rel, _ := filepath.Rel(spec.Dir, spec.File)
 			p := pluginPage{Spec: e.Spec, Name: name, Key: key, Title: spec.Title, Titles: spec.Titles, Reads: reads, token: tok, dir: spec.Dir,
-				URL: pluginPagePrefix + tok + "/" + filepath.ToSlash(rel), file: filepath.ToSlash(rel), hosted: !only, options: e.Options, KeepAlive: spec.KeepAlive}
+				URL: pluginPagePrefix + tok + "/" + filepath.ToSlash(rel), file: filepath.ToSlash(rel), hosted: !only, options: moved[e.Spec].Apply(e.Options), KeepAlive: spec.KeepAlive}
 			if !only {
 				p.service = spec.Service
 			}
@@ -468,8 +471,9 @@ func servePluginPage(rw http.ResponseWriter, r *http.Request, web bool) {
 // apiFramed is whether r is a request for /api that no page of the window's
 // own makes: one from a sandboxed frame (Origin: null, which a plugin's
 // page's fetch would send were its policy not to stop it), one that loads
-// /api into a frame, or one another site's page sends. The desktop
-// window's /api has no key, so this is what keeps a plugin's page out.
+// /api into a frame, or one another site's page sends. It is for a browser
+// (magpie web). WebKit names none of these on a custom scheme's requests, so
+// in the desktop window appPageOnly is what keeps such a page out.
 func apiFramed(r *http.Request) bool {
 	if !strings.HasPrefix(r.URL.Path, "/api/") {
 		return false
@@ -482,6 +486,31 @@ func apiFramed(r *http.Request) bool {
 		return true
 	}
 	return r.Header.Get("Sec-Fetch-Site") == "cross-site" && r.Header.Get("Sec-Fetch-Dest") != "document"
+}
+
+// keepAbsentPages is the sidebar order dragged to, order, with the pages
+// of old it leaves out kept where they were, each after the page it
+// followed. The sidebar sends every page it shows, so those are the pages
+// of a plugin removed or turned off (chen on Discord): installed again or
+// turned back on, it has its page back in its place, a drag made
+// meanwhile or not.
+func keepAbsentPages(old, order []string) []string {
+	out := make([]string, 0, len(order)+len(old))
+	for _, k := range order {
+		if k = strings.TrimSpace(k); k != "" && !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	after := -1 // where in out the last page of old that is there sits
+	for _, k := range old {
+		if i := slices.Index(out, k); i >= 0 {
+			after = i
+			continue
+		}
+		after++
+		out = slices.Insert(out, after, k)
+	}
+	return out
 }
 
 // pluginPageRoutes are the routes of the plugins' pages and panels. web is
@@ -531,7 +560,7 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 			fail(rw, err)
 			return
 		}
-		s.PluginPageOrder = in.Order
+		s.PluginPageOrder = keepAbsentPages(s.PluginPageOrder, in.Order)
 		if err := settings.Save(s); err != nil {
 			fail(rw, err)
 			return
@@ -686,6 +715,19 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 				http.Error(rw, "a page sets its options once a second at most", http.StatusTooManyRequests)
 				return
 			}
+			// the port magpie moved its service to, handed back as the
+			// page was told it, is not one to keep: what plugins.json had
+			// for it stays
+			if m := plugin.MovedServices(plugin.Load())[in.Spec]; m != nil {
+				if p, ok := opts[m.Option].(float64); ok && p == float64(m.Port) {
+					delete(opts, m.Option)
+					for _, e := range plugin.Load().Plugins {
+						if v, had := e.Options[m.Option]; e.Spec == in.Spec && had {
+							opts[m.Option] = v
+						}
+					}
+				}
+			}
 			if err := plugin.SetPageOptions(in.Spec, opts); err != nil {
 				fail(rw, err)
 				return
@@ -693,7 +735,9 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		}
 		for _, e := range plugin.Load().Plugins {
 			if e.Spec == in.Spec {
-				opts := e.Options
+				// as the plugin runs with them: its service's port is the
+				// one magpie moved it to, if it did
+				opts := plugin.RunOptions(e.Spec, e.Options)
 				if opts == nil {
 					opts = map[string]any{}
 				}
@@ -762,7 +806,7 @@ func pageRead(read string, params map[string]any) (any, error) {
 				}
 				icons[p.Icon] = ic
 			}
-			out = append(out, prov{ID: p.ID, Name: p.Name, Icon: ic})
+			out = append(out, prov{ID: p.ID, Name: p.Shown(), Icon: ic})
 		}
 		return out, nil
 	case "usage:day":
@@ -777,6 +821,9 @@ func pageRead(read string, params map[string]any) (any, error) {
 			return nil, fmt.Errorf("no period %q: today, 7d or 30d", period)
 		}
 		s := usage.Summarize(period)
+		if usage.NotCounted(s.Calls) != nil {
+			return nil, errPageUnread
+		}
 		type model struct {
 			Model  string  `json:"model"`
 			Calls  int     `json:"calls"`

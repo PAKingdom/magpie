@@ -76,6 +76,9 @@ func isolate(t testing.TB) {
 	t.Helper()
 	// nor a read a test before it left running, though it isolated nothing
 	endReadsOut(t, "before the test")
+	// nor in the home every test shares, where one test's saved providers
+	// are the next one's
+	leaveSharedHome(t)
 	oldKeychain, oldBase, oldExe := claudeKeychain, claudeBase, claudeExecutable
 	oldDevin := DevinExecutable
 	// a read this test leaves running ends with it (#3174): registered
@@ -663,6 +666,9 @@ func TestLastRole(t *testing.T) {
 		`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t"},{"type":"text","text":"and"}]}]}`: "user",
 		`{"messages":[{"role":"user","content":"hi"}]}`:                                                                    "user",
 		`not json`: "",
+		// an Interactions turn: the user's input, the results of the model's calls
+		`{"input":[{"type":"user_input","content":[{"type":"text","text":"hi"}]}]}`:                                                                                                    "user",
+		`{"input":[{"type":"user_input","content":[]},{"type":"function_call","id":"c","name":"f","arguments":{}},{"type":"function_result","call_id":"c","name":"f","result":"ok"}]}`: "",
 	} {
 		if got := lastRole([]byte(body)); got != want {
 			t.Errorf("lastRole(%s) = %q, want %q", body, got, want)

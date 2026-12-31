@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/dirent"
 	"github.com/yetone/magpie/internal/lazyre"
 )
 
@@ -41,13 +43,68 @@ import (
 // inherited. They count where they were first written. dsh has no command
 // that picks up a session by its id.
 
-// DshDir is dsh's folder: $DSH_HOME, else ~/.dsh.
+// DshDir is dsh's folder: $DSH_HOME, else the custom data directory chosen in
+// DSH NEXT (<appData>/DSH NEXT/home/desktop-next-location.json) or DSH Desktop
+// (<appData>/DSH Desktop/data-directory/state.json), else $DSH_DESKTOP_NEXT_HOME,
+// else ~/.dsh (#10954).
 func DshDir() string {
-	if d := appdir.Getenv("DSH_HOME"); d != "" {
-		return expandHome(d)
-	}
 	home, _ := os.UserHomeDir()
+	return DshDirIn(runtime.GOOS, home, PIDesktopAppData(runtime.GOOS, home), appdir.Getenv)
+}
+
+// DshDirIn resolves dsh's data directory for goos, home, Electron's appData
+// folder, and getenv. Matches DSH NEXT's dsh-desktop-next/src/data-directory.ts
+// (desktop-next-location.json, then DSH_DESKTOP_NEXT_HOME) and DSH Desktop's
+// dsh-plugin-desktop/src/desktop-data-directory.ts (data-directory/state.json),
+// while honoring an explicit DSH_HOME first (#10954).
+func DshDirIn(goos, home, appData string, getenv func(string) string) string {
+	if getenv == nil {
+		getenv = appdir.Getenv
+	}
+	if d := strings.TrimSpace(getenv("DSH_HOME")); d != "" {
+		return expandHomeFor(home, d)
+	}
+	if appData != "" {
+		// DSH NEXT: <appData>/DSH NEXT/home/desktop-next-location.json -> {"home": "<abs>"}
+		if b, err := os.ReadFile(filepath.Join(appData, "DSH NEXT", "home", "desktop-next-location.json")); err == nil {
+			var loc struct {
+				Home string `json:"home"`
+			}
+			if json.Unmarshal(b, &loc) == nil && piDesktopAbs(goos, loc.Home) {
+				if goos == runtime.GOOS {
+					return filepath.Clean(loc.Home)
+				}
+				return loc.Home
+			}
+		}
+		// DSH Desktop (stable): <appData>/DSH Desktop/data-directory/state.json -> {"version":1,"activeHome":"<abs>"}
+		if b, err := os.ReadFile(filepath.Join(appData, "DSH Desktop", "data-directory", "state.json")); err == nil {
+			var st struct {
+				Version    int    `json:"version"`
+				ActiveHome string `json:"activeHome"`
+			}
+			if json.Unmarshal(b, &st) == nil && st.Version == 1 && piDesktopAbs(goos, st.ActiveHome) {
+				if goos == runtime.GOOS {
+					return filepath.Clean(st.ActiveHome)
+				}
+				return st.ActiveHome
+			}
+		}
+	}
+	if d := strings.TrimSpace(getenv("DSH_DESKTOP_NEXT_HOME")); d != "" {
+		return expandHomeFor(home, d)
+	}
 	return filepath.Join(home, ".dsh")
+}
+
+func expandHomeFor(home, p string) string {
+	if p == "~" && home != "" {
+		return home
+	}
+	if (strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)) && home != "" {
+		return filepath.Join(home, p[2:])
+	}
+	return p
 }
 
 // session.jsonl, session.v3.jsonl.zstd, …
@@ -76,35 +133,26 @@ func dshFiles() []file {
 	if !Reads("dsh") {
 		return nil
 	}
-	dirs, _ := filepath.Glob(filepath.Join(DshDir(), "sessions", "*", "*"))
+	dir := DshDir()
+	return heldFiles("dsh\x00"+dir, func() []file { return listDshFiles(dir) })
+}
+
+func listDshFiles(dir string) []file {
+	watch(dir) // entriesOf reads only the folders that changed
+	var picked []file
+	for _, project := range foldersIn(folderAt(filepath.Join(dir, "sessions"))) {
+		for _, d := range foldersIn(project) {
+			if f, ok := dshPick(d); ok {
+				picked = append(picked, f)
+			}
+		}
+	}
 	var out []file
 	parent := map[string]string{}
 	seen := map[string]bool{}
 	dshMu.Lock()
 	defer dshMu.Unlock()
-	for _, d := range dirs {
-		es, err := os.ReadDir(d)
-		if err != nil {
-			continue
-		}
-		// the latest format's file, the one written last of its two kinds
-		var f file
-		gen := -1
-		for _, e := range es {
-			m := dshName.FindStringSubmatch(e.Name())
-			if m == nil {
-				continue
-			}
-			n, _ := strconv.Atoi(m[1])
-			c := file{agent: "dsh", path: filepath.Join(d, e.Name()), main: true}
-			if !stat(&c) || n < gen || n == gen && !c.mod.After(f.mod) {
-				continue
-			}
-			f, gen = c, n
-		}
-		if gen < 0 {
-			continue
-		}
+	for _, f := range picked {
 		h, ok := dshHeads[f.path]
 		if !ok {
 			if h, ok = dshReadHead(f.path); !ok {
@@ -133,6 +181,29 @@ func dshFiles() []file {
 		out[i].main = parent[out[i].m().sid] == ""
 	}
 	return out
+}
+
+// dshPick is session folder d's file: the latest format's, the one written
+// last of its two kinds.
+func dshPick(d folder) (f file, ok bool) {
+	gen := -1
+	entriesOf(d, func(name string, s *dirent.Stat) {
+		m := dshName.FindStringSubmatch(name)
+		if m == nil {
+			return
+		}
+		n, _ := strconv.Atoi(m[1])
+		c := file{agent: "dsh", path: filepath.Join(d.path, name), main: true}
+		if s != nil && s.Mode == 0 {
+			c.size, c.mod, c.changedDelta = s.Size, modOf(s.ModTime()), s.ChangedDelta()
+		} else if !stat(&c) {
+			return
+		}
+		if n > gen || n == gen && c.mod.After(f.mod) {
+			f, gen = c, n
+		}
+	})
+	return f, gen >= 0
 }
 
 // dshSessionDir is the folder dsh keeps a session file's session in, all

@@ -3,7 +3,6 @@ package gateway
 import (
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
@@ -69,9 +68,15 @@ func (s *Server) usageSummary(w http.ResponseWriter, r *http.Request) {
 	if refuseHeld(w, r, "this gateway key is held to a budget, models or accounts, so it is told its own calls alone: GET /v1/magpie/usage/requests") {
 		return
 	}
-	out := usageapi.State(usageapi.PeriodOf(r.URL.Query().Get("period")))
+	period, f, bad := usageapi.SummaryQuery(r.URL)
+	if refuseParam(w, bad) {
+		return
+	}
+	notRemotes(access.Caller(r.Context()), &f)
+	out := usageapi.StateWhere(period, f)
 	if !local(r) {
 		out.Path = "" // where the log is on this machine
+		out.Unread = unreadAfar(out.Unread)
 	}
 	writeJSON(w, 200, out)
 }
@@ -82,10 +87,13 @@ func (s *Server) usageRequests(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	offset, _ := strconv.Atoi(q.Get("offset"))
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	f := usageapi.FilterOf(q)
+	asked, bad := usageapi.ReadRequestsQuery(r.URL)
+	if refuseParam(w, bad) {
+		return
+	}
+	offset, limit, f := asked.Offset, asked.Limit, asked.Filter
 	who := access.Caller(r.Context())
+	cut := notRemotes(who, &f)
 	if wantsUsageStream(r) {
 		s.usageStream(w, r, q.Get("cursor"), f, limit, who)
 		return
@@ -98,14 +106,42 @@ func (s *Server) usageRequests(w http.ResponseWriter, r *http.Request) {
 	if held {
 		f.CallerKey = who.KeyID
 	}
-	page, err := usageapi.LedgerPageContext(r.Context(), usageapi.PeriodOf(q.Get("period")), f, offset, limit)
+	page, err := usageapi.LedgerPageContext(r.Context(), asked.Period, f, offset, limit)
 	if usageBusy(w, err) {
 		return
 	}
 	if held {
 		page = usageapi.OwnPage(page, who.KeyID)
 	}
+	if cut {
+		page = usageapi.PickedMenus(page)
+		page.Computers = nil
+	}
+	if !local(r) {
+		page.Unread = unreadAfar(page.Unread)
+	}
 	writeJSON(w, 200, withoutClientIPs(page))
+}
+
+// unreadAfar is what another machine, a gateway key's holder, is told of the
+// usage log's file that can't be read: that it can't, not which file it is,
+// which is the owner's to know (as the key page and a refusal say it).
+func unreadAfar(file string) string {
+	if file == "" {
+		return ""
+	}
+	return "usage log"
+}
+
+// refuseParam answers a usage read whose query it can't take 400, naming
+// the parameter (#10921), and says whether it did: never the default
+// period or an empty page in its place.
+func refuseParam(w http.ResponseWriter, bad *usageapi.ParamError) bool {
+	if bad == nil {
+		return false
+	}
+	writeErrorSaid(w, provider.Chat, http.StatusBadRequest, bad.Message, "invalid_parameter", bad.Param)
+	return true
 }
 
 // usageBusy answers a usage read that wasn't worked out, and says whether

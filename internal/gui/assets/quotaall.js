@@ -39,7 +39,8 @@
 // accounts of its plans serve those models without reporting is the
 // figure of those that report it, and says how many have no data for it
 // (without, which see): they are left out, never counted as none left or
-// as full (#10123). One window the vendor's card names two ways, a
+// as full (#10123). So is an account whose reading told nothing at all,
+// in each window's: read, so none of the unknown (BKDL888 on X). One window the vendor's card names two ways, a
 // refusal on some accounts and an estimate on others, is one (sameWindow).
 //
 // quotaAll: the strip of them under a Usage card's or the tray panel's
@@ -60,11 +61,17 @@ function windowSpan(name) {
 }
 const ONE_BALANCE = /^([^\d-]*)(-?\d[\d,]*(?:\.\d+)?)(\D*)$/;
 function mergeQuotas(subs, now = Date.now()) {
-  const read = sameWindow(subs.filter((q) => !q.error && (q.windows?.length || q.balance)));
+  // the keys of one account are one here too, its balance counted once
+  subs = globalThis.sharedBalances?.(subs) ?? subs;
+  // an account with only windows it serves none of the models of has them
+  // in common, off, and no figure (told); one with none at all is blank
+  const told = (q) => q.windows?.length || q.balance, good = subs.filter((q) => !q.error);
+  const named = sameWindow(good.filter((q) => told(q) || q.modelsOffWindows?.length));
+  const read = named.filter(told), blank = good.filter((q) => !told(q) && !q.modelsOffWindows?.length);
   // not asked yet isn't a reading that failed: magpie reads agy's usage
   // only when the user refreshes the account (agy_asked.go)
   const unread = subs.filter((q) => /^not read yet: magpie reads allowances only when you ask/.test(q.error || "")).length;
-  const unknown = subs.length - read.length - unread;
+  const unknown = subs.length - good.length - unread;
   const plans = new Set(read.map((q) => q.plan || ""));
   const by = new Map();
   // the window whatever its kind: who reports a figure of it (has)
@@ -84,7 +91,7 @@ function mergeQuotas(subs, now = Date.now()) {
     for (const x of w.forModels || []) m.models.add(String(x).toLowerCase());
     return m;
   };
-  for (const q of read) {
+  for (const q of named) {
     // an account with a figure of it: a text row says none
     for (const w of [...(q.windows || []), ...(q.modelsOffWindows || [])].filter((w) => !w.text)) {
       const k = idOf(w);
@@ -132,7 +139,9 @@ function mergeQuotas(subs, now = Date.now()) {
   // figure; one of them alone, or one every account's window tells
   // already, is none. Accounts whose balance is one workspace's credits
   // (creditsPool: ChatGPT Team seats) count it once, as last read: two
-  // seats telling the workspace's 16,723.7 read 33,447.4
+  // seats telling the workspace's 16,723.7 read 33,447.4. Keys that may be
+  // of one account and can't be told (maybeShared, #4413) add up to nothing:
+  // the sum might count the same money twice
   const bals = new Map();
   for (const q of read) {
     const s = q.balance || q.repeats, m = !q.balanceParts?.length && String(s || "").match(ONE_BALANCE);
@@ -141,6 +150,7 @@ function mergeQuotas(subs, now = Date.now()) {
     if (!bals.has(k)) bals.set(k, { s, n: 0, total: 0, told: 0, pools: new Map() });
     const b = bals.get(k);
     b.n++;
+    b.unsure ||= q.maybeShared;
     const amount = Number(m[2].replace(/,/g, ""));
     if (q.creditsPool) {
       const id = JSON.stringify([q.from || "", q.creditsPool]), at = Date.parse(q.readAt || q.asOf) || 0;
@@ -170,12 +180,13 @@ function mergeQuotas(subs, now = Date.now()) {
   // as none left, which took the row to 0% (ywxzm03 on X, #10123: "0%
   // left" over eight accounts while one still had 99,952,114 of
   // 100,000,000), nor as full. An account whose models are listed (models)
-  // and serve none of its models is none of them.
+  // and serve none of its models is none of them. A blank account, its plan
+  // often not told either, is one of any window's its plan can have.
   const without = (m) => {
-    if (!m.models.size) return 0;
-    const holders = has.get(m.id);
-    return read.filter((q) => !holders.has(q) && (m.kind[0] === "p" ? (q.plan || "") === m.plan : m.plans.has(q.plan || ""))
-      && (!q.models?.length || q.models.some((x) => m.models.has(String(x).toLowerCase())))).length;
+    const holders = has.get(m.id), share = m.kind[0] === "p";
+    const serves = (q) => !m.models.size || !q.models?.length || q.models.some((x) => m.models.has(String(x).toLowerCase()));
+    return (m.models.size ? named.filter((q) => !holders.has(q) && (share ? (q.plan || "") === m.plan : m.plans.has(q.plan || "")) && serves(q)).length : 0)
+      + blank.filter((q) => (!share || !q.plan || q.plan === m.plan) && serves(q)).length;
   };
   // each window's plans side by side, in the order first read
   const rows = new Map();
@@ -183,7 +194,7 @@ function mergeQuotas(subs, now = Date.now()) {
     // one account's is already below, unless others have it and serve
     // none of its models, or another plan's of it is in the strip
     if (m.n < 1 || !shared.has(m.g)) continue;
-    if (m.kind === "u" && m.n + m.off < read.length) continue;
+    if (m.kind === "u" && m.n + m.off < named.length) continue;
     const { w } = m;
     const out = { name: w.name, family: w.family, pool: w.pool, unit: w.unit, accounts: m.n, unknown: m.stale, held: m.held, how: m.kind[0] };
     if (m.off) out.off = m.off;
@@ -203,7 +214,7 @@ function mergeQuotas(subs, now = Date.now()) {
   }
   for (const r of rows.values()) windows.push(...r);
   for (const [k, b] of bals) {
-    if (b.n < 2 || b.told === b.n) continue;
+    if (b.n < 2 || b.told === b.n || b.unsure) continue;
     const pools = [...b.pools.values()], seats = pools.filter((p) => p.n > 1).reduce((n, p) => n + p.n, 0);
     const [pre, unit] = k.split("|"), total = Math.round(pools.reduce((n, p) => n + p.amount, b.total) * 100) / 100;
     // a word after the amount is its unit ("credits"); a sign before it,
@@ -339,10 +350,11 @@ let allFolded;
 const allFolds = () => (allFolded ||= new Set(kept("usageAllFolded", [])));
 globalThis.addEventListener?.("storage", (e) => { if (e.key === "magpie.usageAllFolded") { allFolded = null; renderQuotas(); } });
 const quotaAllFolded = (p) => allFolds().has(p);
-// setQuotaAllFolded: true when it changed
+// setQuotaAllFolded: one provider's, or several's; true when any changed
 function setQuotaAllFolded(p, fold) {
-  if (fold === allFolds().has(p)) return false;
-  if (fold) allFolded.add(p); else allFolded.delete(p);
+  const ps = [p].flat().filter((x) => fold !== allFolds().has(x));
+  if (!ps.length) return false;
+  for (const x of ps) if (fold) allFolded.add(x); else allFolded.delete(x);
   keep("usageAllFolded", [...allFolded]);
   renderQuotas();
   return true;

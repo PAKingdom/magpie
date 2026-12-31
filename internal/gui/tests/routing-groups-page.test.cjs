@@ -89,7 +89,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, web));
         // the groups magpie found shown, not folded under the user's (group-pin-found.test.cjs)
-        await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
+        await page.addInitScript(() => ["Found", "Off"].forEach((k) => localStorage.setItem(`magpie.routing${k}Open`, "1")));
         await page.goto("http://magpie.test/?view=routing");
         await page.locator(".rt-reqs > *").first().waitFor({ state: "attached", timeout: boot });
         await page.locator(".rt-group", { hasText: "Mine" }).waitFor({ state: "attached", timeout: boot });
@@ -162,8 +162,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const border = await fresh.evaluate((e) => { const c = getComputedStyle(e); return c.borderLeftWidth !== c.borderRightWidth || c.borderLeftColor !== c.borderRightColor; });
         assert.equal(border, false, "no left-border accent");
 
-        // New group opens its editor at the list's top, on this page
+        // New group opens a dropdown offering Dynamic and Standard routing groups;
+        // picking Standard opens its editor at the list's top, on this page
         await fresh.click();
+        const menu = page.locator(".row-menu");
+        await menu.waitFor();
+        assert.equal(await menu.locator(".rm-item").count(), 2, "New group menu has Dynamic and Standard choices");
+        await menu.locator(".rm-item").nth(1).click();
         await view.locator(".rt-gedit").first().waitFor();
         assert.equal(await page.locator("#view-routing .rt-gedit").count(), 0);
         assert.deepEqual(errors, []);
@@ -183,7 +188,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/*", serve("en", false));
-    await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
+    await page.addInitScript(() => ["Found", "Off"].forEach((k) => localStorage.setItem(`magpie.routing${k}Open`, "1")));
     await page.goto("http://magpie.test/?view=routing");
     await page.locator(".rt-group", { hasText: "Mine" }).waitFor({ state: "attached", timeout: boot });
     const go = page.locator('#view-routing .rt-go[data-go="group:mine"]').first();
@@ -196,7 +201,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const rb = await row.boundingBox();
     assert(rb.y >= 0 && rb.y + rb.height <= 700, "its row in sight");
     // the window opened on a new group of a model: the groups page
-    await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
+    await page.addInitScript(() => ["Found", "Off"].forEach((k) => localStorage.setItem(`magpie.routing${k}Open`, "1")));
     await page.goto("http://magpie.test/?view=groups&newgroup=a%2Fn");
     await page.locator("#view-groups .rt-gedit").first().waitFor({ timeout: boot });
     assert.equal(await page.locator("#view-groups").isVisible(), true);
@@ -231,7 +236,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         if (at === "/api/usage/quotas") return r.fulfill({ json: [] });
         return base(r);
       });
-      await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
+      await page.addInitScript(() => ["Found", "Off"].forEach((k) => localStorage.setItem(`magpie.routing${k}Open`, "1")));
       await page.goto("http://magpie.test/?view=groups");
       const row = page.locator('#view-groups .rt-group[data-id="mine"]');
       await row.waitFor({ timeout: boot });

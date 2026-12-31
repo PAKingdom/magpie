@@ -49,6 +49,15 @@ type conversationWriter struct {
 	status int
 }
 
+// Write keeps p in the spools alone. No one asks one of these for the text
+// a capturedBody joins, which is when its pages go back: filling them took
+// a page of 32 KiB, made anew and never given back, for every reply, and
+// eight of a long one's.
+func (w *conversationWriter) Write(p []byte) (int, error) { return w.pass(p) }
+
+// writeWord is Write for a word (stream_word.go).
+func (w *conversationWriter) writeWord(word streamWord) (int, error) { return w.pass(word.b) }
+
 func (w *conversationWriter) WriteHeader(status int) {
 	if w.status == 0 {
 		w.status = status
@@ -61,7 +70,7 @@ func (w *conversationWriter) WriteHeader(status int) {
 func recordConversation(w http.ResponseWriter, r *http.Request, proto provider.Protocol, body []byte) (http.ResponseWriter, func()) {
 	id := sessionOf(r.Header)
 	generation := sessions.GatewayRecordingGeneration()
-	if !settings.Shared().GatewayConversations || id == "" {
+	if !settings.Ref().GatewayConversations || id == "" {
 		return w, func() {}
 	}
 	at := time.Now()
@@ -114,9 +123,11 @@ func conversationParts(role string, parts []Part) []sessions.Part {
 			q.Kind, q.Text = "context", attachmentText(p)
 		case Search:
 			q.Kind, q.Name = "tool_use", "web_search"
+			said := []string{q.Text}
 			for _, h := range p.Hits {
-				q.Text += "\n" + h.Title + " " + h.URL
+				said = append(said, h.Title+" "+h.URL)
 			}
+			q.Text = strings.Join(said, "\n")
 		}
 		if q.Text != "" {
 			out = append(out, q)
@@ -135,6 +146,8 @@ func conversationTurn(proto provider.Protocol, input, output []byte) sessions.Ga
 		t.Model = q.Model
 		if compacting(q) {
 			t.Kind = KindCompact
+		} else if titling(q) {
+			t.Kind = KindTitle
 		}
 		if q.System != "" {
 			t.Input = append(t.Input, sessions.Part{Role: "system", Kind: "context", Name: "System prompt", Text: q.System})

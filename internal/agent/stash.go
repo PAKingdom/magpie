@@ -134,8 +134,13 @@ func stashWrite(m map[string]string) error {
 }
 
 func stash(kv map[string]string) {
+	_ = stashSave(kv)
+}
+
+// stashSave lets callers abort before overwriting the original config.
+func stashSave(kv map[string]string) error {
 	if kv = genStash(kv); len(kv) == 0 {
-		return
+		return nil
 	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
@@ -147,7 +152,23 @@ func stash(kv map[string]string) {
 			m[k] = v
 		}
 	}
-	stashWrite(m)
+	return stashWrite(m)
+}
+
+// onceThen is edit.Once for a change magpie records in the stash: what fn
+// hands to then runs once the file is written, so a write that fails leaves
+// no record of what isn't in the file.
+func onceThen(path string, fn func(file string, then func(func())) error) error {
+	var after []func()
+	if err := edit.Once(path, func(file string) error {
+		return fn(file, func(f func()) { after = append(after, f) })
+	}); err != nil {
+		return err
+	}
+	for _, f := range after {
+		f()
+	}
+	return nil
 }
 
 // forget drops stashed values without restoring them.
@@ -182,8 +203,9 @@ func unstash(key string) string {
 // peek reads stashed values without taking them out, for a change that
 // writes the config first and only then takes the originals out of the
 // stash (#4258): a write that fails leaves them stashed for the next try.
-func peek(keys ...string) map[string]string {
-	m := stashLoad()
+func peek(keys ...string) map[string]string { return peekIn(stashLoad(), keys) }
+
+func peekIn(m map[string]string, keys []string) map[string]string {
 	out := make(map[string]string, len(keys))
 	for _, k := range keys {
 		if v := m[k]; v != "" {

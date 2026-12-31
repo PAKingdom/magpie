@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,7 +20,22 @@ import (
 // magpie serves, as magpie's own work (routed, masked and counted). A
 // test sets it to a fake.
 var draftAsk = func(ctx context.Context, model, system, user string) (string, error) {
-	return completeAs(served.Load(), gateway.OwnAgent, gateway.GroupDraftAgent, ctx, model, "", system, user)
+	return completeAs(served.Load(), gateway.OwnAgent, gateway.GroupDraftAgent, ctx, model, settings.Shared().GroupDraftEffort, system, user)
+}
+
+// draftEfforts are the reasoning levels of the model that drafts groups
+// now, and the one it is asked at when one is picked (GroupDraftEffort
+// fitted to them), for its pickers to offer: s's pick when magpie finds
+// it, else auto, Automatic's.
+func draftEfforts(s settings.Settings, auto string) ([]string, string) {
+	m := auto
+	if s.GroupDraft != "" && pickFound(s.GroupDraft) {
+		m = s.GroupDraft
+	}
+	if m == "" {
+		return nil, ""
+	}
+	return gateway.ModelEfforts(m), gateway.SideEffort(m, s.GroupDraftEffort)
 }
 
 // draftModel is the model a group is drafted with: the one the user
@@ -155,7 +171,12 @@ func groupReplayRoute(mux *http.ServeMux) {
 func groupPlanRoute(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/groups/plan", func(rw http.ResponseWriter, r *http.Request) {
 		var ask struct {
-			Group provider.Group `json:"group"`
+			Group struct {
+				provider.Group
+				// as groups/save has them
+				From        string `json:"from"`
+				PinnedSince bool   `json:"pinnedSince"`
+			} `json:"group"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&ask); err != nil {
 			fail(rw, err)
@@ -164,10 +185,14 @@ func groupPlanRoute(mux *http.ServeMux) {
 		if strings.TrimSpace(ask.Group.ID) == "" && provider.GroupSlug(ask.Group.Name) == "" {
 			ask.Group.ID = "draft"
 		}
-		g, err := provider.CheckGroup(ask.Group)
+		g, err := provider.CheckGroup(ask.Group.Group)
 		if err != nil {
 			fail(rw, err)
 			return
+		}
+		if g.First != "" {
+			// a pin the draft's own order lets go once saved
+			g.First = provider.FirstSaved(cmp.Or(ask.Group.From, g.ID), g, ask.Group.PinnedSince)
 		}
 		// with its pattern's models, where the gateway routes them
 		writeJSON(rw, gateway.PlanGroup(provider.AsRead(g)))
@@ -240,6 +265,9 @@ func groupPatternsRoute(mux *http.ServeMux) {
 					s.Models = m
 				} else {
 					s.Meant, s.MeantModels = provider.PatternMeant(clean)
+				}
+				if provider.PatternTooSlow(clean) {
+					s = patternSaid{Pattern: p, Models: []string{}, Refused: "regexp", Error: "it takes too long to match: magpie gave up on it"}
 				}
 			}
 			out = append(out, s)

@@ -27,7 +27,7 @@ window.renderImages = function renderImages(s, keep) {
   else if (v) b.append(icon(icOf(v) || "generic"), el("span", "", named(v)));
   else {
     if (s.visionAuto) b.append(icon(icOf(s.visionAuto) || "generic"));
-    b.append(el("span", "", s.visionAuto ? t("Automatic") + " · " + named(s.visionAuto) : t("Automatic") + " · " + t("no model that sees")));
+    b.append(el("span", "", tLead("Automatic", s.visionAuto ? named(s.visionAuto) : t("no model that sees"))));
   }
   if (gone) who.append(el("div", "sub err vision-missing", s.visionAuto
     ? t("{model}, picked here, isn't set up any more: its provider was removed or turned off, or no longer has it. {auto}, the automatic choice, describes images in its place. Pick another model here.", { model: v, auto: named(s.visionAuto) })
@@ -89,13 +89,14 @@ function renderImageGen(s, keep, box) {
   if (gone) who.append(el("div", "sub err image-gen-missing", s.imageGenAuto
     ? t("{model}, picked here, isn't set up any more: its provider was removed or turned off, or no longer has it. {auto}, the automatic choice, draws in its place. Pick another model here.", { model: v, auto: named(s.imageGenAuto) })
     : t("{model}, picked here, isn't set up any more: its provider was removed or turned off, or no longer has it. No other model draws, so a request that names no model is turned away. Pick another model here.", { model: v })));
+  if (!gone) who.append(...endsLine(s.imageGenEnds, v, s.imageGenAuto));
   const b = el("button", "rt-cond on");
   if (v === "off") b.append(el("span", "", t("Off")));
   else if (gone) b.append(icon("generic"), el("span", "", v + " · " + t("missing")));
   else if (v) b.append(icon(icOf(shown) || "generic"), el("span", "", named(shown)));
   else {
     if (s.imageGenAuto) b.append(icon(icOf(s.imageGenAuto) || "generic"));
-    b.append(el("span", "", s.imageGenAuto ? t("Automatic") + " · " + named(s.imageGenAuto) : t("Automatic") + " · " + t("no model that draws")));
+    b.append(el("span", "", tLead("Automatic", s.imageGenAuto ? named(s.imageGenAuto) : t("no model that draws"))));
   }
   // a routing group (no provider of its own) goes with the others, as in
   // an agent's picker, not in a group of its own with its own rail button
@@ -114,13 +115,32 @@ function renderImageGen(s, keep, box) {
   if (v !== "off") {
     const vr = el("div", "row pref");
     box.append(vr);
-    if (window.videoGenFill) videoGenFill(vr, s, keep);
-    else { vr.hidden = true; import("./videogen.js").then(() => videoGenFill(vr, s, keep), () => {}); }
+    if (!window.videoGenFill) vr.hidden = true;
+    modDraw("videoGenFill", () => import("./videogen.js"), () => videoGenFill(vr, s, keep));
   }
   // how long a vendor is given to draw an image and send it: 5 minutes
   // unless set, as a slow image endpoint needs more (neighbads on X)
   box.append(waitRow("imageTimeoutRow", t("Image generation timeout"), t("How long a provider is given to draw an image and send it, before the request is given up. A slow image endpoint may need longer"),
     [5, 10, 15, 30, 60], s.imageTimeout > 0 ? s.imageTimeout : 5, "{n} min", (n) => savePrefs({ ...keep, imageTimeout: n })));
+}
+
+// endsLine: the line of a row whose model its vendor stops serving, picked
+// being the row's setting and auto the model Automatic takes today: the day
+// it ends; once it has come, for a model the user picked, that another is to
+// be picked, or a provider added when auto has none; for Automatic, only
+// said when nothing takes over, that another provider is needed. ends.other:
+// auto has none, and there is another to pick (gateway.Ending).
+function endsLine(ends, picked, auto) {
+  if (!ends) return [];
+  const at = { model: ends.model, date: ends.day };
+  return [el("div", "sub wraps model-ends" + (ends.past && picked ? " err" : ""),
+    !ends.model ? ends.other ? t("OpenAI ended its text-to-speech models on 2027-01-06. Pick another model here.")
+      : t("OpenAI ended its text-to-speech models on 2027-01-06. Add another provider that has one, such as Gemini or DeepSeek.")
+    : !picked ? ends.other ? t("OpenAI ends {model} on {date}. Pick another model here before then.", at)
+      : t("OpenAI ends {model} on {date}. Add another provider before then, such as Gemini or DeepSeek.", at)
+    : ends.past && !auto && !ends.other ? t("OpenAI ended {model} on {date}. Add another provider, such as Gemini or DeepSeek.", at)
+    : ends.past ? t("OpenAI ended {model} on {date}. Pick another model here.", at)
+    : t("OpenAI ends {model} on {date}.", at))];
 }
 
 // renderSpeech: Settings › Models › Speech (Hank on Discord), the model
@@ -145,6 +165,7 @@ function renderSpeech(s, keep) {
     if (gone) who.append(el("div", "sub err speech-missing", auto
       ? t("{model}, picked here, isn't set up any more: its provider was removed or turned off, or no longer has it. {auto}, the automatic choice, is used in its place. Pick another model here.", { model: v, auto: named(auto) })
       : t("{model}, picked here, isn't set up any more: its provider was removed or turned off, or no longer has it. No other model serves, so a request that names no model is turned away. Pick another model here.", { model: v })));
+    else who.append(...endsLine(s[key + "Ends"], v, auto));
     const b = el("button", "rt-cond on");
     b.setAttribute("aria-label", name);
     if (v === "off") b.append(el("span", "", t("Off")));
@@ -152,7 +173,7 @@ function renderSpeech(s, keep) {
     else if (v) b.append(icon(icOf(v) || "generic"), el("span", "", named(v)));
     else {
       if (auto) b.append(icon(icOf(auto) || "generic"));
-      b.append(el("span", "", t("Automatic") + " · " + (auto ? named(auto) : none)));
+      b.append(el("span", "", tLead("Automatic", auto ? named(auto) : none)));
     }
     b.onclick = (ev) => openPicker({ id: "", name: "", fields: [] }, { key, label: "model", value: v, options: [
       { value: "", label: t("Automatic"), note: auto ? named(auto) : none, reset: true },

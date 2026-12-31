@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // On loopback the gateway takes any token: agents insist on one, and only
@@ -72,16 +72,7 @@ func LocalKey() string {
 		return ""
 	}
 	k := localKeyPrefix + hex.EncodeToString(buf)
-	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
-		return ""
-	}
-	// made 0600 first, so the write keeps that mode
-	if f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
-		f.Close()
-	} else if !errors.Is(err, os.ErrExist) {
-		return ""
-	}
-	if err := edit.WriteAtomic(path, []byte(k+"\n")); err != nil {
+	if writeKeyFile(path, k) != nil {
 		return ""
 	}
 	localKey.v, localKey.at = k, path
@@ -110,7 +101,7 @@ func LocalKeyMade() string {
 // it on isn't opened by a broken file, and one that never did keeps
 // working.
 func KeyHere() bool {
-	s, err := settings.SharedChecked()
+	s, err := settings.RefChecked()
 	if err != nil {
 		return LocalKeyMade() != ""
 	}
@@ -230,17 +221,6 @@ func localKeyed(r *http.Request) (*http.Request, bool) {
 // key from wherever a key is asked: another computer, or this one while
 // a key is asked here too (KeyHere).
 func keyless(r *http.Request) bool {
-	// a browser's preflight carries no key, and CORS forbids putting
-	// one on it: a listed origin's could never pass the key check, so
-	// corsGuard answers it (204 and the headers) with nothing behind it
-	// reached, while the call it asks after still needs the key (#4931).
-	// Any other origin's meets the key check as before: corsGuard passes
-	// some on (a page on this computer, the request's own origin, an
-	// app's scheme), and a route that takes OPTIONS (Codex's relay, the
-	// MCP paths) would serve it with no key.
-	if corsPreflight(r) && corsAllowed(r.Header.Get("Origin")) {
-		return true
-	}
 	// the key page itself is the same bytes for everyone, so it is opened
 	// before the key it asks for is typed; its data isn't. magpie's CA,
 	// too: public, and fetched before the computer asking trusts magpie's
@@ -301,6 +281,17 @@ func keylessHere(r *http.Request) bool {
 // keyHereRefusal is what a request from this computer without a key is
 // told while one is asked here.
 const keyHereRefusal = "magpie asks a key of the apps on this computer too (Settings → Network and sharing → Advanced → Require a key on this computer): send the key magpie wrote into the agents it connected, or an enabled gateway key (Gateway → Gateway keys), as Authorization: Bearer <key> or x-api-key; connect the agent again from magpie to have it written"
+
+// keyHereRefused is keyHereRefusal for r: an app whose key the user pastes
+// in it (appkey.go) is told where to copy it, as connecting it again writes
+// none.
+func keyHereRefused(r *http.Request) string {
+	if id := pathAgent(r); HasAppKey(id) {
+		name := usage.ShownAgent(id)
+		return "magpie asks a key of the apps on this computer too (Settings → Network and sharing → Advanced → Require a key on this computer): copy " + name + "'s key from its row on magpie's Agents page (Copy key) and paste it in " + name
+	}
+	return keyHereRefusal
+}
 
 // SelfTransport is next (http.DefaultTransport when nil) with the local key
 // put on a request of magpie's own to the gateway on this computer's

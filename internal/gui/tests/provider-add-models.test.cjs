@@ -13,6 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const URL_ = "https://relay.example.com/v1";
@@ -66,7 +67,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         picked: (n, all) => zh ? `已选 ${n} / ${all}` : `${n} of ${all} picked`,
         hint: zh ? "可选：用「获取模型」从供应商列表中勾选，或直接填写模型 ID；不选则保存后自动获取模型列表。" : "Optional: Fetch models to pick from the vendor's list, or type ids; none picked, magpie asks for the list after saving.",
       };
-      await page.locator("#addProvider").click();
+      await openAdd(page);
       await page.locator("#addSheet .row-head .custom").click();
       const ed = page.locator(".editor.new");
       await ed.locator(".add-models").waitFor();
@@ -76,8 +77,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // a click that leaves the page, and the button, where they were
       const still = async (loc, what) => {
-        await loc.scrollIntoViewIfNeeded();
+        // brought into view with the wheel, as a reader does: a script's own
+        // scroll soon after a click is undone (the page's hold)
+        const under = await loc.evaluate((e) => e.getBoundingClientRect().bottom - e.closest(".ebody").getBoundingClientRect().bottom);
+        if (under > 0) await page.mouse.wheel(0, Math.ceil(under) + 8);
         await page.waitForTimeout(120);
+        assert.ok(await loc.evaluate((e) => { const r = e.getBoundingClientRect(), b = e.closest(".ebody").getBoundingClientRect(); return r.top >= b.top && r.bottom <= b.bottom; }), what + " is in view before the click");
         const before = await loc.evaluate((e) => e.getBoundingClientRect().top);
         const y = await page.evaluate(() => [scrollY, ...[...document.querySelectorAll("*")].filter((e) => e.scrollTop).map((e) => e.scrollTop)].join());
         await loc.click();
@@ -165,7 +170,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, [], () => false, { embedIds: embedListed, apiModels: true }));
       await page.goto("http://magpie.test/?view=providers");
-      await page.locator("#addProvider").click();
+      await openAdd(page);
       await page.locator("#addSheet .row-head .custom").click();
       const ed = page.locator(".editor.new");
       await ed.locator(".add-models").waitFor();

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/dirent"
 )
 
 // Directory membership changes with the directory's mtime; file contents don't.
@@ -76,8 +77,9 @@ func readDirectory(path string) []os.DirEntry {
 
 // keptEntry is a kept listing's entry. A listing is kept as long as its
 // folder doesn't change, ~16k of them across a long Claude Code history, so
-// they sit in one array its entries point into: os.ReadDir gives each its
-// own allocation, and the slice it returns room to grow (#2278).
+// they sit in one array its entries point into, their names in one string:
+// os.ReadDir gives each its own allocation, and the slice it returns room to
+// grow (#2278).
 type keptEntry struct {
 	dir, name string
 	typ       fs.FileMode
@@ -97,8 +99,16 @@ func compactEntries(dir string, entries []os.DirEntry) []os.DirEntry {
 	}
 	all := make([]keptEntry, len(entries))
 	out := make([]os.DirEntry, len(entries))
+	n := 0
+	for _, e := range entries {
+		n += len(e.Name())
+	}
+	var names strings.Builder
+	names.Grow(n)
 	for i, e := range entries {
-		all[i] = keptEntry{dir, e.Name(), e.Type()}
+		at := names.Len()
+		names.WriteString(e.Name())
+		all[i] = keptEntry{dir, names.String()[at:], e.Type()}
 		out[i] = &all[i]
 	}
 	return out
@@ -117,6 +127,57 @@ func unreadDirectory(path string, err error) []os.DirEntry {
 	directoryCache.Lock()
 	defer directoryCache.Unlock()
 	return directoryCache.entries[path].entries
+}
+
+// folder is one a session listing walks. linked is whether it, or one it
+// was reached through, is a link: a change in it is made elsewhere, where
+// the watch of the agent's folder hears nothing, so it is read each time.
+type folder struct {
+	path   string
+	linked bool
+}
+
+// folderAt is dir as a listing starts from it.
+func folderAt(dir string) folder {
+	fi, err := os.Lstat(dir)
+	return folder{dir, err == nil && fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0}
+}
+
+// entriesOf gives f each entry of dir in name order, with what os.Lstat
+// says of it where the system lists a folder with it (dirent.Stats, which
+// asks nothing for a watched folder that hasn't changed), nil elsewhere.
+func entriesOf(dir folder, f func(name string, s *dirent.Stat)) {
+	if !dir.linked {
+		if l, ok := dirent.Stats(dir.path); ok {
+			defer l.Done(dir.path)
+			for i := range l {
+				f(l[i].Name, &l[i].Stat)
+			}
+			return
+		}
+	}
+	for _, e := range readDirectory(dir.path) {
+		f(e.Name(), nil)
+	}
+}
+
+// foldersIn are the folders in dir, and the links to one, in name order.
+func foldersIn(dir folder) []folder {
+	var out []folder
+	entriesOf(dir, func(name string, s *dirent.Stat) {
+		p := filepath.Join(dir.path, name)
+		if s != nil && s.Mode != fs.ModeSymlink && s.Mode != fs.ModeIrregular {
+			if s.Mode == fs.ModeDir {
+				out = append(out, folder{p, dir.linked})
+			}
+			return
+		}
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			at := folderAt(p)
+			out = append(out, folder{p, dir.linked || at.linked})
+		}
+	})
+	return out
 }
 
 // SessionGlob is filepath.Glob for session discovery, with directory listings

@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -241,6 +242,84 @@ func TestTranscriptionRefusals(t *testing.T) {
 	}
 }
 
+// gpt-transcribe reads the language from languages[], and its API takes one
+// of the two fields and not both, while every client written for whisper-1
+// sends language: it goes there as languages[], once, whichever way the
+// form is written again. Any other model is sent the form as it came.
+func TestGPTTranscribeGetsItsLanguages(t *testing.T) {
+	s, sc := scribed(t)
+	ears, err := provider.Find("ears")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ears.Models = []string{"whisper-1", "gpt-transcribe", "gpt-transcribe-2026-08-26"}
+	if err := provider.Save(*ears); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		model  string
+		fields []string
+		want   map[string][]string // of the languages, as the vendor reads them
+	}{
+		{"ears/gpt-transcribe", []string{"language", "zh"}, map[string][]string{"languages[]": {"zh"}}},
+		{"gpt-transcribe", []string{"language", "zh", "response_format", "json"}, map[string][]string{"languages[]": {"zh"}}},
+		{"ears/gpt-transcribe-2026-08-26", []string{"language", "zh"}, map[string][]string{"languages[]": {"zh"}}},
+		{"ears/gpt-transcribe", []string{"language", "zh", "languages[]", "zh", "languages[]", "en"}, map[string][]string{"languages[]": {"zh", "en"}}},
+		{"ears/gpt-transcribe", nil, map[string][]string{}},
+		{"ears/whisper-1", []string{"language", "zh"}, map[string][]string{"language": {"zh"}}},
+	} {
+		body, ctype := audioFormBody(t, append([]string{"model", c.model}, c.fields...)...)
+		if code, _, raw := postAudio(t, s, "/v1/audio/transcriptions", ctype, body); code != 200 {
+			t.Fatalf("%s %v: %d %s", c.model, c.fields, code, raw)
+		}
+		sent, types := sc.got("/v1/audio/transcriptions")
+		last := len(sent) - 1
+		if got := languagesOf(t, types[last], sent[last]); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s %v: the vendor reads %v, not %v", c.model, c.fields, got, c.want)
+		}
+		if vals, audio := formOf(t, types[last], sent[last]); !bytes.Equal(audio, voice) || vals["model"] != strings.TrimPrefix(c.model, "ears/") {
+			t.Errorf("%s: %d bytes of audio to %q", c.model, len(audio), vals["model"])
+		}
+	}
+	// a key held to some models has its form's fields read one by one, and
+	// so has every key's while a model is turned off
+	for _, offOnly := range []bool{false, true} {
+		body, ctype := audioFormBody(t, "model", "ears/gpt-transcribe", "language", "zh")
+		a, err := readAudioForm(ctype, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.held = &heldNames{allowed: func(string) bool { return true }, offOnly: offOnly}
+		out, ctype, err := a.forModel("gpt-transcribe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := languagesOf(t, ctype, out); !reflect.DeepEqual(got, map[string][]string{"languages[]": {"zh"}}) {
+			t.Errorf("read one by one (offOnly %t), the vendor reads %v", offOnly, got)
+		}
+	}
+}
+
+// languagesOf is each language a form sent names, by its field.
+func languagesOf(t *testing.T, ctype string, body []byte) map[string][]string {
+	t.Helper()
+	_, params, err := mime.ParseMediaType(ctype)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(32 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][]string{}
+	for k, v := range f.Value {
+		if strings.HasPrefix(k, "language") {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // With secrets kept, the prompt goes out masked and the transcript gets
 // them back; the audio still goes byte for byte.
 func TestTranscriptionPromptRedacted(t *testing.T) {
@@ -260,5 +339,62 @@ func TestTranscriptionPromptRedacted(t *testing.T) {
 	vals, audio := formOf(t, types[0], sent[0])
 	if !bytes.Equal(audio, voice) || vals["model"] != "whisper-1" || !strings.HasPrefix(vals["prompt"], "key ") {
 		t.Fatalf("vendor's form %v, %d audio bytes", vals, len(audio))
+	}
+}
+
+// Every prompt of a form is masked, whichever of them the vendor reads, and
+// one too long to be looked through whole isn't sent on.
+func TestTranscriptionPromptsAllRedacted(t *testing.T) {
+	const path = "/v1/audio/transcriptions"
+	secret := "sk-ant-api03-" + strings.Repeat("Ab3x", 20)
+	for _, c := range []struct {
+		name   string
+		fields []string
+		code   int
+	}{
+		{"the first of two", []string{"prompt", "key " + secret, "prompt", "Magpie"}, 200},
+		{"the last of two", []string{"prompt", "Magpie", "prompt", "key " + secret}, 200},
+		{"past the first megabyte", []string{"prompt", strings.Repeat("magpie ", 1<<20/7+1) + secret}, 400},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, sc := scribed(t)
+			if err := settings.Save(settings.Settings{Redact: true}); err != nil {
+				t.Fatal(err)
+			}
+			body, ctype := audioFormBody(t, append([]string{"model", "whisper-1"}, c.fields...)...)
+			code, _, raw := postAudio(t, s, path, ctype, body)
+			if code != c.code {
+				t.Errorf("answered %d, want %d: %.200s", code, c.code, raw)
+			}
+			sent, types := sc.got(path)
+			for _, b := range sent {
+				if bytes.Contains(b, []byte(secret)) {
+					t.Error("the vendor was sent the secret")
+				}
+			}
+			if c.code != 200 {
+				if len(sent) != 0 {
+					t.Errorf("the vendor was asked %d times", len(sent))
+				}
+				return
+			}
+			vals, audio := formOf(t, types[0], sent[0])
+			if !bytes.Equal(audio, voice) || !strings.Contains(vals["prompt"], "Magpie") || !strings.Contains(vals["prompt"], "key ") {
+				t.Errorf("vendor's form %v, %d audio bytes", vals, len(audio))
+			}
+		})
+	}
+
+	// with nothing to mask, the form goes as it was sent
+	s, sc := scribed(t)
+	if err := settings.Save(settings.Settings{Redact: true}); err != nil {
+		t.Fatal(err)
+	}
+	body, ctype := audioFormBody(t, "model", "whisper-1", "prompt", "Magpie", "prompt", "Codex")
+	if code, _, raw := postAudio(t, s, path, ctype, body); code != 200 {
+		t.Fatalf("%d %s", code, raw)
+	}
+	if sent, _ := sc.got(path); len(sent) != 1 || !bytes.Equal(sent[0], body) {
+		t.Errorf("a form of two harmless prompts went changed")
 	}
 }

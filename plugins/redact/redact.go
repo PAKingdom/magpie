@@ -1,4 +1,4 @@
-// Package redact is Settings → Privacy's masking: secrets, personal data
+// Package redact is Settings → Privacy & Security's masking: secrets, personal data
 // and the user's own words go to a vendor as placeholders, and come back
 // as they were. While the settings ask for any of it, it stays on.
 //
@@ -25,10 +25,10 @@ func init() {
 		Name: "Privacy masking", Sub: "Secrets, personal data and your own words go to vendors as placeholders, and come back as they were",
 		One: "Masking is on", Many: "Masking is on",
 		InUse: InUse,
-		SetAt: "privacy #redactList",
+		SetAt: "privacy #maskMasterList",
 		// Insights › Masking: what masking did, request by request
 		Parts:  []pluginrt.Part{{Slot: "nav.page", Key: "masking"}},
-		Client: []string{"i18n.js", "redact.css", "client.js", "page.js"},
+		Client: []string{"i18n.js", "settings.css", "redact.css", "client.js", "page.js"},
 		Apply: func(c *pluginrt.Ctx) error {
 			c.OnDispose(gwmw.Mask(masking.Masker{}))
 			return nil

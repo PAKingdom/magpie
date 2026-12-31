@@ -36,21 +36,39 @@ type cToolCall struct {
 	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
+// cMessage is a message of a Chat request.
+type cMessage struct {
+	Role             string          `json:"role"`
+	Content          json.RawMessage `json:"content"`
+	ReasoningContent json.RawMessage `json:"reasoning_content,omitempty"`
+	Reasoning        json.RawMessage `json:"reasoning,omitempty"`
+	ReasoningText    json.RawMessage `json:"reasoning_text,omitempty"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
+	ToolCalls        []cToolCall     `json:"tool_calls,omitempty"`
+	ToolCallID       string          `json:"tool_call_id,omitempty"`
+}
+
+// cFactMessage is what a parse for facts reads of one: an assistant's words
+// and calls, and what a tool answered, are no fact's.
+type cFactMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
 type cRequest struct {
-	Model    string `json:"model"`
-	Messages []struct {
-		Role             string          `json:"role"`
-		Content          json.RawMessage `json:"content"`
-		ReasoningContent json.RawMessage `json:"reasoning_content,omitempty"`
-		Reasoning        json.RawMessage `json:"reasoning,omitempty"`
-		ReasoningText    json.RawMessage `json:"reasoning_text,omitempty"`
-		ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
-		ToolCalls        []cToolCall     `json:"tool_calls,omitempty"`
-		ToolCallID       string          `json:"tool_call_id,omitempty"`
-	} `json:"messages"`
-	Tools []struct {
-		Type     string `json:"type"`
-		Function struct {
+	Model string `json:"model"`
+	// a list of cMessage, read one after another (readChat)
+	Messages json.RawMessage `json:"messages"`
+	Tools    []struct {
+		Type string `json:"type"`
+		// a custom tool's, flat or in its custom object
+		// (chat_custom_tool.go); a field embedded here would have the
+		// whole body read by encoding/json (fastjson.go)
+		Name        string          `json:"name,omitempty"`
+		Description string          `json:"description,omitempty"`
+		Format      *chatFormat     `json:"format,omitempty"`
+		Custom      *chatCustomTool `json:"custom,omitempty"`
+		Function    struct {
 			Name        string          `json:"name"`
 			Description string          `json:"description,omitempty"`
 			Parameters  json.RawMessage `json:"parameters,omitempty"`
@@ -136,11 +154,11 @@ func readChat(body []byte, facts bool) (*Request, error) {
 	body = liftMessageTools(body) // a request handle didn't see (#2322)
 	body = shapeChatTools(body)   // and its tools in another API's shape (#2622)
 	var c cRequest
-	decode := decodeJSONView
+	share := shareRaw
 	if facts {
-		decode = decodeJSONFacts
+		share = shareText
 	}
-	if err := decode(body, &c); err != nil {
+	if err := decodeJSONIn(body, &c, share); err != nil {
 		return nil, fmt.Errorf("invalid request: %v", err)
 	}
 	r := &Request{Model: c.Model, MaxTokens: c.MaxCompletionTokens, Temp: c.Temperature, TopP: c.TopP,
@@ -170,110 +188,130 @@ func readChat(body []byte, facts bool) (*Request, error) {
 	}
 	var sys []string
 	replied := false
-	if len(c.Messages) > 0 {
-		r.Messages = make([]Message, 0, len(c.Messages))
+	// Each message is read where the one before it was (eachDecoded): the
+	// list of them, ~180 bytes each and as much again for a call, was made
+	// for each of a request's reads of a conversation and dropped after it.
+	var els [][]byte
+	switch raw := trimJSON(c.Messages); {
+	case len(raw) == 0 || string(raw) == "null":
+	case raw[0] == '[':
+		list := listElements(raw)
+		defer list.done()
+		els = list.els
+	default:
+		return nil, chatMisread(body, errSlowJSON)
 	}
-	// The one-part messages (a tool's result, a system turn after a
-	// reply) take their part from one slab, each capped at its own, so an
-	// append to one can't write over the next: a slice of its own each
-	// was an allocation for every tool round of the conversation.
-	var slab []Part
-	one := func(p Part) []Part {
-		if len(slab) == cap(slab) {
-			n := 0
-			for _, m := range c.Messages {
-				if m.Role == "tool" || m.Role == "system" || m.Role == "developer" {
-					n++
-				}
+	if len(els) > 0 {
+		r.Messages = make([]Message, 0, len(els))
+	}
+	slab := partSlab{left: len(els)}
+	system := func(role string, content json.RawMessage) {
+		// a rule's system condition reads every one (systemTexts)
+		r.systemRaw = append(r.systemRaw, keep(content))
+		if replied {
+			// One after a reply or a tool's result (ZCode's reminder
+			// on each turn and tool round) stays where it came, for
+			// the builders to say in that turn (responseInstructions),
+			// as a Responses (#502) or Anthropic client's is. Joined
+			// into the system prompt, each rewrote the top-level
+			// system a Messages upstream caches before the
+			// conversation, and every turn was a full cache write
+			// with no read (#7204).
+			if t := stringOrText(content); t != "" {
+				r.Messages = append(r.Messages, Message{Role: role, Parts: slab.of(Part{Kind: Text, Text: t})})
 			}
-			slab = make([]Part, 0, max(n, 1))
+			return
 		}
-		slab = append(slab, p)
-		return slab[len(slab)-1 : len(slab) : len(slab)]
+		sys = append(sys, stringOrText(content))
 	}
-	for _, m := range c.Messages {
-		switch m.Role {
-		case "system", "developer":
-			// a rule's system condition reads every one (systemTexts)
-			r.systemRaw = append(r.systemRaw, keep(m.Content))
-			if replied {
-				// One after a reply or a tool's result (ZCode's reminder
-				// on each turn and tool round) stays where it came, for
-				// the builders to say in that turn (responseInstructions),
-				// as a Responses (#502) or Anthropic client's is. Joined
-				// into the system prompt, each rewrote the top-level
-				// system a Messages upstream caches before the
-				// conversation, and every turn was a full cache write
-				// with no read (#7204).
-				if t := stringOrText(m.Content); t != "" {
-					r.Messages = append(r.Messages, Message{Role: m.Role, Parts: one(Part{Kind: Text, Text: t})})
-				}
-				continue
-			}
-			sys = append(sys, stringOrText(m.Content))
-		case "user":
-			if facts {
-				r.Messages = append(r.Messages, Message{Role: "user", Parts: chatFactParts(m.Content)})
-				continue
-			}
-			r.Messages = append(r.Messages, Message{Role: "user", Parts: chatParts(m.Content)})
-		case "assistant":
-			replied = true
-			if facts {
+	var said []Part // a message's words, read here and again for the next
+	var kept keptReads
+	var err error
+	if facts {
+		// what a tool answered is one part for every such message: a
+		// reader of facts asks only whether there is one, and who changes
+		// a message's parts makes them its own first (unsignCalls)
+		answered := []Part{{Kind: ToolResult}}
+		err = eachDecoded(els, share, func(m *cFactMessage) { *m = cFactMessage{} }, func(m *cFactMessage) bool {
+			switch m.Role {
+			case "system", "developer":
+				system(m.Role, m.Content)
+			case "user":
+				said = chatFactParts(emptied(said), m.Content)
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: slab.of(said...)})
+			case "assistant":
+				replied = true
 				r.Messages = append(r.Messages, Message{Role: "assistant"})
-				continue
+			case "tool":
+				replied = true
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: answered[:1:1]})
 			}
-			msg := Message{Role: "assistant"}
-			// an earlier turn's thinking comes back in any of
-			// messageReasoning's spellings, and every upstream that
-			// thinks wants it as the thinking part
-			think := chatReasoning(m.ReasoningContent, m.Reasoning, m.ReasoningText, m.ReasoningDetails)
-			said := chatParts(m.Content)
-			sig := textSignature(m.ReasoningDetails)
-			// the turn's parts at their size at once, where three appends
-			// grew them (thinking, words, calls) twice or more a turn
-			if n := len(said) + len(m.ToolCalls) + boolInt(think != "") + boolInt(sig != ""); n > len(said) {
-				msg.Parts = make([]Part, 0, n)
-				if think != "" {
-					msg.Parts = append(msg.Parts, Part{Kind: Thinking, Text: think})
+			slab.left--
+			return true
+		})
+	} else {
+		reuse := func(m *cMessage) { *m = cMessage{ToolCalls: emptied(m.ToolCalls)} }
+		err = eachDecoded(els, share, reuse, func(m *cMessage) bool {
+			switch m.Role {
+			case "system", "developer":
+				system(m.Role, m.Content)
+			case "user":
+				said = chatParts(emptied(said), m.Content)
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: slab.of(said...)})
+			case "assistant":
+				replied = true
+				msg := Message{Role: "assistant"}
+				// an earlier turn's thinking comes back in any of
+				// messageReasoning's spellings, and every upstream that
+				// thinks wants it as the thinking part
+				think := chatReasoning(m.ReasoningContent, m.Reasoning, m.ReasoningText, m.ReasoningDetails)
+				said = chatParts(emptied(said), m.Content)
+				sig := textSignature(m.ReasoningDetails, &kept)
+				// the turn's parts at their size at once, where three appends
+				// grew them (thinking, words, calls) twice or more a turn
+				if n := len(said) + len(m.ToolCalls) + boolInt(think != "") + boolInt(sig != ""); n > 0 {
+					msg.Parts = slab.take(n)
+					if think != "" {
+						msg.Parts = append(msg.Parts, Part{Kind: Thinking, Text: think})
+					}
+					msg.Parts = append(msg.Parts, said...)
 				}
-				msg.Parts = append(msg.Parts, said...)
-			} else if len(said) > 0 {
-				msg.Parts = said // chatParts' own
-			}
-			if sig != "" {
-				// Gemini's signature on the turn's text, given in
-				// reasoning_details (textSigDetail): on the text it signed,
-				// or a text of its own when the client kept none
-				at := -1
-				for j, p := range msg.Parts {
-					if p.Kind == Text {
-						at = j
+				if sig != "" {
+					// Gemini's signature on the turn's text, given in
+					// reasoning_details (textSigDetail): on the text it signed,
+					// or a text of its own when the client kept none
+					at := -1
+					for j, p := range msg.Parts {
+						if p.Kind == Text {
+							at = j
+						}
+					}
+					if at >= 0 {
+						msg.Parts[at].Signature = sig
+					} else {
+						msg.Parts = append(msg.Parts, Part{Kind: Text, Signature: sig})
 					}
 				}
-				if at >= 0 {
-					msg.Parts[at].Signature = sig
-				} else {
-					msg.Parts = append(msg.Parts, Part{Kind: Text, Signature: sig})
+				for _, tc := range m.ToolCalls {
+					msg.Parts = append(msg.Parts, Part{Kind: ToolCall, ID: tc.ID, Name: tc.Function.Name, Args: parseArgs(tc.Function.Arguments),
+						Signature: googleSignature(tc.ExtraContent)})
 				}
+				r.Messages = append(r.Messages, msg)
+			case "tool":
+				replied = true
+				out, images, audio := toolOutput(m.Content)
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: slab.of(Part{Kind: ToolResult, CallID: m.ToolCallID, Text: out, Images: images, Audio: audio})})
 			}
-			for _, tc := range m.ToolCalls {
-				msg.Parts = append(msg.Parts, Part{Kind: ToolCall, ID: tc.ID, Name: tc.Function.Name, Args: parseArgs(tc.Function.Arguments),
-					Signature: googleSignature(tc.ExtraContent)})
-			}
-			r.Messages = append(r.Messages, msg)
-		case "tool":
-			replied = true
-			if facts {
-				r.Messages = append(r.Messages, Message{Role: "user", Parts: one(Part{Kind: ToolResult, CallID: m.ToolCallID})})
-				continue
-			}
-			out, images, audio := toolOutput(m.Content)
-			r.Messages = append(r.Messages, Message{Role: "user", Parts: one(Part{Kind: ToolResult, CallID: m.ToolCallID, Text: out, Images: images, Audio: audio})})
-		}
+			slab.left--
+			return true
+		})
+	}
+	if err != nil {
+		return nil, chatMisread(body, err)
 	}
 	r.System = strings.Join(sys, "\n\n")
 	r.WebSearch = len(c.WebSearchOptions) > 0 && string(c.WebSearchOptions) != "null"
+	var google map[int]chatGoogle // read at the first tool with no name
 	for i, t := range c.Tools {
 		if strings.HasPrefix(t.Type, "web_search") {
 			r.WebSearch = true
@@ -285,11 +323,26 @@ func readChat(body []byte, facts bool) (*Request, error) {
 			// type, {"type":"url_context"}: googleSearch is the web
 			// search, the rest go on to a Gemini upstream (GoogleTools).
 			// Read as functions, they went out as tools with no name.
-			if search, kept, ok := chatGoogleTool(gjson.GetBytes(body, "tools."+strconv.Itoa(i))); ok {
-				r.WebSearch = r.WebSearch || search
-				r.GoogleTools = append(r.GoogleTools, kept...)
+			if google == nil {
+				google = chatGoogleTools(body, func(i int) bool { return i < len(c.Tools) && c.Tools[i].Function.Name == "" })
+			}
+			if g, ok := google[i]; ok {
+				r.WebSearch = r.WebSearch || g.search
+				r.GoogleTools = append(r.GoogleTools, g.kept...)
 				continue
 			}
+		}
+		if t.Type == "custom" {
+			// Cursor's ApplyPatch, as a function taking its input
+			// (chat_custom_tool.go)
+			if ct, ok := chatCustom(chatCustomTool{Name: t.Name, Description: t.Description, Format: t.Format}, t.Custom); ok {
+				r.Tools = append(r.Tools, Tool{Name: ct.Name, Description: customDescription(ct), Schema: customSchema})
+				if r.Namespaced == nil {
+					r.Namespaced = map[string]nsTool{}
+				}
+				r.Namespaced[ct.Name] = nsTool{Name: ct.Name, Custom: true}
+			}
+			continue
 		}
 		if t.Type != "" && t.Type != "function" {
 			continue
@@ -305,31 +358,56 @@ func readChat(body []byte, facts bool) (*Request, error) {
 			Function struct {
 				Name string `json:"name"`
 			} `json:"function"`
+			// a custom tool's, OpenAI's {"type":"custom","custom":
+			// {"name"}} or flat, and a function's flat as Responses
+			// names it (Cursor's)
+			Custom struct {
+				Name string `json:"name"`
+			} `json:"custom"`
+			Name string `json:"name"`
 		}
-		if decodeJSON(c.ToolChoice, &o) == nil && o.Function.Name != "" {
-			r.ToolChoice = "name:" + o.Function.Name
+		if decodeJSON(c.ToolChoice, &o) == nil {
+			switch name := cmp.Or(o.Function.Name, o.Custom.Name); {
+			case name != "":
+				r.ToolChoice = "name:" + name
+			case (o.Type == "custom" || o.Type == "function") && o.Name != "":
+				r.ToolChoice = "name:" + o.Name
+			}
 		}
 	}
 	return r, nil
 }
 
-// chatFactParts reads the part kinds and text of a Chat message for readFacts
-// without unquoting or copying inline image/file/video/audio payloads.
-func chatFactParts(raw json.RawMessage) []Part {
+// chatMisread is the error of a body whose messages can't be read, said as
+// decoding the body whole says it, with where in the body it is.
+func chatMisread(body []byte, err error) error {
+	var whole struct {
+		Messages []cMessage `json:"messages"`
+	}
+	if e := json.Unmarshal(body, &whole); e != nil {
+		err = e
+	}
+	return fmt.Errorf("invalid request: %v", err)
+}
+
+// chatFactParts adds the part kinds and text of a Chat message to had, for
+// readFacts, without unquoting or copying inline image/file/video/audio
+// payloads.
+func chatFactParts(had []Part, raw json.RawMessage) []Part {
 	trimmed := trimJSON(raw)
 	if len(trimmed) == 0 {
-		return nil
+		return had
 	}
 	if trimmed[0] == '"' {
 		if s, ok := factStringView(trimmed); ok && s != "" {
-			return []Part{{Kind: Text, Text: s}}
+			return append(had, Part{Kind: Text, Text: s})
 		}
-		return nil
+		return had
 	}
 	if trimmed[0] != '[' {
-		return nil
+		return had
 	}
-	var out []Part
+	out := had
 	fallback := false
 	eachElement(trimmed, func(el []byte) bool {
 		if len(el) == 0 || string(el) == "null" {
@@ -466,20 +544,23 @@ func chatFactParts(raw json.RawMessage) []Part {
 		return true
 	})
 	if fallback {
-		return chatParts(raw)
+		return chatParts(had, raw)
 	}
 	return out
 }
 
-// chatParts reads a message's content: a string, or an array of parts.
-func chatParts(raw json.RawMessage) []Part {
+// chatParts adds the parts of a message's content to out: a string, or an
+// array of parts.
+func chatParts(out []Part, raw json.RawMessage) []Part {
 	trimmed := trimJSON(raw)
-	var s string
-	if (len(trimmed) == 0 || trimmed[0] != '[') && decodeJSON(raw, &s) == nil {
-		if s == "" {
-			return nil
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		var s string
+		if decodeJSON(raw, &s) == nil {
+			if s == "" {
+				return out
+			}
+			return append(out, Part{Kind: Text, Text: s})
 		}
-		return []Part{{Kind: Text, Text: s}}
 	}
 	var items []struct {
 		Type     string `json:"type"`
@@ -507,7 +588,6 @@ func chatParts(raw json.RawMessage) []Part {
 		Filename  string `json:"filename"`
 	}
 	decodeJSON(raw, &items)
-	var out []Part
 	for _, it := range items {
 		switch it.Type {
 		case "text":
@@ -566,7 +646,11 @@ func audioType(format string) string {
 // bare base64 some clients send; one named only by its OpenAI file id is
 // kept as that id.
 func chatFile(data, id, name string) (Part, bool) {
-	mt, _, _ := strings.Cut(mime.TypeByExtension(strings.ToLower(path.Ext(name))), ";")
+	ext := strings.ToLower(path.Ext(name))
+	mt, _, _ := strings.Cut(mime.TypeByExtension(ext), ";")
+	if mt == "" {
+		mt = officeExtMediaTypes[ext]
+	}
 	switch {
 	case strings.HasPrefix(data, "data:"):
 		if p := imagePart(data); p.Data != "" {
@@ -596,7 +680,7 @@ func imagePart(u string) Part {
 // the client asked for: Chat takes low, high and auto as they are, and
 // Responses' original, which Chat lacks, is high, the closest it has.
 func chatImage(p Part) map[string]any {
-	u := map[string]any{"url": dataURL(p)}
+	u := map[string]any{"url": dataText(p)}
 	if d := chatDetail(p.Detail); d != "" {
 		u["detail"] = d
 	}
@@ -713,32 +797,15 @@ func kimiOfficialHost(host string) bool {
 	}
 }
 
-// joinTexts joins text parts once, at their joined size: a long turn
-// is many parts, and a Builder grown part by part copied the turn
-// several times over on every request
-func joinTexts(content []map[string]any) string {
-	if len(content) == 1 {
-		return content[0]["text"].(string)
-	}
-	n := 0
-	for _, c := range content {
-		n += len(c["text"].(string))
-	}
-	var b strings.Builder
-	b.Grow(n)
-	for _, c := range content {
-		b.WriteString(c["text"].(string))
-	}
-	return b.String()
-}
-
 func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 	r = responseInstructions(r)
-	var msgs []map[string]any
+	turns := joinSplitCalls(r.Messages)
+	slab, msgs := newChatSlab(turns)
+	say := func(m chatItem) { msgs = append(msgs, slab.msgs.one(m)) }
 	if r.System != "" {
-		msgs = append(msgs, map[string]any{"role": "system", "content": r.System})
+		say(chatItem{role: "system", text: r.System})
 	}
-	replay, wants := chatReplaysReasoning(host, model), chatWantsReasoning(host, model)
+	replay, wants := chatReplaysReasoning(host, model) || r.replayReasoning, chatWantsReasoning(host, model)
 	// MiniMax's own Chat API gives a model's thinking in the text, between
 	// <think> tags, and wants it back there on the turns after (its
 	// interleaved thinking): the decoder takes it out as thinking (#1267),
@@ -754,84 +821,80 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 	// the model in a user message after the tool messages, as the start of
 	// the user's own message when one comes next: some models' chat
 	// templates turn away two user messages in a row.
-	names := map[string]string{}
-	var seen []map[string]any
-	seeLater := func(p Part) {
+	var names map[string]string
+	if slab.shown {
+		names = map[string]string{}
+	}
+	var seen []itemPart
+	seeLater := func(p *Part) {
 		if len(p.Images) == 0 {
 			return
 		}
-		of := "tool call " + provider.BoundCallID(p.CallID)
-		if name := names[p.CallID]; name != "" {
-			of = name + " (" + of + ")"
-		} else if p.Name != "" {
-			of = p.Name + " (" + of + ")"
+		name := names[p.CallID]
+		if name == "" {
+			name = p.Name
 		}
-		seen = append(seen, map[string]any{"type": "text", "text": "[From the result of " + of + ":]"})
+		seen = append(seen, itemPart{text: toolImagesHead(name, provider.BoundCallID(p.CallID))})
 		for _, im := range p.Images {
-			seen = append(seen, chatImage(im))
+			seen = append(seen, itemPart{media: chatImage(im)})
 		}
 	}
 	showSeen := func() {
 		if len(seen) > 0 {
-			msgs = append(msgs, map[string]any{"role": "user", "content": seen})
+			say(chatItem{role: "user", parts: seen})
 			seen = nil
 		}
 	}
-	turns := joinSplitCalls(r.Messages)
 	// afterTool: the last message sent is a tool result, with no message
 	// of the user's after it
 	afterTool := false
-	for i, m := range turns {
+	var content []itemPart // of the turn being read, one array for them all
+	for i := range turns {
+		m := &turns[i]
 		if m.Role == "assistant" {
 			showSeen()
-			am := map[string]any{"role": "assistant"}
-			var calls []map[string]any
-			var think string
+			am := chatItem{role: "assistant"}
+			think := thoughtIn(m.Parts)
 			signed := false
-			for _, p := range m.Parts {
-				if p.Kind == ToolCall && p.Signature != "" {
+			for j := range m.Parts {
+				if p := &m.Parts[j]; p.Kind == ToolCall && p.Signature != "" {
 					signed = true
 				}
 			}
-			for _, p := range m.Parts {
-				switch p.Kind {
+			for j := range m.Parts {
+				switch p := &m.Parts[j]; p.Kind {
 				case ToolCall:
 					id := p.ID
 					if id == "" {
 						id = "call_" + newID()
 					}
-					names[id] = p.Name
+					if names != nil {
+						names[id] = p.Name
+					}
 					// an id longer than the 64 characters an upstream
 					// behind OpenAI's schema takes (another provider's:
 					// Cursor's call-<uuid>-<n>__fc_<uuid>_0 is 87, #6941)
 					// goes as provider.BoundCallID has it, as the result
 					// answering it does below: the same id the same way
 					// every turn, so the pair still matches
-					call := map[string]any{"id": provider.BoundCallID(id), "type": "function",
-						"function": map[string]any{"name": p.Name, "arguments": argsString(p)}}
+					call := itemCall{id: provider.BoundCallID(id), name: p.Name, args: bytesStr(argsOf(*p))}
 					if sig := p.Signature; sig != "" && (gemini || r.signer != "" && signerOf(sig) == r.signer) {
 						// Gemini's, or a relay's that gave it there
-						call["extra_content"] = googleExtra(sig)
+						call.extra = googleExtra(sig)
 					} else if gemini && !signed {
 						// a later call of a signed step goes without:
 						// Gemini signs the first
-						call["extra_content"] = googleExtra(skipSignature)
+						call.extra = googleExtra(skipSignature)
 					}
-					calls = append(calls, call)
-				case Thinking:
-					think += p.Text
+					slab.calls.add(call)
 				}
 			}
-			t := text(m.Parts)
+			am.calls = slab.calls.made()
+			am.text = textIn(m.Parts)
 			if think != "" && inlineThink && !(r.Resume && i == len(r.Messages)-1) {
-				t = "<think>" + think + "</think>\n\n" + t
+				am.text = "<think>" + think + "</think>\n\n" + am.text
 			}
-			if t != "" || len(calls) == 0 {
-				am["content"] = t
-			}
-			if len(calls) > 0 {
-				am["tool_calls"] = calls
-			}
+			am.silent = am.text == "" && len(am.calls) > 0
 			// a reply cut short and sent back to go on from (Resume) is marked
 			// with the upstream's own prefill mode — DeepSeek's prefix, Kimi's
 			// partial (continuation.go; an upstream without one is never asked
@@ -839,77 +902,83 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 			// reads reasoning_content back, so the going on picks the thought
 			// up where it was cut
 			if r.Resume && i == len(turns)-1 {
-				mode := chatPrefill(host, model)
-				switch mode {
-				case "prefix":
-					am["prefix"] = true
-				case "partial":
-					am["partial"] = true
-				}
-				if think != "" && mode != "" {
-					am["reasoning_content"] = think
+				am.prefill = chatPrefill(host, model)
+				if am.prefill != "" {
+					am.reasoning = think
 				}
 			} else if think != "" && replay {
-				am["reasoning_content"] = think
-			} else if wants && (len(calls) > 0 || afterTool) {
+				am.reasoning = think
+			} else if wants && (len(am.calls) > 0 || afterTool) {
 				// a tool call with no thinking (another model's turn), or a
 				// reply to a tool result with none, which DeepSeek turns the
 				// whole request away for (#1462, #1822)
-				am["reasoning_content"] = noReasoning
+				am.reasoning = noReasoning
 			}
 			afterTool = false
-			msgs = append(msgs, am)
+			say(am)
 			continue
 		}
-		var content []map[string]any
+		clear(content)
+		content = content[:0]
 		plain := true
-		flush := func() {
-			if len(content) == 0 {
-				return
-			}
-			if len(seen) > 0 {
-				content, plain = append(seen, content...), false
-				seen = nil
-			}
-			if plain {
-				msgs = append(msgs, map[string]any{"role": "user", "content": joinTexts(content)})
-			} else {
-				msgs = append(msgs, map[string]any{"role": "user", "content": content})
-			}
-			content, plain = nil, true
-		}
 		// A turn's tool results all go ahead of its own text and images: a
 		// tool message must immediately follow the assistant message whose
 		// tool_calls it answers — a strict upstream (Kimi) refuses the
 		// request otherwise, 400 "tool_call_id is not found".
-		var tools []map[string]any
-		for _, p := range m.Parts {
+		results := 0
+		needApart, emptyText := false, false
+		addText := func(text string) {
+			if text == "" {
+				emptyText = true
+				return
+			}
+			if needApart && len(content) > 0 {
+				// a message of its own that the read joined to the one
+				// before (mergeTurns): a blank line between them, as
+				// two messages are apart, or the string runs one into
+				// the next (a compaction's summary into the user's
+				// newest message)
+				content = append(content, itemPart{text: "\n\n", apart: true})
+			}
+			needApart = false
+			content = append(content, itemPart{text: text})
+		}
+		for j := range m.Parts {
+			p := &m.Parts[j]
+			if p.starts && len(content) > 0 {
+				needApart = true
+			}
 			switch p.Kind {
 			case Text:
-				content = append(content, map[string]any{"type": "text", "text": p.Text})
+				addText(p.Text)
 			case File:
-				if isVideo(p) && !r.videoOff {
-					plain = false
-					content = append(content, chatVideo(p))
+				if isVideo(*p) && !r.videoOff {
+					plain, needApart = false, false
+					content = append(content, itemPart{media: chatVideo(*p)})
 					break
 				}
-				if r.audioOn && isAudio(p) && p.Data != "" && m.Role == "user" {
-					plain = false
-					content = append(content, chatAudioPart(p, r.chatAudio))
+				if r.audioOn && isAudio(*p) && p.Data != "" && m.Role == "user" {
+					plain, needApart = false, false
+					content = append(content, itemPart{media: chatAudioPart(*p, r.chatAudio)})
 					break
 				}
-				if r.pdfOn && isPDF(p) && p.Data != "" && m.Role == "user" {
-					plain = false
-					content = append(content, chatPDFPart(p))
+				if r.pdfOn && isPDF(*p) && p.Data != "" && m.Role == "user" {
+					plain, needApart = false, false
+					content = append(content, itemPart{media: chatPDFPart(*p)})
+					break
+				}
+				if r.officeOn && isOffice(*p) && p.Data != "" && m.Role == "user" {
+					plain, needApart = false, false
+					content = append(content, itemPart{media: chatOfficePart(*p)})
 					break
 				}
 				// told of, not carried: Chat upstreams' file support is
 				// uneven, and a 400 here loses the whole turn (#934) — the
 				// Responses and Messages tongues carry it whole (#5452)
-				content = append(content, map[string]any{"type": "text", "text": attachmentText(p)})
+				addText(attachmentText(*p))
 			case Image:
-				plain = false
-				content = append(content, chatImage(p))
+				plain, needApart = false, false
+				content = append(content, itemPart{media: chatImage(*p)})
 			case ToolResult:
 				out := p.Text
 				if n := len(p.Images); n > 0 {
@@ -925,24 +994,30 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 				if p.IsError && failedAsText[host] {
 					out = "Error: " + out
 				}
-				tool := map[string]any{"role": "tool", "tool_call_id": provider.BoundCallID(p.CallID), "content": out}
-				if p.IsError && host == "cursor" {
+				// the turn's own text and images are sent after its last part
+				say(chatItem{role: "tool", callID: provider.BoundCallID(p.CallID), text: out,
 					// Cursor's plugin reads it, as the built-in told Cursor
 					// isError; another chat upstream has no such field
-					tool["is_error"] = true
-				}
-				tools = append(tools, tool)
+					failed: p.IsError && host == "cursor"})
+				results++
 				seeLater(p)
 			}
 		}
-		msgs = append(msgs, tools...)
-		afterTool = len(tools) > 0 && len(content) == 0 && len(seen) == 0
-		flush()
+		if len(content) == 0 && results == 0 && len(seen) == 0 && emptyText {
+			content = append(content, itemPart{})
+		}
+		afterTool = results > 0 && len(content) == 0 && len(seen) == 0
+		switch {
+		case len(content) == 0:
+		case plain && len(seen) == 0:
+			say(chatItem{role: "user", text: joinTexts(content)})
+		default:
+			say(chatItem{role: "user", parts: itemParts(seen, content)})
+			seen = nil
+		}
 	}
 	showSeen()
-	msgs, _ = withoutSilentAssistants(msgs)
-	msgs = pairToolMessages(msgs)
-	out := map[string]any{"model": model, "messages": msgs, "stream": r.Stream}
+	out := map[string]any{"model": model, "messages": mendedChat(msgs), "stream": r.Stream}
 	if r.CacheKey != "" {
 		out["prompt_cache_key"] = r.CacheKey
 	}
@@ -1094,6 +1169,7 @@ func pairToolMessages(msgs []map[string]any) []map[string]any {
 	// user message carrying its result. A user message just emitted takes
 	// the text in, so two user messages never stand in a row (some
 	// models' chat templates turn them away).
+	var said growing // the user message out ends with, while it takes more in
 	toolAsUser := func(m map[string]any) {
 		text := contentText(m["content"])
 		if strings.TrimSpace(text) == "" {
@@ -1101,7 +1177,7 @@ func pairToolMessages(msgs []map[string]any) []map[string]any {
 		}
 		if n := len(out); n > 0 && out[n-1]["role"] == "user" {
 			if s, ok := out[n-1]["content"].(string); ok {
-				out[n-1]["content"] = s + "\n\n" + text
+				out[n-1]["content"] = said.add(s, "\n\n", text)
 				return
 			}
 		}
@@ -1272,16 +1348,19 @@ func withoutSilentAssistants(msgs []map[string]any) ([]map[string]any, bool) {
 	}
 	out := make([]map[string]any, 0, len(msgs))
 	dropped := false
+	own := -1 // the message of out that is a copy joined onto already
+	var said growing
 	for _, m := range msgs {
 		if silentAssistant(m) {
 			dropped = true
 			continue
 		}
 		if n := len(out); dropped && n > 0 && m["role"] == "user" && out[n-1]["role"] == "user" {
-			if joined, ok := joinedUserContent(out[n-1]["content"], m["content"]); ok {
-				prev := maps.Clone(out[n-1])
-				prev["content"] = joined
-				out[n-1] = prev
+			if joined, ok := joinedUserContent(out[n-1]["content"], m["content"], &said, own == n-1); ok {
+				if own != n-1 {
+					own, out[n-1] = n-1, maps.Clone(out[n-1])
+				}
+				out[n-1]["content"] = joined
 				continue
 			}
 		}
@@ -1293,12 +1372,14 @@ func withoutSilentAssistants(msgs []map[string]any) ([]map[string]any, bool) {
 
 // joinedUserContent is two user messages' content as one: two texts with a
 // blank line between them, else the parts of the first and then the
-// second's, a text becoming a text part.
-func joinedUserContent(a, b any) (any, bool) {
+// second's, a text becoming a text part. said is where the texts are
+// joined; own says that a was made here, so its parts may be added to where
+// they are.
+func joinedUserContent(a, b any, said *growing, own bool) (any, bool) {
 	as, aText := a.(string)
 	bs, bText := b.(string)
 	if aText && bText {
-		return as + "\n\n" + bs, true
+		return said.add(as, "\n\n", bs), true
 	}
 	parts := func(c any) ([]any, bool) {
 		switch c := c.(type) {
@@ -1323,7 +1404,10 @@ func joinedUserContent(a, b any) (any, bool) {
 	if !aok || !bok {
 		return nil, false
 	}
-	return append(slices.Clip(ap), bp...), true
+	if !own {
+		ap = slices.Clip(ap)
+	}
+	return append(ap, bp...), true
 }
 
 // aiStudioHost is Google AI Studio's Gemini API, whose OpenAI-compatible
@@ -1522,6 +1606,11 @@ func aiStudioThinking(r *Request, model string) map[string]any {
 	return tc
 }
 
+// creditMost is the most credits one request is believed to have cost: a
+// figure past it is none a plan has, and a sum of two such is no number,
+// which the Usage page's answer can't be written with.
+const creditMost = 1e12
+
 type cUsage struct {
 	PromptTokens        int `json:"prompt_tokens"`
 	CompletionTokens    int `json:"completion_tokens"`
@@ -1559,26 +1648,22 @@ type cUsage struct {
 	// billed with the step and told apart as magpie_deferred (billable,
 	// never context, #9584), never added to prompt_tokens, which a client
 	// reads as how full its context is
-	MagpieDeferred *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		CachedTokens     int `json:"cached_tokens"`
-		CacheWriteTokens int `json:"cache_write_tokens"`
-	} `json:"magpie_deferred,omitempty"`
+	MagpieDeferred *cCounts `json:"magpie_deferred,omitempty"`
 	// MagpieEstimated: how much of prompt_tokens and completion_tokens
 	// above a plugin estimated, because its vendor gave no count for the
 	// step yet (the Cursor plugin's tool steps with its "Estimate tool
 	// steps" option, plugins#1615): told to the client, which reads
 	// prompt_tokens as how full its context is, and never booked, as the
-	// vendor's real count comes later as a step's magpie_deferred
-	MagpieEstimated *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-	} `json:"magpie_estimated,omitempty"`
+	// vendor's real count comes later as a step's magpie_deferred.
+	// Another magpie names the cache in it too, for a plugin whose
+	// estimate has one (aUsage's Estimated). chat() leaves it out: only
+	// another magpie is told (usage_marks.go)
+	MagpieEstimated *cCounts `json:"magpie_estimated,omitempty"`
 	// MagpieCacheUnknown: a plugin's usage saying its vendor gave no cache
 	// counts, as aUsage's CacheUnknown, so the zero is not a miss: Trae's
 	// token_usage naming no cache field (yetone/magpie#3991, #3979).
-	// It is read, never told: chat() leaves it out.
+	// chat() leaves it out: only another magpie is told
+	// (usage_marks.go).
 	MagpieCacheUnknown bool `json:"magpie_cache_unknown"`
 	// MagpieSearches: how many web searches a plugin's vendor ran inside
 	// this reply (the Cursor plugin's web_search_tool_call completions,
@@ -1586,6 +1671,32 @@ type cUsage struct {
 	// Chat reply under the same name (chat(); a relayed one as it came,
 	// toldSearches): for billing only, never context, left out at zero.
 	MagpieSearches int `json:"magpie_searches"`
+}
+
+// cCounts is a private count of a reply's tokens in Chat's names (cUsage's
+// MagpieDeferred and MagpieEstimated): prompt_tokens takes in the cache.
+type cCounts struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+}
+
+// usage is c as magpie counts, nil when it counts nothing.
+func (c *cCounts) usage() *Usage {
+	if c == nil || c.PromptTokens+c.CompletionTokens <= 0 {
+		return nil
+	}
+	return &Usage{Input: max(c.PromptTokens-c.CachedTokens-c.CacheWriteTokens, 0), Output: max(c.CompletionTokens, 0),
+		CacheRead: max(c.CachedTokens, 0), CacheWrite: max(c.CacheWriteTokens, 0)}
+}
+
+// chatCounts is u in Chat's names, nil when it counts nothing.
+func (u *Usage) chatCounts() *cCounts {
+	if u == nil || u.prompt()+u.Output <= 0 {
+		return nil
+	}
+	return &cCounts{PromptTokens: u.prompt(), CompletionTokens: u.Output, CachedTokens: u.CacheRead, CacheWriteTokens: u.CacheWrite}
 }
 
 func (u cUsage) usage() Usage {
@@ -1623,17 +1734,11 @@ func (u cUsage) counted() (Usage, bool) {
 	if out.Reasoning == 0 {
 		out.Reasoning = u.ReasoningTokens
 	}
-	if c := u.Credit; c != nil && *c >= 0 {
+	if c := u.Credit; c != nil && *c >= 0 && *c <= creditMost {
 		out.Credits = c
 	}
 	out.Counted = quotaModel(u.Quota)
-	if d := u.MagpieDeferred; d != nil && d.PromptTokens+d.CompletionTokens > 0 {
-		out.Deferred = &Usage{Input: max(d.PromptTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: d.CompletionTokens,
-			CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens}
-	}
-	if e := u.MagpieEstimated; e != nil && e.PromptTokens+e.CompletionTokens > 0 {
-		out.Estimated = &Usage{Input: max(e.PromptTokens, 0), Output: max(e.CompletionTokens, 0)}
-	}
+	out.Deferred, out.Estimated = u.MagpieDeferred.usage(), u.MagpieEstimated.usage()
 	return out, whole
 }
 
@@ -1655,6 +1760,14 @@ func (u Usage) chat() map[string]any {
 	if d := u.Deferred; d != nil && d.prompt()+d.Output > 0 {
 		out["magpie_deferred"] = map[string]any{"prompt_tokens": d.prompt(), "completion_tokens": d.Output,
 			"cached_tokens": d.CacheRead, "cache_write_tokens": d.CacheWrite}
+	}
+	if u.marked {
+		if e := u.Estimated.chatCounts(); e != nil {
+			out["magpie_estimated"] = e
+		}
+		if u.cacheUnknown {
+			out["magpie_cache_unknown"] = true
+		}
 	}
 	// the web searches that ran in this reply (Usage.searches, page
 	// fetches not among them), which Chat has no field of its own for:
@@ -1684,7 +1797,8 @@ type chatDecoder struct {
 	toolWhole jsonWhole // where the open call's arguments stand in their JSON
 	toolDone  bool      // they are whole JSON: a call that starts now comes after it
 	held      []*heldCall
-	choice    string // index of the first choice seen; an empty string means none yet
+	heldAt    map[int]*heldCall // the last call held at each index
+	choice    string            // index of the first choice seen; an empty string means none yet
 	prompt    promptCount
 	// Gemini's OpenAI-compatible API, asked for thoughts, may give them
 	// in the text as a leading <thought>…</thought>, and MiniMax's Chat
@@ -1693,6 +1807,8 @@ type chatDecoder struct {
 	// could still be such a tag's start, thought is being inside one, and
 	// thoughtClose is the tag that ends it
 	lead         string
+	leads        growing // where lead is joined
+	leadBlank    int     // how much of lead, from its front, is white space
 	thought      bool
 	thoughtClose string
 	// code is where the thinking is in Markdown code, where a close tag is
@@ -1704,6 +1820,10 @@ type chatDecoder struct {
 	// close are left out of the answer, in whatever chunk they come
 	trim bool
 }
+
+// runMost is the longest run of backticks or tildes held back to see where
+// it ends.
+const runMost = 64 << 10
 
 // leadSpace is the white space a leading block of thinking may come
 // after: a relay writing Windows line ends puts "\r\n" before its <think>
@@ -1718,8 +1838,9 @@ var thoughtTags = map[string]string{"<thought>": "</thought>", "<thinking>": "</
 // <think> block of it as thinking.
 func (d *chatDecoder) text(s string, emit func(Event)) {
 	if !d.past && !d.thought {
-		d.lead += s
-		lead := strings.TrimLeft(d.lead, leadSpace)
+		d.lead = d.leads.add(d.lead, "", s)
+		lead := strings.TrimLeft(d.lead[d.leadBlank:], leadSpace)
+		d.leadBlank = len(d.lead) - len(lead)
 		for open := range thoughtTags {
 			if len(lead) < len(open) && strings.HasPrefix(open, lead) {
 				return
@@ -1741,9 +1862,11 @@ func (d *chatDecoder) text(s string, emit func(Event)) {
 	}
 	thoughtClose := d.thoughtClose
 	if d.thought {
+		// a run of markers without an end isn't waited for
+		run := len(d.lead) > runMost
 		s = d.lead + s
 		d.lead = ""
-		if i, keep := d.code.find(s, thoughtClose, false); i >= 0 {
+		if i, keep := d.code.find(s, thoughtClose, run); i >= 0 {
 			if i > 0 {
 				emit(Event{Kind: KThink, Text: s[:i]})
 			}
@@ -1770,23 +1893,27 @@ func (d *chatDecoder) text(s string, emit func(Event)) {
 }
 
 // mdCode follows whether text read piece by piece is in Markdown code: an
-// inline span, taken to end with its line, or a fenced block.
+// inline span, taken to end with its line, or a fenced block of backticks
+// or tildes (~~~, which only a run of tildes closes; plugins#2866).
 type mdCode struct {
-	span  int  // the backticks the open inline span began with; 0 for none
-	fence int  // the backticks the open fenced block began with; 0 for none
-	mid   bool // past the line's leading spaces
+	span    int  // the backticks the open inline span began with; 0 for none
+	fence   int  // the markers the open fenced block began with; 0 for none
+	fenceCh byte // the open fenced block's marker, '`' or '~'
+	mid     bool // past the line's leading spaces
 }
 
 // find gives where close is first outside code in s, read on from the
 // pieces before, or -1 and how many bytes at the end of s are held back
-// for the next piece: a close tag or a run of backticks that may go on
-// there. Unless last, that is; then nothing is held.
+// for the next piece: a close tag or a run of fence markers that may go
+// on there. Unless last, that is; then nothing is held. A tilde is code
+// only as a fence at a line's start; it never opens an inline span.
+// Keep the think-tags middleware's findClose the same.
 func (m *mdCode) find(s, close string, last bool) (at, hold int) {
 	for j := 0; j < len(s); {
 		switch c := s[j]; {
-		case c == '`':
+		case c == '`' || c == '~' && !m.mid && m.span == 0:
 			k := j
-			for k < len(s) && s[k] == '`' {
+			for k < len(s) && s[k] == c {
 				k++
 			}
 			if k == len(s) && !last {
@@ -1794,16 +1921,16 @@ func (m *mdCode) find(s, close string, last bool) (at, hold int) {
 			}
 			switch n := k - j; {
 			case m.fence > 0:
-				if !m.mid && n >= m.fence {
-					m.fence = 0
+				if !m.mid && c == m.fenceCh && n >= m.fence {
+					m.fence, m.fenceCh = 0, 0
 				}
 			case m.span > 0:
-				if n == m.span {
+				if c == '`' && n == m.span {
 					m.span = 0
 				}
 			case !m.mid && n >= 3:
-				m.fence = n
-			default:
+				m.fence, m.fenceCh = n, c
+			case c == '`':
 				m.span = n
 			}
 			m.mid = true
@@ -1890,7 +2017,7 @@ func (d *chatDecoder) end(emit func(Event)) {
 		k = KThink
 	}
 	emit(Event{Kind: k, Text: d.lead})
-	d.lead = ""
+	d.lead, d.leadBlank = "", 0
 }
 
 func (d *chatDecoder) decode(data string, emit func(Event)) error {
@@ -1898,6 +2025,29 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 		d.giveHeld(emit)
 		return nil
 	}
+	if d.started {
+		if p, ok := chatDeltaInPlace(data); ok {
+			d.piece(p, emit)
+			return d.heldMany()
+		}
+	}
+	if err := d.decodeWhole(data, emit); err != nil {
+		return err
+	}
+	return d.heldMany()
+}
+
+// heldMany is the error of a reply holding more calls than one has: a call
+// held is no event yet, so replyKept hasn't counted it.
+func (d *chatDecoder) heldMany() error {
+	if len(d.held) > placesMost {
+		return errPlacesTooMany()
+	}
+	return nil
+}
+
+// decodeWhole is decode by decoding the chunk whole.
+func (d *chatDecoder) decodeWhole(data string, emit func(Event)) error {
 	var ch struct {
 		ID      string `json:"id"`
 		Model   string `json:"model"`
@@ -1942,8 +2092,8 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 			// its code and words, not its message alone (#9421)
 			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Code: code, Status: status, Said: said,
-			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+		emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(ch.Error.Message, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
 		return nil
 	}
 	if !d.started {
@@ -1976,12 +2126,8 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 		// index. A missing, null, or malformed index says nothing about
 		// which choice this chunk belongs to, so it cannot select or reject
 		// one. Passthrough still relays every choice unchanged.
-		if index, ok := chatChoiceIndex(c.Index); ok {
-			if d.choice == "" {
-				d.choice = index
-			} else if index != d.choice {
-				continue
-			}
+		if !d.ours(c.Index) {
+			continue
 		}
 		// Some relays send the same thought under both names; one is enough.
 		t := c.Delta.ReasoningContent
@@ -2000,19 +2146,11 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 		} else {
 			decodeJSON(c.Delta.Content, &content)
 		}
-		if t != "" {
-			emit(Event{Kind: KThink, Text: t})
-			if !d.thought && d.lead == "" {
-				// a reply whose thinking has a field of its own doesn't
-				// also give it in its text: a <think> there is the
-				// model's words (#2634)
-				d.past = true
-			}
-		}
 		if c.Delta.ExtraContent.Google.Thought {
+			d.said(t, "", emit)
 			d.markedThought(content, emit)
-		} else if content != "" {
-			d.text(content, emit)
+		} else {
+			d.said(t, content, emit)
 		}
 		if len(c.Delta.ToolCalls) > 0 {
 			d.end(emit)
@@ -2036,13 +2174,62 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 	return nil
 }
 
-// heldCall is a tool call whose fragments came by turns with another's,
-// held until the reply ends.
+// ours is whether a choice of this index is the reply's: translation has
+// one reply, the first readable choice index. A missing, null, or
+// malformed index says nothing about which choice a chunk belongs to, so
+// it cannot select or reject one.
+func (d *chatDecoder) ours(index json.RawMessage) bool {
+	if i, ok := chatChoiceIndex(index); ok {
+		if d.choice == "" {
+			d.choice = i
+		} else if i != d.choice {
+			return false
+		}
+	}
+	return true
+}
+
+// said gives a choice's reasoning, then its text.
+func (d *chatDecoder) said(think, text string, emit func(Event)) {
+	if think != "" {
+		emit(Event{Kind: KThink, Text: think})
+		if !d.thought && d.lead == "" {
+			// a reply whose thinking has a field of its own doesn't
+			// also give it in its text: a <think> there is the
+			// model's words (#2634)
+			d.past = true
+		}
+	}
+	if text != "" {
+		d.text(text, emit)
+	}
+}
+
+// piece is a chunk chatDeltaInPlace read: one choice of reasoning or
+// text, or a piece of a call's arguments, no finish; given as
+// decodeWhole gives it.
+func (d *chatDecoder) piece(p chatPiece, emit func(Event)) {
+	if !d.ours(p.index) {
+		return
+	}
+	d.said(p.think, p.text, emit)
+	if p.call {
+		d.end(emit)
+		var tc cToolCall
+		tc.Function.Arguments = p.callArgs
+		d.toolCall(p.callAt, tc, emit)
+	}
+}
+
+// heldCall is a tool call held back: until the reply ends when its
+// fragments came by turns with another's, or until a fragment names it
+// when it began without a name.
 type heldCall struct {
-	index    int
-	id, sent string // the id the upstream gave, and the one the client is given
-	name     string
-	args     strings.Builder
+	index int
+	id    string // the id the upstream gave
+	sig   string // Gemini's signature on it
+	name  string
+	args  strings.Builder
 }
 
 // toolCall reads one fragment of a tool call, the call at index idx. A
@@ -2050,15 +2237,29 @@ type heldCall struct {
 // on every fragment, where the spec sends it only on the first) or none
 // continues the latest call of its index; a new id or a new index starts
 // the next one.
+//
+// A call may begin with its id alone and be named by a later fragment
+// (#11235). It is held till then, since the client is told a call's name
+// as it starts, and streams on from there; one never named goes out when
+// the reply ends, for namelessEncoder to leave out.
 func (d *chatDecoder) toolCall(idx int, tc cToolCall, emit func(Event)) {
 	args := tc.Function.Arguments
 	newID := func(id string) bool { return tc.ID != "" && tc.ID != id }
-	for _, h := range slices.Backward(d.held) {
-		if h.index == idx {
-			if newID(h.id) {
-				break
-			}
+	// looked up, not looked for: a fragment that begins a call read every
+	// call held before it, and a reply may begin a million
+	if h := d.heldAt[idx]; h != nil {
+		unnamed := h.name == ""
+		if !newID(h.id) || unnamed && h.id == "" {
 			h.args.WriteString(args)
+			if unnamed {
+				h.id = cmp.Or(h.id, tc.ID)
+				h.sig = cmp.Or(h.sig, googleSignature(tc.ExtraContent))
+				h.name = tc.Function.Name
+				if h.name != "" && len(d.held) == 1 && (d.tool < 0 || d.toolDone) {
+					d.held, d.heldAt = nil, nil
+					d.open(h, emit)
+				}
+			}
 			return
 		}
 	}
@@ -2079,19 +2280,28 @@ func (d *chatDecoder) toolCall(idx int, tc cToolCall, emit func(Event)) {
 		d.toolArgs(args, emit)
 		return
 	}
-	// a call Gemini signed goes to the client with an id carrying the
-	// signature, which comes back with it
-	sent := signedID(tc.ID, googleSignature(tc.ExtraContent))
-	if d.tool >= 0 && (!d.toolDone || len(d.held) > 0) {
-		h := &heldCall{index: idx, id: tc.ID, sent: sent, name: tc.Function.Name}
-		h.args.WriteString(args)
-		d.held = append(d.held, h)
+	h := &heldCall{index: idx, id: tc.ID, sig: googleSignature(tc.ExtraContent), name: tc.Function.Name}
+	h.args.WriteString(args)
+	if h.name == "" || len(d.held) > 0 || d.tool >= 0 && !d.toolDone {
+		if d.heldAt == nil {
+			d.heldAt = map[int]*heldCall{}
+		}
+		d.held, d.heldAt[idx] = append(d.held, h), h
 		return
 	}
-	d.tool, d.toolID, d.toolName, d.toolWhole, d.toolDone = idx, tc.ID, tc.Function.Name, jsonWhole{}, false
-	emit(Event{Kind: KToolStart, ID: sent, Name: tc.Function.Name})
-	d.toolArgs(args, emit)
+	d.open(h, emit)
 }
+
+// open starts a call the client is given as it comes.
+func (d *chatDecoder) open(h *heldCall, emit func(Event)) {
+	d.tool, d.toolID, d.toolName, d.toolWhole, d.toolDone = h.index, h.id, h.name, jsonWhole{}, false
+	emit(Event{Kind: KToolStart, ID: h.sent(), Name: h.name})
+	d.toolArgs(h.args.String(), emit)
+}
+
+// sent is the id the client is given: a call Gemini signed goes with an id
+// carrying the signature, which comes back with it.
+func (h *heldCall) sent() string { return signedID(h.id, h.sig) }
 
 // toolArgs gives a piece of the open call's arguments.
 func (d *chatDecoder) toolArgs(args string, emit func(Event)) {
@@ -2109,12 +2319,13 @@ func (d *chatDecoder) giveHeld(emit func(Event)) {
 	}
 	slices.SortStableFunc(d.held, func(a, b *heldCall) int { return a.index - b.index })
 	for _, h := range d.held {
-		emit(Event{Kind: KToolStart, ID: h.sent, Name: h.name})
+		emit(Event{Kind: KToolStart, ID: h.sent(), Name: h.name})
 		if h.args.Len() > 0 {
 			emit(Event{Kind: KToolArgs, Text: h.args.String()})
 		}
 	}
-	d.held, d.tool, d.toolID, d.toolName, d.toolWhole, d.toolDone = nil, -1, "", "", jsonWhole{}, false
+	d.held, d.heldAt = nil, nil
+	d.tool, d.toolID, d.toolName, d.toolWhole, d.toolDone = -1, "", "", jsonWhole{}, false
 }
 
 // chatChoiceIndex accepts numeric indexes and numeric strings without
@@ -2186,6 +2397,12 @@ type chatEncoder struct {
 	tool    int
 	sigs    int // reasoning_details entries given
 	col     collector
+	// named are the request's custom tools, whose calls are given their
+	// input as arguments (chat_custom_tool.go), and custom the open
+	// call's to one
+	named  map[string]nsTool
+	custom chatCustomArgs
+	marked bool // Request.marked
 	// out is the array each delta's chunk is written in, again for the
 	// next: what it is written to copies what it keeps, as a Writer does
 	out []byte
@@ -2279,7 +2496,9 @@ func (e *chatEncoder) event(ev Event) {
 			e.sigs++
 		}
 	case KToolStart:
+		e.endCustom()
 		e.tool++
+		e.custom.on = customTool(e.named, ev.Name)
 		id := ev.ID
 		if id == "" {
 			id = "call_" + newID()
@@ -2288,9 +2507,18 @@ func (e *chatEncoder) event(ev Event) {
 			"function": map[string]any{"name": ev.Name, "arguments": ""}}}}, nil, nil)
 	case KToolArgs:
 		if e.tool >= 0 && ev.Text != "" {
-			e.deltaChunk(`{"tool_calls":[{"function":{"arguments":`, ev.Text, e.tool)
+			text := ev.Text
+			if e.custom.on {
+				// a custom tool's input, as it is read out of the
+				// arguments
+				if text = e.custom.feed(text); text == "" {
+					break
+				}
+			}
+			e.deltaChunk(`{"tool_calls":[{"function":{"arguments":`, text, e.tool)
 		}
 	case KError:
+		e.custom = chatCustomArgs{}
 		failed := map[string]any{"message": ev.Text, "type": streamErrorType(ev)}
 		if code := cmp.Or(ev.Code, ev.VendorCode); code != "" {
 			// preserve the upstream error type, including refusals, and
@@ -2308,21 +2536,36 @@ func (e *chatEncoder) event(ev Event) {
 // Completions stream alive; its readers skip one.
 func (e *chatEncoder) keepalive() { e.w.comment("keepalive") }
 
+// endCustom gives the rest of the open custom tool call's input, which
+// its arguments gave only once read whole.
+func (e *chatEncoder) endCustom() {
+	if !e.custom.on {
+		return
+	}
+	if rest := e.custom.end(); rest != "" && e.tool >= 0 {
+		e.deltaChunk(`{"tool_calls":[{"function":{"arguments":`, rest, e.tool)
+	}
+}
+
 func (e *chatEncoder) finish() {
 	if !e.started {
 		e.start(Event{})
 	}
+	e.endCustom()
 	res := e.col.finish()
+	res.Usage.marked = e.marked
 	e.chunk(nil, stopToChat(res.Stop), nil)
 	e.chunk(nil, nil, res.Usage.chat())
 	e.w.event("", "[DONE]")
 }
 
-// renderChat is the non-streaming reply.
-func renderChat(res Result, model string) []byte {
+// renderChat is the non-streaming reply; a call to one of named's
+// custom tools is given its input as its arguments (chat_custom_tool.go).
+func renderChat(res Result, model string, named map[string]nsTool) []byte {
 	msg := map[string]any{"role": "assistant", "content": nil}
 	var calls []map[string]any
-	var think string
+	var said []string
+	think := thoughtIn(res.Parts)
 	var details []any
 	for _, p := range res.Parts {
 		switch p.Kind {
@@ -2335,21 +2578,22 @@ func renderChat(res Result, model string) []byte {
 			if p.Text == "" && p.Signature != "" {
 				continue // only the signature
 			}
-			if msg["content"] == nil {
-				msg["content"] = p.Text
-			} else {
-				msg["content"] = msg["content"].(string) + p.Text
-			}
-		case Thinking:
-			think += p.Text
+			said = append(said, p.Text)
 		case ToolCall:
 			id := p.ID
 			if id == "" {
 				id = "call_" + newID()
 			}
+			args := argsString(p)
+			if customTool(named, p.Name) {
+				args = chatCustomCall(string(p.Args))
+			}
 			calls = append(calls, map[string]any{"id": id, "type": "function",
-				"function": map[string]any{"name": p.Name, "arguments": argsString(p)}})
+				"function": map[string]any{"name": p.Name, "arguments": args}})
 		}
+	}
+	if len(said) > 0 {
+		msg["content"] = strings.Join(said, "")
 	}
 	if len(calls) > 0 {
 		msg["tool_calls"] = calls
@@ -2374,6 +2618,30 @@ func renderChat(res Result, model string) []byte {
 		"choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": stopToChat(res.Stop)}},
 		"usage":   res.Usage.chat()})
 	return b
+}
+
+// chatGoogle is one of a Chat request's tools that is Google's own.
+type chatGoogle struct {
+	search bool
+	kept   []json.RawMessage
+}
+
+// chatGoogleTools is which of body's tools are Google's own, by their place,
+// of those unnamed says to look at. The list is walked once: each tool asked
+// for by its place was found from the body's start, and a request of 100,000
+// tools with no name kept a core busy for minutes.
+func chatGoogleTools(body []byte, unnamed func(i int) bool) map[int]chatGoogle {
+	out, i := map[int]chatGoogle{}, -1
+	gjson.GetBytes(body, "tools").ForEach(func(_, t gjson.Result) bool {
+		i++
+		if unnamed(i) {
+			if search, kept, ok := chatGoogleTool(t); ok {
+				out[i] = chatGoogle{search, kept}
+			}
+		}
+		return true
+	})
+	return out
 }
 
 // chatGoogleTool reads a Chat request's tool that is one of Google's own,

@@ -81,6 +81,8 @@ type firstToken struct {
 	began bool
 	read  int
 	pend  []byte
+	// looked: of pend, from its front, known to end no event (eventUnended)
+	looked int
 	// flow: how many bytes of content events had come by each time, one
 	// mark a millisecond, from the first content on
 	flow []flowMark
@@ -117,14 +119,15 @@ func (f *firstToken) see(b []byte) {
 	// of the last write: what is read of them isn't kept, and only an
 	// event's part to come is copied (a copy of every write was an
 	// allocation an event of every reply)
-	p, own := b, len(f.pend) > 0
+	p, own, from := b, len(f.pend) > 0, 0
 	if own {
 		f.pend = append(f.pend, b...)
-		p = f.pend
+		p, from = f.pend, f.looked
 	}
 	d := max(time.Since(f.start), time.Millisecond)
 	for !f.off {
-		end := eventEnd(p)
+		end := eventEndFrom(p, from)
+		from = 0
 		if end < 0 {
 			break
 		}
@@ -185,6 +188,7 @@ func (f *firstToken) see(b []byte) {
 			f.text = d
 		}
 	}
+	f.looked = eventUnended(p)
 	switch {
 	case f.off || len(p) == 0:
 		f.pend = nil
@@ -435,27 +439,33 @@ func timingParts(ev []byte) (content, text, reasoning, hidden bool, said int) {
 		return false, false, false, hidden, 0
 	}
 	raw := trimJSON(data)
-	if len(raw) < 2 || raw[0] != '{' || !jsonCheck(raw) {
+	var h eventHead
+	read := h.read(raw) // whole and valid: not checked again
+	if !read && (len(raw) < 2 || raw[0] != '{' || !jsonCheck(raw)) {
 		return false, false, false, hidden, 0
 	}
 	var typRaw, deltaRaw, cbRaw, itemRaw, choicesRaw, candRaw []byte
-	eachMember(raw, func(k, v []byte) bool {
-		switch {
-		case keyIs(k, "type"):
-			typRaw = v
-		case keyIs(k, "delta"):
-			deltaRaw = v
-		case keyIs(k, "content_block"):
-			cbRaw = v
-		case keyIs(k, "item"):
-			itemRaw = v
-		case keyIs(k, "choices"):
-			choicesRaw = v
-		case keyIs(k, "candidates"):
-			candRaw = v
-		}
-		return true
-	})
+	if read && !h.more {
+		typRaw, deltaRaw = h.raw(h.typ), h.raw(h.delta)
+	} else {
+		eachMember(raw, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				typRaw = v
+			case keyIs(k, "delta"):
+				deltaRaw = v
+			case keyIs(k, "content_block"):
+				cbRaw = v
+			case keyIs(k, "item"):
+				itemRaw = v
+			case keyIs(k, "choices"):
+				choicesRaw = v
+			case keyIs(k, "candidates"):
+				candRaw = v
+			}
+			return true
+		})
+	}
 	var itemTypeRaw, itemEncRaw []byte
 	if len(itemRaw) >= 2 && itemRaw[0] == '{' {
 		eachMember(itemRaw, func(k, v []byte) bool {
@@ -532,9 +542,12 @@ func timingParts(ev []byte) (content, text, reasoning, hidden bool, said int) {
 		ok := filled(deltaRaw)
 		return ok, ok, false, false, 0
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+		"response.reasoning.delta", "response.reasoning_summary.delta",
 		"response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 		ok := filled(deltaRaw)
-		if string(typBytes) == "response.reasoning_text.delta" || string(typBytes) == "response.reasoning_summary_text.delta" {
+		switch string(typBytes) {
+		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+			"response.reasoning.delta", "response.reasoning_summary.delta":
 			return ok, false, ok, false, reasoningBytes(deltaRaw)
 		}
 		return ok, false, false, false, 0
@@ -746,7 +759,7 @@ func (f *firstToken) flowFor(reasoning int) int64 {
 // vendor may send reasoning_content with no completion_tokens_details. The
 // record's Reasoning stays the vendor's 0, never an estimate.
 func (f *firstToken) hidesReasoning(proto provider.Protocol, counted int) bool {
-	return f.hidden || f.reasoning > 0 && (counted <= 0 || proto == provider.Responses || proto == provider.Gemini || proto == provider.CodeAssist)
+	return f.hidden || f.reasoning > 0 && (counted <= 0 || proto == provider.Responses || proto == provider.Gemini || proto == provider.CodeAssist || proto == ixProto)
 }
 
 // reasoningMs is when the reply first showed it was reasoning, as ms from

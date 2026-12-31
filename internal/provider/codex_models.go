@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
+	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
@@ -40,20 +42,39 @@ const codexClientVersion = "0.169.1"
 // models_cache.json, but that one is of whichever account Codex CLI last
 // asked with, if it ran at all.
 func codexModels(ctx context.Context, sign func(context.Context, *http.Request, []byte) error) ([]catalog.Model, error) {
-	ms, _, err := codexModelsAsked(ctx, sign)
-	return ms, err
+	l, err := codexModelsAsked(ctx, sign)
+	return l.models, err
 }
 
-// codexModelsAsked is codexModels, and the client version the list was
-// asked for: the backend lists a model only to a client new enough for
-// it, so a list is kept with it (codexListBehind).
-func codexModelsAsked(ctx context.Context, sign func(context.Context, *http.Request, []byte) error) ([]catalog.Model, string, error) {
-	ver := codexVersion()
-	ms, err := codexModelsAt(ctx, sign, ver)
-	return ms, ver, err
+// codexList is a ChatGPT account's list as it was fetched: its models, the
+// slugs it marks hidden (parseCodexHidden), and the client version it was
+// asked for: the backend lists a model only to a client new enough for it,
+// so a list is kept with it (codexListBehind).
+type codexList struct {
+	models []catalog.Model
+	hidden []string
+	asked  string
 }
 
-func codexModelsAt(ctx context.Context, sign func(context.Context, *http.Request, []byte) error, ver string) ([]catalog.Model, error) {
+// save keeps the list as user's own.
+func (l codexList) save(user string) {
+	catalog.SaveLiveHiding(accountModels("codex", user), CodexBase, l.asked, l.models, l.hidden)
+}
+
+// codexModelsAsked is codexModels, with all codexList keeps of the answer.
+func codexModelsAsked(ctx context.Context, sign func(context.Context, *http.Request, []byte) error) (codexList, error) {
+	l := codexList{asked: codexVersion()}
+	b, err := codexModelsAt(ctx, sign, l.asked)
+	if err != nil {
+		return l, err
+	}
+	if l.models, l.hidden = parseCodexModels(b), parseCodexHidden(b); len(l.models) == 0 {
+		return l, errors.New("ChatGPT listed no Codex models")
+	}
+	return l, nil
+}
+
+func codexModelsAt(ctx context.Context, sign func(context.Context, *http.Request, []byte) error, ver string) ([]byte, error) {
 	u := CodexBase + "/models?client_version=" + url.QueryEscape(ver)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -72,11 +93,7 @@ func codexModelsAt(ctx context.Context, sign func(context.Context, *http.Request
 		return nil, fmt.Errorf("ChatGPT models: %s", resp.Status)
 	}
 	saveCodexPrompts(b)
-	ms := parseCodexModels(b)
-	if len(ms) == 0 {
-		return nil, errors.New("ChatGPT listed no Codex models")
-	}
-	return ms, nil
+	return b, nil
 }
 
 // CodexLiveList is the ChatGPT backend's model list for the account Codex
@@ -267,9 +284,11 @@ func codexAskPublished() string {
 // so tests can fake it.
 var codexCLIVersion = proc.Version
 
-// newerVersion is the later of two versions, a when b isn't one.
+// newerVersion is the later of two versions, a when b isn't one, or isn't
+// one of a release's shape: b may be what a request says of its client, and
+// what is kept of it goes in the headers of every request after it.
 func newerVersion(a, b string) string {
-	if b = claudeSemverRE.FindString(b); b != "" && (a == "" || compareClaudeVersion(b, a) > 0) {
+	if b = claudeSemverRE.FindString(b); codexReleaseRe.MatchString(b) && (a == "" || compareClaudeVersion(b, a) > 0) {
 		return b
 	}
 	return a
@@ -304,11 +323,15 @@ func (s *seenVersion) saw(v string) {
 // SawCodexClient notes the version a Codex client's request says it is —
 // its `version` header, else the one in its User-Agent (codex_cli_rs/0.159.0,
 // Codex Desktop/0.159.0) — when the request is Codex's (it names an
-// originator, or its User-Agent is codex_…).
+// originator, or its User-Agent is codex_…), and what the Codex app says
+// of itself (codexAppSeen).
 func SawCodexClient(h http.Header) {
 	ua := h.Get("User-Agent")
 	if h.Get("originator") == "" && !strings.HasPrefix(strings.ToLower(ua), "codex") {
 		return
+	}
+	if m := codexBuildRe.FindStringSubmatch(ua); m != nil && codexVersionRe.MatchString(m[1]) {
+		codexAppSeen.saw(m[1], m[2])
 	}
 	v := claudeSemverRE.FindString(h.Get("version"))
 	if v == "" {
@@ -324,7 +347,7 @@ func SawCodexClient(h http.Header) {
 	codexSeen.saw(v)
 }
 
-// ForgetCodexClientsForTest forgets the Codex version the gateway saw a
+// ForgetCodexClientsForTest forgets the Codex versions the gateway saw a
 // client say it was and the one it found installed, for a test that asks
 // what the pool says it is: both are kept for the process's life (the
 // installed one for ten minutes, read in whichever test's HOME asked
@@ -334,6 +357,7 @@ func ForgetCodexClientsForTest() {
 	codexSeen.Lock()
 	codexSeen.v = ""
 	codexSeen.Unlock()
+	codexAppSeen.forget()
 	codexVersionCache.Lock()
 	codexVersionCache.v, codexVersionCache.at = "", time.Time{}
 	codexVersionCache.Unlock()
@@ -368,6 +392,9 @@ func parseCodexModels(b []byte) []catalog.Model {
 			Tiers   []struct {
 				ID string `json:"id"`
 			} `json:"service_tiers"`
+			Programs struct {
+				Cyber []string `json:"cyber"`
+			} `json:"available_access_programs"`
 		} `json:"models"`
 	}
 	if json.Unmarshal(b, &list) != nil {
@@ -397,7 +424,37 @@ func parseCodexModels(b []byte) []catalog.Model {
 		for _, t := range m.Tiers {
 			mm.Tiers = append(mm.Tiers, t.ID)
 		}
+		// the Cyber programs it offers, those Codex knows only, as Codex
+		// reads them (codex-rs deserialize_known_cyber_access_programs)
+		for _, c := range m.Programs.Cyber {
+			if slices.Contains(cyberPrograms, c) && !slices.Contains(mm.Cyber, c) {
+				mm.Cyber = append(mm.Cyber, c)
+			}
+		}
 		out = append(out, mm)
+	}
+	return out
+}
+
+// parseCodexHidden is the slugs the backend's list has with their
+// visibility set to hide: a model ChatGPT is retiring, which it still
+// answers, and the ones Codex uses for jobs of its own (codex-auto-review).
+// Codex shows none of them in its picker.
+func parseCodexHidden(b []byte) []string {
+	var list struct {
+		Models []struct {
+			Slug       string `json:"slug"`
+			Visibility string `json:"visibility"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(b, &list) != nil {
+		return nil
+	}
+	var out []string
+	for _, m := range list.Models {
+		if m.Slug != "" && m.Visibility == "hide" {
+			out = append(out, m.Slug)
+		}
 	}
 	return out
 }
@@ -416,7 +473,7 @@ func (a *Account) Lists(model string) bool {
 	if a.plugin != nil {
 		return a.pluginLists(model)
 	}
-	if a.Agent == "codex" && model == CodexTranscriber {
+	if a.Agent == "codex" && (model == CodexTranscriber || SkydiveModel(model)) {
 		return true
 	}
 	if a.Agent == "claude" {
@@ -559,6 +616,21 @@ func (a *Account) Tiers(model string) (tiers []string, ok bool) {
 // (Account.Lists, Account.Levels) first.
 func codexPoolModels(ms []catalog.Model) []catalog.Model { return poolModels("codex", ms) }
 
+// codexPoolHidden is hidden, the slugs the list of the ChatGPT account in
+// use marks hidden, with those of the accounts codexPoolModels adds to ms:
+// less the ones any of them lists, which ms has.
+func codexPoolHidden(ms []catalog.Model, hidden []string) []string {
+	out := slices.Clone(hidden)
+	for _, l := range Logins("codex") {
+		if !l.Active && !l.first && l.On {
+			out = append(out, catalog.LiveHidden(accountModels("codex", l.User))...)
+		}
+	}
+	return slices.DeleteFunc(out, func(slug string) bool {
+		return slices.ContainsFunc(ms, func(m catalog.Model) bool { return m.ID == slug })
+	})
+}
+
 // poolModels is ms, the list of agent's account in use first, with what
 // the agent's other accounts on add to it, as codexPoolModels says: a
 // Copilot account's plan lists other models than another's too
@@ -697,12 +769,21 @@ func codexFetchSaved(ctx context.Context) {
 		codexSavedAsked.m[strings.ToLower(d.user)] = now
 	}
 	codexSavedAsked.Unlock()
-	for _, d := range ask {
+	for i, d := range ask {
+		if !spaceAsk(ctx, len(ask)) {
+			// out of time: those not asked are at the next fetch
+			codexSavedAsked.Lock()
+			for _, d := range ask[i:] {
+				delete(codexSavedAsked.m, strings.ToLower(d.user))
+			}
+			codexSavedAsked.Unlock()
+			return
+		}
 		user := d.user
 		sign := codexSign(func(ctx context.Context) (string, string, error) { return savedLoginToken(ctx, "codex", user) })
 		// through the account's own proxy, if it has one
-		if ms, ver, err := codexModelsAsked(ViaLogin(ctx, "codex", user), sign); err == nil {
-			catalog.SaveLiveAsked(accountModels("codex", user), CodexBase, ver, ms)
+		if l, err := codexModelsAsked(ViaLogin(ctx, "codex", user), sign); err == nil {
+			l.save(user)
 		}
 	}
 }
@@ -713,11 +794,7 @@ func codexFetchSaved(ctx context.Context) {
 // but is not that provider's.
 func CodexListed() []catalog.Model {
 	shown, _ := CatalogFor("codex")
-	find := GroupFinder()
-	return codexListed(shown, func(id string) []Member {
-		_, ms, _ := find(id)
-		return ms
-	}, false)
+	return codexListed(shown, GroupFinder(), false)
 }
 
 // CodexListedBeside is CodexListed for a Codex whose sign-in's list, from
@@ -730,43 +807,89 @@ func CodexListed() []catalog.Model {
 // (codexPoolModels) and routing sends them to that account.
 func CodexListedBeside(backend map[string]bool) []catalog.Model {
 	shown, _ := CatalogFor("codex")
-	find := GroupFinder()
-	return codexListedIf(shown, func(id string) []Member {
-		_, ms, _ := find(id)
-		return ms
-	}, func(e Entry) bool { return !CodexOwn(e) || !backend[e.Model] })
+	return codexListedIf(shown, GroupFinder(), func(e Entry) bool { return !CodexOwn(e) || !backend[e.Model] })
 }
+
+// CodexTyped is the ChatGPT account's own model slugs the user has Codex
+// offered though no account's list offers them: ids typed in by hand, and
+// picks the list still has but hides (keptPick). The sign-in's list hides
+// gpt-5.6-sol while ChatGPT retires it, and Codex shows no hidden model, so
+// the gateway hands Codex that entry shown (codexMerged). One the user took
+// out of Codex's list, disabled, or whose provider is off isn't among them,
+// nor is any other model the list hides.
+func CodexTyped() map[string]bool {
+	p, ok := find(All(), "codex")
+	if !ok || p.Off {
+		return nil
+	}
+	live, _, listed := p.live()
+	var out map[string]bool
+	shown, _ := CatalogFor("codex")
+	for _, e := range shown {
+		if !CodexOwn(e) || e.Provider.ID != p.ID {
+			continue
+		}
+		if !p.typedByHand(e.Model) && (!listed || slices.ContainsFunc(live, func(m catalog.Model) bool { return m.ID == e.Model })) {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[e.Model] = true
+	}
+	return out
+}
+
+// CodexHides is the slugs the ChatGPT accounts' lists mark hidden, as they
+// were last fetched. Codex's models_cache.json keeps what magpie handed it,
+// a typed model's entry shown among it (CodexTyped): read back once the
+// user took that model out, it is hidden again by this.
+func CodexHides() []string { return catalog.LiveHidden("codex") }
 
 // CodexCatalog is shown as a Codex that names magpie its model_provider is
 // handed it from GET /v1/codex/models (#1281): every model, a ChatGPT
 // account's own among them, since that Codex reaches them through magpie's
 // /v1 by magpie's id, not through the ChatGPT backend's list.
 func CodexCatalog(shown []Entry) []catalog.Model {
-	find := GroupFinder()
-	return codexListed(shown, func(id string) []Member {
-		_, ms, _ := find(id)
-		return ms
-	}, true)
+	return codexListed(shown, GroupFinder(), true)
 }
 
 // CodexNativeHidden is the ChatGPT account's own model slugs the user took
 // out of Codex's list (HiddenModels), or didn't pick for it when it is
 // shown only the models picked (PickedModels), or turned off for every
-// agent (AgentsOff): the backend lists them, and the gateway drops them
+// agent (AgentsOff), or every one of them when the account is kept to other
+// agents (OnlyAgents): the backend lists them, and the gateway drops them
 // from its /models answer as it does the ones not picked.
 func CodexNativeHidden() map[string]bool {
 	_, only := PickedModels("codex")
-	if !only && len(HiddenModels("codex")) == 0 && len(AgentsOff()) == 0 {
+	bars := KeptFrom("codex")
+	if !only && len(HiddenModels("codex")) == 0 && len(AgentsOff()) == 0 && bars == nil {
 		return nil
 	}
-	off := ModelOff("codex")
+	return codexNativeOut(ModelOff("codex"), bars)
+}
+
+// CodexNativeOff is CodexNativeHidden without what the user only left out
+// of Codex's own list: the account's slugs Codex's background work isn't
+// put on either (CodexBackgroundModels).
+func CodexNativeOff() map[string]bool {
+	off, bars := AgentsOff(), KeptFrom("codex")
+	if len(off) == 0 && bars == nil {
+		return nil
+	}
+	return codexNativeOut(func(id string) bool { return off[id] }, bars)
+}
+
+// codexNativeOut is the slugs of the ChatGPT accounts' own models that off
+// or bars leaves out.
+func codexNativeOut(off func(id string) bool, bars func(Entry) bool) map[string]bool {
 	out := map[string]bool{}
 	// read where catalogOf("codex") copies them from: it keeps every one
 	// of the accounts' own (CodexOwn) and no group is one, and its copy of
 	// the whole catalog was 9 MB of what 16 GUI polls allocated in a
 	// sandbox, and on every Codex request for its models
 	for _, e := range providerEntries() {
-		if CodexOwn(e) && off(e.ID) {
+		if CodexOwn(e) && (off(e.ID) || bars != nil && bars(e)) {
 			out[e.Model] = true
 		}
 	}
@@ -855,6 +978,11 @@ func buildCodexListTag(kind string) string {
 			}
 		}
 	}
+	// and the hidden ones its list has shown, typed in by the user
+	// (CodexTyped): the entry is the backend's in both of its lists
+	for _, slug := range slices.Sorted(maps.Keys(CodexTyped())) {
+		ms = append(ms, catalog.Model{ID: "~typed:" + slug})
+	}
 	// and Codex's own models left out of its list (OwnModelsHidden)
 	if OwnModelsHidden("codex") {
 		ms = append(ms, catalog.Model{ID: "~ownoff"})
@@ -882,9 +1010,10 @@ func buildCodexListTag(kind string) string {
 	}
 	ms = append(ms, codexWindowsTag()...)
 	// and where a model with no threshold of its own is compacted, when
-	// that isn't the working window
-	if n := settings.Load().ForAgent("codex").Compact(); n != settings.WorkingWindow {
-		ms = append(ms, catalog.Model{ID: "~compact", Context: n})
+	// that isn't magpie's default (a 272K typed is not: it holds where
+	// the default gives way)
+	if a := settings.Load().ForAgent("codex"); a.CompactAt > 0 || a.Compact() != settings.WorkingWindow {
+		ms = append(ms, catalog.Model{ID: "~compact", Context: a.Compact()})
 	}
 	// and the percent of that window Codex compacts at (AgentCompactPcts)
 	if p := settings.Load().CompactPercent("codex"); p > 0 {
@@ -944,7 +1073,7 @@ func CodexNativePicked() (map[string]bool, bool) {
 		// own is left whole
 		avail := p.Available()
 		keep := map[string]bool{}
-		for _, m := range p.FreeOf(settings.Shared(), avail) {
+		for _, m := range p.FreeOf(settings.Ref(), avail) {
 			keep[m.ID] = true
 		}
 		return keep, len(avail) > 0
@@ -1052,16 +1181,45 @@ func CodexWindow(user, slug string) int {
 
 // CodexNativeCompact is where Codex compacts one of the ChatGPT account's
 // own models, by the backend's slug: the threshold the user set on it on
-// the codex provider, else the one for all of its models (compactOf), at
-// the percent picked for Codex, as magpie's own entries take it. 0 when
+// the codex provider, else the one for all of its models (compactOf),
+// else the Compact at the user picked for Codex in Long conversations
+// (settings.CompactTyped, which holds where magpie's default gives way),
+// at the percent picked for Codex, as magpie's own entries take it. 0 when
 // none is set: Codex then compacts at its own share of the window.
 // ssuuuuooo on X set the codex provider to a 1M window with Compact at
 // 272K: the window reached Codex's own entries (CodexNativeWindow), the
 // threshold didn't, and a conversation ran past 744K without compacting.
+// hxy920830 on X picked 272K in Long conversations and an 872K window on
+// the codex provider, and Codex ran toward 90% of the 872K.
 func CodexNativeCompact() func(slug string) int {
 	s := settings.Shared()
+	typed := s.ForAgent("codex").CompactTyped()
 	pct := s.CompactPercent("codex")
-	return func(slug string) int { return settings.AtPercent(compactOf(s, "codex", slug), pct) }
+	return func(slug string) int { return settings.AtPercent(cmp.Or(compactOf(&s, "codex", slug), typed), pct) }
+}
+
+// CodexNativeSizes puts the windows and thresholds the user set for the
+// ChatGPT account's own models on an entry of Codex's list: the gateway does
+// it to each entry it hands Codex, and the Agents page to the one it counts
+// Codex's compaction points from (agent.CodexAsyncPointsNow). cached is an
+// entry of Codex's own cache, which keeps what magpie handed Codex last and
+// takes the account's own window back when none is set.
+func CodexNativeSizes(cached bool) func(e map[string]any) {
+	window, capAt := CodexNativeWindow(cached), settings.Ref().ContextCap
+	compact := CodexNativeCompact()
+	return func(e map[string]any) {
+		slug, _ := e["slug"].(string)
+		base, _ := e["context_window"].(float64) // decoded backend or cache JSON
+		top, _ := e["max_context_window"].(float64)
+		if n, most, ok := window(slug, int(base), int(top)); ok {
+			codexcat.Window(e, n, most)
+		} else {
+			// none the user set: the longest context for every model
+			// holds (settings.ContextCap)
+			codexcat.Cap(e, capAt)
+		}
+		codexcat.Compacts(e, compact(slug), cached)
+	}
 }
 
 // codexWindowsTag is the windows and thresholds the user set on the codex
@@ -1070,15 +1228,15 @@ func CodexNativeCompact() func(slug string) int {
 func codexWindowsTag() []catalog.Model {
 	p, _ := find(All(), "codex")
 	var out []catalog.Model
-	for k, n := range settings.Shared().ModelCompacts {
+	for k, n := range settings.Ref().ModelCompacts {
 		if model, ok := strings.CutPrefix(k, "codex/"); ok {
 			out = append(out, catalog.Model{ID: "~compact-at:" + model, Context: n})
 		}
 	}
 	slices.SortFunc(out, func(a, b catalog.Model) int { return strings.Compare(a.ID, b.ID) })
-	if n := settings.Shared().ContextCap; n > 0 {
+	if n := settings.Ref().ContextCap; n > 0 {
 		id := "~cap"
-		if settings.Shared().ContextCapAll {
+		if settings.Ref().ContextCapAll {
 			id = "~capall"
 		}
 		out = append(out, catalog.Model{ID: id, Context: n})
@@ -1086,7 +1244,7 @@ func codexWindowsTag() []catalog.Model {
 	for _, k := range slices.Sorted(maps.Keys(p.Contexts)) {
 		out = append(out, catalog.Model{ID: "=" + k, Context: p.Contexts[k]})
 	}
-	agent := settings.Shared().AgentContexts["codex"]
+	agent := settings.Ref().AgentContexts["codex"]
 	for _, k := range slices.Sorted(maps.Keys(agent)) {
 		out = append(out, catalog.Model{ID: "~agent-window:" + k, Context: agent[k]})
 	}
@@ -1097,22 +1255,29 @@ func codexWindowsTag() []catalog.Model {
 // it, so Codex offers /fast there too; the tier goes out only to that
 // account (buildResponses). own keeps a ChatGPT account's own models in,
 // which a signed-in Codex has from the backend already.
-func codexListed(shown []Entry, members func(id string) []Member, own bool) []catalog.Model {
-	return codexListedIf(shown, members, func(e Entry) bool { return own || !CodexOwn(e) })
+func codexListed(shown []Entry, find func(id string) (Group, []Member, bool), own bool) []catalog.Model {
+	return codexListedIf(shown, find, func(e Entry) bool { return own || !CodexOwn(e) })
 }
 
 // codexListedIf is codexListed for the entries of shown listed says.
-func codexListedIf(shown []Entry, members func(id string) []Member, listed func(Entry) bool) []catalog.Model {
+func codexListedIf(shown []Entry, find func(id string) (Group, []Member, bool), listed func(Entry) bool) []catalog.Model {
 	var ms []catalog.Model
 	// named among all shown: the account's own, which the backend lists,
 	// are in Codex's picker beside these
 	labels := LabelsFor("codex", shown)
+	vendors := VendorLabels("codex", shown, labels)
 	seen := described()
 	s := settings.Load().ForAgent("codex")
-	find := func(id string) (Group, []Member, bool) { return Group{}, members(id), true }
+	if find == nil {
+		find = func(string) (Group, []Member, bool) { return Group{}, nil, false }
+	}
+	members := func(id string) []Member {
+		_, ms, _ := find(id)
+		return ms
+	}
 	apart := codexApart(shown, labels, listed)
 	// read once a list, and only where a model may need it (UltraOn)
-	ultra := sync.OnceValue(UltraModels)
+	ultra := lazy.Value(UltraModels)
 	for i, e := range shown {
 		if !listed(e) {
 			continue
@@ -1120,7 +1285,10 @@ func codexListedIf(shown []Entry, members func(id string) []Member, listed func(
 		// with the kinds its source lists, audio among them, which
 		// codexcat says to a Codex that knows the word (codexcat.inputKinds)
 		inputs, _ := e.Modalities()
-		m := catalog.Model{ID: e.ID, Name: labels[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i]}
+		m := catalog.Model{ID: e.ID, Name: vendors[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV1: e.AgentsV1, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i], Note: e.Note, LevelsNamed: e.LevelsNamed}
+		if labels[i] != vendors[i] {
+			m.Shown = labels[i]
+		}
 		if e.Group != "" {
 			// the group's members, as the ids they are served under here:
 			// codexcat gives the group its members' instructions when they
@@ -1129,7 +1297,7 @@ func codexListedIf(shown []Entry, members func(id string) []Member, listed func(
 				m.Members = append(m.Members, member.Provider.ID+"/"+member.Model)
 			}
 		}
-		m.Compact = CompactFor(s, e, find)
+		m.Compact = CompactFor(&s, e, find)
 		CodexTiersWith(&m, e, members, ultra)
 		CodexSeals(&m, e, members)
 		ms = append(ms, m)
@@ -1166,7 +1334,10 @@ func CodexEfforts(e Entry) []string {
 // (levels, or an entry in Codex's shape), not the vendor's catalog, not
 // models.dev under any provider, not the user.
 func (e Entry) levelsUnknown() bool {
-	if e.Group != "" || len(e.Efforts) > 0 || e.Reasonless || len(e.Codex) > 0 || e.Model == "" {
+	if e.Group != "" || len(e.Efforts) > 0 || e.Reasonless || e.Model == "" {
+		return false
+	}
+	if lv, ok := catalog.CodexLevels(e.Codex); ok && (len(lv) > 0 || e.Provider != nil && e.Provider.IsRemoteMagpie()) {
 		return false
 	}
 	if _, ok := catalog.ListedBy(e.Provider.Catalogs(), e.Model); ok {
@@ -1229,7 +1400,7 @@ func codexApart(shown []Entry, labels []string, listed func(Entry) bool) []strin
 // the /v1/models another magpie that has this one as its provider reads
 // them from (RemoteTiers, #1234).
 func CodexTiers(m *catalog.Model, e Entry, members func(id string) []Member) {
-	CodexTiersWith(m, e, members, sync.OnceValue(UltraModels))
+	CodexTiersWith(m, e, members, lazy.Value(UltraModels))
 }
 
 // CodexTiersWith is CodexTiers with UltraModels read through ultra, once
@@ -1241,6 +1412,7 @@ func CodexTiersWith(m *catalog.Model, e Entry, members func(id string) []Member,
 	// and one the user said serves Fast (#8107) is offered it, on the
 	// entry its vendor lists it under too
 	m.FastOffered = e.Group == "" && e.Provider != nil && FastOffered(*e.Provider, e.Model)
+	m.PersistentToo = e.Group == "" && persistentStandIn(*e.Provider, e.Model)
 	// another magpie offers the tiers its own Codex is offered on the
 	// model, and is sent the one Codex asks for as it is (#1234); a
 	// provider plugin, those it says its vendor serves the model at, and
@@ -1258,6 +1430,8 @@ func CodexTiersWith(m *catalog.Model, e Entry, members func(id string) []Member,
 			}
 			fast = fast || CanFast(mb.Provider, mb.Model)
 			ultrafast = ultrafast || UltraOn(mb.Provider, mb.Model, ultra())
+			// an auto group of Copilot's Astra and another account's alone
+			m.PersistentToo = m.PersistentToo || persistentStandIn(mb.Provider, mb.Model)
 		}
 		// a group with another member that has a fast mode (an OpenAI or
 		// Anthropic key's, a relay's GPT, Cursor's, a plugin's) is offered
@@ -1311,11 +1485,12 @@ func CodexSeals(m *catalog.Model, e Entry, members func(id string) []Member) {
 }
 
 // CodexMaySeal says p is a no-sign-in Responses relay that can seal a
-// Codex lead's subagent task. OpenCode Go speaks Responses too, but its
-// gateway serves other vendors' models and does not use ChatGPT's task
-// encryption.
+// Codex lead's subagent task, or a plugin's provider whose config hook
+// says its upstream seals them (PluginSeals, #10456). OpenCode Go speaks
+// Responses too, but its gateway serves other vendors' models and does
+// not use ChatGPT's task encryption.
 func CodexMaySeal(p Provider) bool {
-	return p.Account == nil && p.ID != "" && p.Base(Responses) != "" && p.Preset != "opencode-go" && !p.atOpenCodeGo()
+	return (p.Account == nil || p.PluginSeals()) && p.ID != "" && p.Base(Responses) != "" && p.Preset != "opencode-go" && !p.atOpenCodeGo()
 }
 
 // codexFastTier is Fast's service tier as Codex sends it.

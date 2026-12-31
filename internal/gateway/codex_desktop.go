@@ -49,6 +49,14 @@ var (
 // the codex provider, has and when it was asked for (a test's stands in).
 var codexDeskListed = provider.CodexSignInListed
 
+// codexDeskAlone says magpie leaves Codex's ChatGPT account alone: the
+// ChatGPT subscription switched off or removed (provider.LeftAlone). The
+// backend is asked nothing with Codex's sign-in then, and Codex's own
+// last list (models_cache.json) stands in for the app (AI_Pilot_Neo on
+// X: ChatGPT removed from magpie, and the list was still asked every
+// hour). A var so tests can stand in.
+var codexDeskAlone = func() bool { return provider.LeftAlone("codex") }
+
 const (
 	// codexDeskFor is how long a list the backend gave stands before it
 	// is asked for again; codexDeskRetry how long after one it didn't
@@ -145,6 +153,9 @@ func KeepCodexDeskFresh(ctx context.Context) {
 		if !wanted {
 			continue
 		}
+		if codexDeskAlone() {
+			continue
+		}
 		who := codexDeskWho()
 		behind, listed, listedAt := codexDeskInputs()
 		codexDesk.Lock()
@@ -206,7 +217,15 @@ func codexDeskMend() {
 // at once, and the file stands as it was until it answers (chzbz on X: a
 // 20x account added and switched to, GPT-6.1 Sol not in the app's picker,
 // the file kept the other account's list up to an hour).
+//
+// With the ChatGPT subscription switched off or removed in magpie
+// (codexDeskAlone) the backend is asked nothing: a list it gave before
+// stands, else Codex's own last one, as for a backend that can't be
+// reached. The user took the account out of magpie so that magpie would
+// leave it alone, and the hourly ask went out with its sign-in all the
+// same (AI_Pilot_Neo on X).
 func CodexDesktopCatalog() (b []byte, ok bool) {
+	alone := codexDeskAlone()
 	who := codexDeskWho()
 	behind, listed, listedAt := codexDeskInputs()
 	codexDesk.Lock()
@@ -216,9 +235,13 @@ func CodexDesktopCatalog() (b []byte, ok bool) {
 	if !mine {
 		body, revoked, failed = nil, false, false
 	}
-	codexDeskAsk(who, codexDeskDue(who, behind, listed, listedAt))
+	if !alone {
+		codexDeskAsk(who, codexDeskDue(who, behind, listed, listedAt))
+	}
 	codexDesk.Unlock()
-	if body == nil && (revoked || failed) {
+	// left alone, the backend is not asked: a list it gave before stands,
+	// else Codex's own, as for one that can't be reached
+	if body == nil && (revoked || failed || alone) {
 		var own []any
 		for _, e := range codexcat.CacheEntries() {
 			own = append(own, e)
@@ -308,10 +331,19 @@ func codexTakeoverTwins(all []any) []any {
 
 // codexDeskRefresh asks the backend for who's list.
 func codexDeskRefresh(done chan struct{}, who string) {
+	defer close(done)
+	defer contained("the Codex app's model list")
 	ctx, cancel := context.WithTimeout(context.Background(), codexDeskWait)
 	defer cancel()
 	ver := codexDeskVersion()
-	b, err := codexDeskFetch(ctx)
+	var b []byte
+	var slugs map[string]bool
+	err := unbroken("the Codex app's model list", func() (err error) {
+		if b, err = codexDeskFetch(ctx); err == nil {
+			slugs = codexDeskSlugs(b)
+		}
+		return err
+	})
 	codexDesk.Lock()
 	changed := false
 	wasRevoked := codexDesk.revoked && codexDesk.who == who
@@ -322,7 +354,7 @@ func codexDeskRefresh(done chan struct{}, who string) {
 	if err == nil {
 		changed = !bytes.Equal(b, codexDesk.body) || codexDesk.revoked
 		codexDesk.body, codexDesk.got, codexDesk.revoked, codexDesk.failed = b, time.Now(), false, false
-		codexDesk.ver, codexDesk.slugs = ver, codexDeskSlugs(b)
+		codexDesk.ver, codexDesk.slugs = ver, slugs
 	} else if revoked := provider.CodexListRevoked(err); revoked != codexDesk.revoked {
 		// told only where it changes what is handed out: with no list
 		// from before (CodexDesktopCatalog)
@@ -350,7 +382,6 @@ func codexDeskRefresh(done chan struct{}, who string) {
 	if changed && CodexDesktopChanged != nil {
 		CodexDesktopChanged()
 	}
-	close(done)
 }
 
 // codexDeskLists reports whether the backend's list magpie last got for

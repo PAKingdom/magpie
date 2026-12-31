@@ -11,6 +11,16 @@
 // runs (SearXNG). They are set on their own; one magpie refuses is said in
 // the row, what was typed kept.
 let searchDraft = { vendor: "tavily", key: "", url: "", err: "" };
+// Tavily's search depth modes (#10799): "auto" sets auto_parameters: true
+// without search_depth so Tavily chooses depth, topic and time range per
+// query; the others send that search_depth ("basic" is the default).
+const TAVILY_DEPTHS = [
+  { v: "basic", name: "Basic", note: "1 credit, balanced (default)" },
+  { v: "auto", name: "Auto", note: "auto_parameters: Tavily picks depth, topic and time range" },
+  { v: "advanced", name: "Advanced", note: "2 credits, deeper snippets" },
+  { v: "fast", name: "Fast", note: "1 credit, lower latency" },
+  { v: "ultra-fast", name: "Ultra-fast", note: "1 credit, lowest latency" },
+];
 // a search API's name: one whose plugin isn't on now (switched off,
 // removed or withdrawn) is no vendor listed, and is named for its plugin's
 // provider as the Add sheet names it, never by its id (Guanran928 on X)
@@ -58,9 +68,13 @@ function renderSearch(s, keep) {
   url.className = "words search-url";
   key.setAttribute("aria-label", t("API key"));
   const get = el("button", "link", t("Get a key ↗"));
-  get.onclick = () => vendor().keysURL && api("open", { url: vendor().keysURL });
+  // a plugin's search API names its own keys page: opened only once the
+  // reader has seen its host (openKeysPage)
+  get.onclick = () => vendor().keysURL && openKeysPage(vendor().keysURL);
   // a plugin's API that signs in as the plugin's provider takes no key: its
-  // accounts are the provider's, on Providers
+  // accounts are the provider's, on Providers. One that says it takes none
+  // (noKey: its plugin's page has what it needs) says so there, and is just
+  // added: no field for an address either, unless it asks for one
   const signs = el("span", "search-signs");
   const draw = () => {
     const v = vendor();
@@ -77,10 +91,11 @@ function renderSearch(s, keep) {
       : saved()?.keyList?.length ? t("Another key for {name}, or empty to keep its keys", { name: v.name || "" })
       : v.keyOptional ? t("API key, or empty for its free search")
       : t("API key, or several split by commas");
-    get.hidden = !v.keysURL || !!v.auth;
-    key.hidden = !!v.auth;
-    signs.hidden = !v.auth;
-    signs.textContent = v.auth ? t("Signs in with {name}", { name: v.auth.name }) : "";
+    get.hidden = !v.keysURL || !!v.auth || !!v.noKey;
+    key.hidden = !!v.auth || !!v.noKey;
+    url.hidden = !!v.noKey && !v.needURL;
+    signs.hidden = !v.auth && !v.noKey;
+    signs.textContent = v.auth ? t("Signs in with {name}", { name: v.auth.name }) : v.noKey ? t("no key") : "";
   };
   pick.onclick = (e) => {
     e.stopPropagation();
@@ -90,7 +105,8 @@ function renderSearch(s, keep) {
   };
   const add = el("button", "text", t("Add"));
   add.onclick = () => {
-    d.key = key.value.trim(); d.url = url.value.trim();
+    // a field that isn't shown holds what was typed for the API picked before
+    d.key = key.hidden ? "" : key.value.trim(); d.url = url.hidden ? "" : url.value.trim();
     // one added before keeps its key when none is typed
     // You.com is asked at its free search with none (#1626)
     if (vendor().needURL ? !d.url : !d.key && !saved()?.key && !vendor().keyOptional && !vendor().auth) return (vendor().needURL ? url : key).focus();
@@ -141,6 +157,24 @@ function renderSearch(s, keep) {
     test.onclick = () => searchTest(a.vendor);
     // nothing asks one whose plugin is gone, so it has no Test
     const tools = a.gone ? [x] : [test, x];
+    if (a.vendor === "tavily" && !a.gone) {
+      const cur = a.depth || "basic";
+      const opt = TAVILY_DEPTHS.find((o) => o.v === cur) || TAVILY_DEPTHS[0];
+      const depth = el("button", "proto pick search-depth" + (a.depth ? " set" : ""));
+      depth.type = "button";
+      menuOpener(depth);
+      depth.setAttribute("aria-label", t("Search depth"));
+      depth.title = t("Search depth");
+      depth.append(el("span", "", t("Depth: {depth}", { depth: t(opt.name) })), svg(CHEV, 11, 1.6));
+      depth.onclick = (e) => {
+        e.stopPropagation();
+        if (depth.classList.contains("open")) return closeProtoMenu();
+        openProtoMenu(depth, TAVILY_DEPTHS, cur,
+          (v) => { if (v !== cur) set({ vendor: a.vendor, depth: v }); },
+          "Search depth", "search-depth-menu", "right");
+      };
+      tools.unshift(depth);
+    }
     // switched off it stays, key and all, and no search asks it (#2286)
     const sw = el("button", "lib-switch use-credits search-on" + (a.off ? "" : " on"));
     sw.type = "button";
@@ -159,8 +193,10 @@ function renderSearch(s, keep) {
     r.classList.add("search-api");
     if (a.gone || (auth && !a.off && !(auth.signedIn && auth.on))) r.querySelector(".sub").classList.add("err");
     // with-keys, not :has(), which Safari before 15.4 can't parse; one
-    // whose plugin is gone has a keys row only for keys it kept
-    if (!auth && (a.keyList?.length || (!a.gone && !vendors.find((v) => v.id === a.vendor)?.needURL))) { unit.classList.add("with-keys"); searchKeysRow(s, { ...a, name: nameOf(a) }, row, set); }
+    // whose plugin is gone, or takes no key, has a keys row only for keys
+    // it kept
+    const of = vendors.find((v) => v.id === a.vendor);
+    if (!auth && (a.keyList?.length || (!a.gone && !of?.needURL && !of?.noKey))) { unit.classList.add("with-keys"); searchKeysRow(s, { ...a, name: nameOf(a) }, row, set); }
     into = box;
     searchTestFill(a.vendor);
   });
@@ -622,7 +658,7 @@ function renderSearcher(s, keep, box) {
   else if (v && !s.searchUnused) b.append(icon(icOf(v) || "generic"), el("span", "", named(v)));
   else {
     if (s.searchAuto) b.append(icon(choices[0]?.icon || "generic"));
-    b.append(el("span", "", t("Automatic") + " · " + (s.searchAuto || t("no provider that searches"))));
+    b.append(el("span", "", tLead("Automatic", s.searchAuto || t("no provider that searches"))));
   }
   const options = [{ value: "", label: t("Automatic"), note: s.searchAuto || t("no provider that searches"), reset: true },
     { value: "off", label: t("Off"), note: t("Search APIs"), reset: true }];

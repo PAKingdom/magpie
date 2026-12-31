@@ -20,6 +20,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -99,7 +100,7 @@ func (securityKeychain) Find(service, account string) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), keychainAsk)
 	defer cancel()
-	out, err := proc.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account, "-w").Output()
+	out, err := proc.OutputOf(proc.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account, "-w"))
 	if err != nil {
 		return nil, keychainError(ctx, err)
 	}
@@ -116,7 +117,7 @@ func (securityKeychain) Stat(service, account string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), keychainWait)
 	defer cancel()
-	out, err := proc.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account).Output()
+	out, err := proc.OutputOf(proc.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account))
 	if err != nil {
 		return "", keychainError(ctx, err)
 	}
@@ -139,7 +140,7 @@ func (securityKeychain) Put(service, account string, secret []byte) error {
 	if settings.KeychainOff() {
 		return errKeychainOff
 	}
-	if _, err := securityAdd(keychainWait, []string{"add-generic-password", "-U", "-s", service, "-a", account}, string(secret)); err != nil {
+	if _, err := securityAdd(keychainWait, service, account, string(secret)); err != nil {
 		return errors.New("the keychain didn't take the sign-in")
 	}
 	return nil
@@ -151,7 +152,7 @@ func (securityKeychain) Remove(service, account string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), keychainWait)
 	defer cancel()
-	if err := proc.CommandContext(ctx, "security", "delete-generic-password", "-s", service, "-a", account).Run(); err != nil && !keychainItemMissing(err) {
+	if err := proc.RunOf(proc.CommandContext(ctx, "security", "delete-generic-password", "-s", service, "-a", account)); err != nil && !keychainItemMissing(err) {
 		return errors.New("the keychain didn't remove the sign-in")
 	}
 	return nil
@@ -712,6 +713,20 @@ func CodexSignInKnown(dir string) (b []byte, ok, known bool) {
 		return nil, false, false
 	}
 	return b, true, true
+}
+
+// CodexSignedInAs is who Codex at dir is signed in to ChatGPT as, read as
+// Codex does: the user and the plan its id_token names, and the workspace
+// of tokens.account_id. All "" with no sign-in, or one that can't be read.
+func CodexSignedInAs(dir string) (user, workspace, plan string) {
+	b, ok, _ := CodexSignInKnown(dir)
+	var a codexAuth
+	if !ok || json.Unmarshal(b, &a) != nil {
+		return "", "", ""
+	}
+	const auth = "https://api.openai.com/auth"
+	id := jwtClaims(a.Tokens.IDToken)
+	return cmp.Or(claimString(id, auth, "chatgpt_user_id"), claimString(id, auth, "user_id")), a.Tokens.AccountID, claimString(id, auth, "chatgpt_plan_type")
 }
 
 // CodexKeychainForTest has Codex's keychain item read through find (no

@@ -47,16 +47,46 @@ func (k Peak) At(t time.Time) bool {
 	if wd := u.Weekday(); wd == time.Saturday || wd == time.Sunday {
 		return false
 	}
-	h := u.Hour()
-	if k == PeakOllama {
-		return h >= 12 && h < 18
+	in := false
+	for _, w := range k.Hours() {
+		in = in || u.Hour() >= w[0] && u.Hour() < w[1]
 	}
-	if !(h >= 1 && h < 4 || h >= 6 && h < 10) {
+	if !in {
 		return false
 	}
 	// the peak hours are 09:00 to 18:00 in China, so a holiday's date is
 	// the same in UTC
 	return k != PeakDeepSeek || !cnHoliday(u)
+}
+
+// Hours are the peak hours of a weekday, in UTC: each from its first hour
+// to the hour it ends at. Saturday and Sunday have none, and DeepSeek's
+// own (PeakDeepSeek) none on a Chinese public holiday either.
+func (k Peak) Hours() [][2]int {
+	switch k {
+	case "":
+		return nil
+	case PeakOllama:
+		return [][2]int{{12, 18}}
+	}
+	return [][2]int{{1, 4}, {6, 10}}
+}
+
+// Changes are the next n times after t that At changes, from peak to
+// off-peak or back, holidays counted: each on the hour. None for no peak
+// hours, and fewer than n if the next 40 days have fewer.
+func (k Peak) Changes(t time.Time, n int) []time.Time {
+	if k == "" || t.IsZero() {
+		return nil
+	}
+	var out []time.Time
+	was := k.At(t)
+	for h, end := t.Truncate(time.Hour).Add(time.Hour), t.Add(40*24*time.Hour); len(out) < n && !h.After(end); h = h.Add(time.Hour) {
+		if now := k.At(h); now != was {
+			out, was = append(out, h), now
+		}
+	}
+	return out
 }
 
 // In is the price a call made at t is billed at: PeakFactor times this one
@@ -88,9 +118,9 @@ func (p Price) AtPeak() Price {
 // is a day off already, and a weekend day worked in exchange stays a
 // weekend day for DeepSeek, whose peak is Monday to Friday). It needs a
 // year added each November, when the notice for the next year comes out:
-// TestCNHolidaysCoverThisYear fails in a year it doesn't have. A year it
-// doesn't have counts no holiday, so its weekdays are all at peak hours'
-// price, the most a call could have cost.
+// TestCNHolidaysCoverThisYear fails from the December before a year it
+// doesn't have. A year it doesn't have counts no holiday, so its weekdays
+// are all at peak hours' price, the most a call could have cost.
 var cnHolidays = map[int][]string{
 	// 国务院办公厅关于2026年部分节假日安排的通知, 2025-11-04
 	// (https://www.news.cn/politics/20251104/88bcffd88ae249e58c699b8772548e3d/c.html)
@@ -101,6 +131,17 @@ var cnHolidays = map[int][]string{
 		"05-01", "05-02", "05-03", "05-04", "05-05", // 劳动节
 		"06-19", "06-20", "06-21", // 端午节
 		"09-25", "09-26", "09-27", // 中秋节
+		"10-01", "10-02", "10-03", "10-04", "10-05", "10-06", "10-07", // 国庆节
+	},
+	// 国务院办公厅关于2027年部分节假日安排的通知, 2026-11-05
+	// (https://www.gov.cn/zhengce/content/202611/content_7085101.htm)
+	2027: {
+		"01-01", "01-02", "01-03", // 元旦
+		"02-05", "02-06", "02-07", "02-08", "02-09", "02-10", "02-11", "02-12", "02-13", // 春节
+		"04-03", "04-04", "04-05", // 清明节
+		"05-01", "05-02", "05-03", "05-04", "05-05", // 劳动节
+		"06-09",                                                       // 端午节
+		"09-15",                                                       // 中秋节
 		"10-01", "10-02", "10-03", "10-04", "10-05", "10-06", "10-07", // 国庆节
 	},
 }

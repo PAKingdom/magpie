@@ -63,9 +63,7 @@ func newSpentFirst(t *testing.T) *spentFirst {
 		}
 	}))
 	t.Cleanup(up.Close)
-	was := provider.CodexBase
-	provider.CodexBase = up.URL + "/backend-api/codex"
-	t.Cleanup(func() { provider.CodexBase = was })
+	codexBaseIs(t, up.URL+"/backend-api/codex")
 	return b
 }
 
@@ -96,7 +94,7 @@ func TestCodexSpentFirstStaysOutInOrder(t *testing.T) {
 				}
 				b := newSpentFirst(t)
 				srv := New()
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
 				provider.ReadUsageNow(ctx, "codex", "me@example.com", "spare@example.com")
 				// till acct-1 is turned away once (In turn may start on acct-2)

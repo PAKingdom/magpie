@@ -3,6 +3,7 @@ package gui
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/yetone/magpie/internal/gateway"
@@ -22,6 +23,10 @@ import (
 // One in use stays on: its switch can't be turned off, and its row says
 // what uses it. Every install, a new one too, has them all on until the
 // user says otherwise.
+//
+// An Optional one (Skydive) has no switch there: it is a card in Discover
+// to install and a row in Installed to remove (pluginown.js), by the same
+// routes, on is installed. Removed while in use, what it does is stopped.
 // TestBuiltinsTranslated asks each string of every plugin of every
 // language.
 
@@ -29,13 +34,16 @@ import (
 // shows (On: active, which plugins.yml or its use makes it), the user's
 // own choice, and what of it is in use.
 type builtinJSON struct {
-	ID     string          `json:"id"`
-	Name   string          `json:"name"`
-	Sub    string          `json:"sub"`
-	On     bool            `json:"on"`
-	Chosen bool            `json:"chosen"`
-	Source pluginrt.Source `json:"source"`
-	State  pluginrt.State  `json:"state"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Sub    string `json:"sub"`
+	On     bool   `json:"on"`
+	Chosen bool   `json:"chosen"`
+	// Optional: not there until installed; On says it is
+	Optional bool            `json:"optional,omitempty"`
+	About    string          `json:"about,omitempty"`
+	Source   pluginrt.Source `json:"source"`
+	State    pluginrt.State  `json:"state"`
 	// Why is the reason it isn't running, when it is on and isn't
 	Why   string          `json:"why,omitempty"`
 	InUse int             `json:"inUse"`
@@ -47,6 +55,9 @@ type builtinJSON struct {
 	SetAt string `json:"setAt,omitempty"`
 	Page  string `json:"page,omitempty"`
 	Opens string `json:"opens,omitempty"`
+	// Pages are the pages "Features to show" can leave out that come back
+	// as it is turned on (usefor.go), so the window needn't wait to be told
+	Pages []string `json:"pages,omitempty"`
 	// Schema is its settings' (pluginrt/schema.go), which the page draws
 	// a form of; Config their values now
 	Schema *pluginrt.Schema `json:"schema,omitempty"`
@@ -79,7 +90,7 @@ func builtinsState() []builtinJSON {
 	for _, m := range pluginrt.Registered() {
 		c, s := byID[m.ID], st[m.ID]
 		j := builtinJSON{ID: m.ID, Name: m.Name, Sub: m.Sub, On: s.State == pluginrt.Active, Chosen: c.Chosen, Source: c.Source, State: s.State, Why: s.Why, InUse: c.InUse, Parts: s.Parts, Schema: m.Schema(), Config: c.Config}
-		j.SetAt, j.Opens = m.SetAt, m.Opens
+		j.Optional, j.About, j.SetAt, j.Opens, j.Pages = m.Optional, m.About, m.SetAt, m.Opens, builtinPages(m)
 		for _, p := range m.Parts {
 			// the first page is where its settings are (the Library's
 			// second is Artifacts)
@@ -148,7 +159,7 @@ func builtinConfig(list []builtinJSON) map[string]map[string]any {
 // builtinRoutes: GET /api/plugins/builtin is every built-in plugin; POST
 // {"id", "on"} switches one, kept in plugins.yml as the user's own choice,
 // and {"id", "config"} sets its settings, only as their schema allows.
-// One in use is refused off.
+// One in use is refused off, but for an Optional one, which is removed.
 func builtinRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/plugins/builtin", func(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, builtinsState())
@@ -180,13 +191,24 @@ func builtinRoutes(mux *http.ServeMux) {
 		case (in.On == nil) == (in.Config == nil):
 			fail(rw, fmt.Errorf("say on or config"))
 			return
-		case in.On != nil && !*in.On && b.InUse > 0:
+		case in.On != nil && !*in.On && b.InUse > 0 && !b.Optional:
 			fail(rw, fmt.Errorf("%s is in use and stays on", b.Name))
 			return
 		}
 		var err error
 		if in.On != nil {
 			err = pluginrt.Set(in.ID, *in.On)
+			if b.Optional {
+				// what removing it switched off is off before the page is
+				// told: Skydive's shortcut, its window and a session
+				settingsFollowed.look()
+			}
+			if err == nil && *in.On {
+				// the switch is on whatever becomes of its page
+				if e := ShowBuiltinPages(in.ID); e != nil {
+					log.Printf("%s is on, its page not brought back: %v", in.ID, e)
+				}
+			}
 		} else {
 			err = pluginrt.SetConfig(in.ID, in.Config)
 		}

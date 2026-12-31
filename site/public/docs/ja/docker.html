@@ -172,25 +172,20 @@
   -v magpie-config:/config \
   ghcr.io/yetone/magpie:latest web --addr 0.0.0.0:3430 --no-open
 
-docker logs magpie</pre>
+docker exec magpie magpie web link</pre>
     </div>
-    <p>ログにキー付きのページのアドレスが出ます。</p>
+    <p>最後のコマンドがキー付きのページのリンクを表示します。<code>docker logs magpie</code> にはページとコンテナのアドレスが出ますが、キーは出ません。</p>
     <div class="code">
       <span class="lang">出力</span>
-      <pre>● magpie web on http://127.0.0.1:3430/?k=0f3c9a1e…
-  on the network http://172.17.0.2:3430/?k=0f3c9a1e…
-  these are the container's own addresses: other machines use the host's, and MAGPIE_PUBLIC_URL=http://&lt;host&gt;:&lt;port&gt; puts it here
-  other containers on this host http://172.17.0.1:3425
-! anyone with the link can change magpie and see its keys, and the network carries it unencrypted
-  the link carries MAGPIE_WEB_KEY · gateway http://127.0.0.1:3425 · Ctrl-C to stop</pre>
+      <pre>  page    http://127.0.0.1:3430/?k=0f3c9a1e…</pre>
     </div>
     <div class="callout"><b>コンテナの外のエージェントにはゲートウェイキーが必要です。</b>コンテナ内ではどんなキーでも通ります。ホストやほかのマシンからのリクエストは、有効なゲートウェイキーがあるときだけ応答され、ないものは 401 になります。<a href="#share">ゲートウェイキー</a>の手順で作ってください。<code>-p</code> の <code>127.0.0.1:</code> はポートをホストだけに置きます。ほかのマシンから届くようにするには、それを外すか、ホストの LAN や VPN のアドレスにします。</div>
     <p><code>web --addr 0.0.0.0:3430 --no-open</code> を付けなければコンテナはゲートウェイだけを動かし、設定はコンテナ内のターミナルから行います（<code>docker exec -it magpie magpie provider add …</code>）。名前付きボリュームの代わりにフォルダを <code>/config</code> にバインドマウントすることもできます。uid 65532 が書き込める必要があります：<code>sudo chown -R 65532:65532 /volume1/docker/magpie/config</code>。</p>
 
     <h2 id="web"><a class="anchor" href="#web">ブラウザ UI</a></h2>
-    <p>ログのリンクを開きます。リンクのキーは cookie に置き換わり、アドレスから消えます。キーなしで開いたページは拒否されます（401）。<code>MAGPIE_WEB_KEY</code>（英数字か <code>- . _ ~</code> で 16 文字以上。<code>openssl rand -hex 16</code> で作れます）を設定すると、再起動してもキーは変わらず、ブラウザは 400 日サインインしたままです。設定しなければ起動のたびに新しいキーができます。ブラウザは閉じて開き直してもサインインしたままで、magpie がもう一度起動したら新しいリンクが要ります。</p>
+    <p><code>docker exec magpie magpie web link</code> が表示するリンクを開きます。リンクのキーは cookie に置き換わり、アドレスから消えます。キーなしで開いたページは拒否されます（401）。<code>MAGPIE_WEB_KEY</code>（英数字か <code>- . _ ~</code> で 16 文字以上。<code>openssl rand -hex 16</code> で作れます）を設定すると、再起動してもキーは変わらず、ブラウザは 400 日サインインしたままです。設定しなければ起動のたびに新しいキーができます。ブラウザは閉じて開き直してもサインインしたままで、magpie がもう一度起動したら新しいリンクが要ります。このときのリンクは <code>docker logs magpie</code> にだけ出ます。</p>
     <p>ページは<b>ゲートウェイモード</b>で開きます：<span class="ui">プロバイダ</span>、<span class="ui">ゲートウェイ</span>、<span class="ui">ルーティング</span>、<span class="ui">使用量</span>、<span class="ui">セッション</span>、<span class="ui">プラグイン</span>、<span class="ui">ライブラリ</span>、<span class="ui">設定</span>だけで、コンテナにはエージェントがないのでエージェントはありません。<span class="ui">ライブラリ</span>には MCP サーバーと MCP ルーターがあり、他のコンピュータのアプリはゲートウェイキーでルーターのアドレスに接続します。その横に<span class="ui">スキル</span>と<span class="ui">指示</span>があります：他のコンピュータの magpie がこれを<span class="ui">別のコンピューターの magpie</span> プロバイダとして追加し、<span class="ui">そのスキルとプロンプトを使う</span>をオンにすると、それらを受け取って自分のエージェントに渡します。スキルはエージェントのコンピュータ上のフォルダだからです。magpie のないコンピュータのエージェントは<a href="#skills">他のコンピュータのスキル</a>を見てください。<span class="ui">メモリ</span>には、エージェントが Magpie Memory で保存したものが並びます：他のコンピュータのエージェントは、使用を許可されたゲートウェイキー（<span class="ui">ゲートウェイ</span>ページでキーの <span class="ui">···</span> → <span class="ui">Magpie Memory</span>）で MCP ルーターを通じて使い、ここで検索、編集、保持、削除ができます。<span class="ui">セッション</span>には、このゲートウェイを通った他のコンピュータのエージェントのセッションだけが並び、このマシンのエージェントのセッションファイルは読みません。<span class="ui">設定</span> → <span class="ui">一般</span> → <span class="ui">ゲートウェイモード</span>でオフにできます。</p>
-    <p>NAS や SSH で入るサーバーでは、3430 を公開せずにトンネル経由でページを開きます：<code>ssh -L 3430:127.0.0.1:3430 you@nas</code> を実行してから、自分のコンピューターでログのリンクを開きます。</p>
+    <p>NAS や SSH で入るサーバーでは、3430 を公開せずにトンネル経由でページを開きます：<code>ssh -L 3430:127.0.0.1:3430 you@nas</code> を実行してから、自分のコンピューターでそのリンクを開きます。</p>
     <div class="callout"><b>リンクを持つ人は誰でも magpie を変更し、そのキーを見られます。</b>3430 はループバックか VPN 上に置いてください。ネットワーク越しなら HTTPS で：<code>MAGPIE_TLS_CERT</code> と <code>MAGPIE_TLS_KEY</code> で magpie に証明書を渡すか、Caddy のような TLS 付きのリバースプロキシの後ろに置きます。</div>
 
     <h2 id="signin"><a class="anchor" href="#signin">サブスクリプションにサインイン</a></h2>
@@ -242,6 +237,7 @@ curl -fsSL -H "Authorization: Bearer $MAGPIE_KEY" http://192.168.1.20:3425/v1/ma
       <tr><td><code>/config/data</code>、<code>/config/state</code></td><td>magpie が保存するその他のもの</td></tr>
     </table></div>
     <p>古いイメージで作ったボリュームもそのまま使えます。magpie は起動時に足りないフォルダを作ります。古いイメージで行ったサインイン（ボリュームの外に保存されていたもの）だけはやり直しが必要です。</p>
+    <p id="block-storage"><b>NFS ではなくブロックストレージに。</b><code>/config</code> はローカルディスクかブロックストレージ（クラウドディスク、Kubernetes なら ReadWriteOnce ボリューム）に置き、NFS や SMB などのネットワークファイルシステムには置かないでください。magpie はそこに SQLite データベース（<code>/config/magpie/artifacts</code> 以下の Artifacts の <code>data.db</code>、セッション検索のインデックス <code>/config/cache/magpie/said-v3.db</code>）を保存しますが、ネットワークファイルシステムのロックではそれを守れず、破損することがあります。そうしたファイルシステム上にあると、magpie は起動時にログとページでそう伝えます。</p>
 
     <h2 id="env"><a class="anchor" href="#env">環境変数</a></h2>
     <div class="table-wrap"><table>
@@ -365,7 +361,7 @@ spec:
     </div>
     <p><b>レディネス。</b>上のように <code>exec</code> で <code>magpie healthcheck</code> を実行します。コンテナ内から問い合わせるのでキーは不要です。<code>httpGet</code> プローブはコンテナの外から来るため、ゲートウェイキーが必要になります。</p>
     <p><b>長いターン。</b>エージェントのターンは数分間ストリームすることがあります。<code>MAGPIE_DRAIN</code> と <code>terminationGracePeriodSeconds</code> を一緒に上げ、後者を前者より 10 秒長くします：<code>MAGPIE_DRAIN: "300"</code> と <code>terminationGracePeriodSeconds: 310</code>。</p>
-    <p><b>ローリングアップデート。</b>新しい Pod は古い Pod と同じ <code>/config</code> で並んで動き、準備ができると Service がリクエストを送り始めます。その後古い Pod は上のとおりドレインするので、リクエストは落ちません。サインインの更新と保存されるファイルは、Pod 間でロックされます。1 つの magpie だけが行う処理（保存済みサインインのバックグラウンド更新、チェックイン、プラグインの更新）は古い Pod が終了するまで続け、新しい Pod が 1 秒以内に引き継ぎます。ReadWriteOnce ボリュームは 1 つのノードにしかマウントできないため、上の <code>podAffinity</code> で新しい Pod を古い Pod のノードで起動します。ReadWriteMany ボリュームなら不要です。</p>
+    <p><b>ローリングアップデート。</b>新しい Pod は古い Pod と同じ <code>/config</code> で並んで動き、準備ができると Service がリクエストを送り始めます。その後古い Pod は上のとおりドレインするので、リクエストは落ちません。サインインの更新と保存されるファイルは、Pod 間でロックされます。1 つの magpie だけが行う処理（保存済みサインインのバックグラウンド更新、チェックイン、プラグインの更新）は古い Pod が終了するまで続け、新しい Pod が 1 秒以内に引き継ぎます。ReadWriteOnce ボリュームは 1 つのノードにしかマウントできないため、上の <code>podAffinity</code> で新しい Pod を古い Pod のノードで起動します。ボリュームは ReadWriteOnce のままにしてください。ReadWriteMany ボリュームはほとんどのクラスターで中身が NFS か SMB（EFS、Filestore、Azure Files、NFS プロビジョナー）で、そこでは magpie のデータベースが破損することがあります（<a href="#block-storage">NFS ではなくブロックストレージに</a>を参照）。</p>
     <p><b>v0.1.4526 より前のバージョンからの更新。</b>古い Pod はこの引き継ぎに加わらないため、更新の間は両方がサインインを更新します。この 1 回だけは <code>strategy: Recreate</code> で更新し、その後で上のローリングアップデートに切り替えてください。</p>
 
     <p style="margin-top:48px">質問や共有したいセットアップがあれば <a href="https://discord.gg/vGSnD3ZKQF">Discord</a> へどうぞ。詳細は<a href="https://github.com/yetone/magpie/blob/main/docs/reference.md#docker">リファレンス</a>（英語）にあります。</p>

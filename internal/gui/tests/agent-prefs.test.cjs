@@ -21,7 +21,7 @@ const { chromium, webkit } = require("playwright");
 const { watchSettingsReads, agentRow, openAgentSettings } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
-const CODEX = ["codexAgentsV1Row", "codexOpenRow", "codexServiceTierRow", "codexClientRow", "fullContextRow", "codexAsyncRow", "codexTitlesRow", "codexDescriptionsRow", "codexPredictionsRow", "codexSuggestionsRow", "codexAutoReviewRow", "codexMemoriesRow", "codexImagesRow"];
+const CODEX = ["codexAgentsV1Row", "codexOpenRow", "codexServiceTierRow", "codexClientRow", "fullContextRow", "codexAsyncRow", "codexTitlesRow", "codexDescriptionsRow", "codexPredictionsRow", "codexSuggestionsRow", "codexSmallModelRow", "codexAutoReviewRow", "codexMemoriesRow", "codexImagesRow"];
 // shown in a sheet: every agent's Long conversations gives its place to the
 // agent's own row, one row for one thing (the owner, 11-12)
 // Codex image generation is under the sheet's Advanced, shut while unset
@@ -245,7 +245,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // reads from here: Settings › Models › Advanced (codex-auto-review.test.cjs)
       const review = opts.gateway ? ["codexAutoReviewRow"] : [];
       for (const id of CODEX.filter((id) => id !== "fullContextRow" && !review.includes(id))) assert.equal(await page.locator(`#view-settings #${id}`).count(), 0, `${id} not in Settings`);
-      for (const id of review) assert.equal(await page.locator(`#setPage-models #modelsMoreList #${id}`).count(), 1, `${id} in Models › Advanced`);
+      // there once Models is drawn, a moment after the tab shown (setDue)
+      for (const id of review) await page.locator(`#setPage-models #modelsMoreList #${id}`).waitFor({ state: "attached" });
       const segs = row.locator("#fullContextSegs");
       assert.match(await segs.locator(".opt.on").textContent(), /200K/i, "the size set before");
       const num = segs.locator("input.compact-num");

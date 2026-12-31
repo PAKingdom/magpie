@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
-	"github.com/yetone/magpie/internal/usage"
 )
 
 // A gateway key's MaxConcurrency (young02036 on Discord: providers have
@@ -69,6 +68,7 @@ var keySlotRoutes = map[string]keySlotKind{
 	"POST /api/generate":            keySlotLazy,
 	"POST /v1beta/models/{call...}": keySlotLazy,
 	"POST " + interactionsPath:      keySlotLazy,
+	"POST " + interactionsQuotaPath: keySlotLazy,
 	CodexPath + "/":                 keySlotLazy,
 	"POST /v1/systemone":            keySlotEager,
 	"POST /v1" + AlphaSearchPath:    keySlotEager,
@@ -91,6 +91,9 @@ var keySlotRoutes = map[string]keySlotKind{
 	"POST /audio/speech":            keySlotEager,
 	"GET /v1/realtime":              keySlotEager, // a session holds its slot while it lasts
 	"GET /realtime":                 keySlotEager,
+	"GET " + voiceLivePath:          keySlotEager,
+	"POST /v1/realtime/sd":          keySlotEager, // the offer alone: the session goes on after it
+	"POST /realtime/sd":             keySlotEager,
 	"POST /v1/videos":               keySlotEager,
 	"POST /videos":                  keySlotEager,
 	// DeepSeek's chat page: a turn's rounds go through the Messages
@@ -135,9 +138,7 @@ func (s *Server) keySlots(mux *routeMux, next http.Handler) http.Handler {
 					msg := full.Error()
 					w.Header().Set("Retry-After", "1")
 					writeError(w, protoOfPath(r.URL.Path), http.StatusTooManyRequests, msg)
-					c := callerOf(r)
-					appendUsage(r, usage.Record{Time: time.Now(), Agent: c.agent, Via: c.via, Status: http.StatusTooManyRequests, Rejected: true,
-						Error: msg, ErrType: "gateway_key_concurrency", Endpoint: r.URL.Path, Session: sessionOf(r.Header), NativeSession: nativeSessionOf(r.Header)})
+					keyTurnedAway(r, time.Now(), "", http.StatusTooManyRequests, "gateway_key_concurrency", msg)
 				}
 				return // or its agent went away while it waited: nothing was sent
 			}

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/yetone/magpie/internal/netguard"
 )
 
 // clientOf is the other computer req came from, for the Routing page's
@@ -116,11 +118,15 @@ func (c *nameCache) of(a netip.Addr) string {
 		e.looking = true
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			n := c.look(ctx, a)
-			cancel()
-			c.mu.Lock()
-			e.name, e.at, e.looking = cleanHostName(n), time.Now(), false
-			c.mu.Unlock()
+			defer cancel()
+			var n string
+			defer func() {
+				c.mu.Lock()
+				e.name, e.at, e.looking = n, time.Now(), false
+				c.mu.Unlock()
+			}()
+			defer contained("the look for a computer's name")
+			n = cleanHostName(c.look(ctx, a))
 		}()
 	}
 	return e.name
@@ -141,6 +147,9 @@ func cleanHostName(n string) string {
 // of itself over multicast DNS (a Mac, Linux with Avahi), asked of it
 // alone, on its own port 5353, rather than of the whole network.
 func lookClientName(ctx context.Context, a netip.Addr) string {
+	if netguard.Held(a.String()) != nil {
+		return ""
+	}
 	if ns, err := net.DefaultResolver.LookupAddr(ctx, a.String()); err == nil {
 		for _, n := range ns {
 			if n = cleanHostName(n); n != "" {
@@ -170,8 +179,7 @@ func mdnsName(ctx context.Context, a netip.Addr) string {
 	if err != nil {
 		return ""
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "udp", netip.AddrPortFrom(a, 5353).String())
+	conn, err := netguard.Dial(nil)(ctx, "udp", netip.AddrPortFrom(a, 5353).String())
 	if err != nil {
 		return ""
 	}
